@@ -28,6 +28,7 @@ pub struct Args {
     initializers: Vec<String>,
     actions: Vec<Action>,
     web_port: Option<u16>,
+    pub(crate) project_root: Option<PathBuf>,
 }
 
 impl Args {
@@ -105,6 +106,7 @@ impl Args {
             initializers,
             actions,
             web_port: serve.then_some(port.unwrap_or(0)),
+            project_root: None,
         })
     }
 }
@@ -122,9 +124,17 @@ pub fn control_path(value: &str) -> bool {
 }
 
 pub fn execute(args: Args, output: &mut impl Write) -> Result<(), Box<dyn Error>> {
+    execute_with_session(args, output, None)
+}
+
+pub(crate) fn execute_with_session(
+    args: Args,
+    output: &mut impl Write,
+    stop: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(), Box<dyn Error>> {
     let mut libraries = HashMap::new();
     for path in &args.libraries {
-        let library = load_pair(path, "vcx", "vct", args.run)?;
+        let library = load_pair(path, "vcx", "vct", args.run, args.project_root.as_deref())?;
         let name = library_key(
             path.file_name()
                 .and_then(OsStr::to_str)
@@ -134,7 +144,13 @@ pub fn execute(args: Args, output: &mut impl Write) -> Result<(), Box<dyn Error>
             return Err(format!("duplicate class library {name}").into());
         }
     }
-    let mut objects = load_pair(&args.source, "scx", "sct", args.run)?;
+    let mut objects = load_pair(
+        &args.source,
+        "scx",
+        "sct",
+        args.run,
+        args.project_root.as_deref(),
+    )?;
     let mut roots = objects.iter().enumerate().filter(|(_, object)| {
         object.parent.is_empty() && object.base_class.eq_ignore_ascii_case("form")
     });
@@ -165,7 +181,12 @@ pub fn execute(args: Args, output: &mut impl Write) -> Result<(), Box<dyn Error>
         let bytes = args
             .table
             .as_ref()
-            .map(|(_, path)| read_input(path, MAX_FORM_BYTES))
+            .map(|(_, path)| {
+                read_input(
+                    &crate::scoped_path(path, args.project_root.as_deref())?,
+                    MAX_FORM_BYTES,
+                )
+            })
             .transpose()?;
         let bound = bytes.as_deref().map(dbf::Table::parse).transpose()?;
         if let Some(table) = &bound
@@ -181,7 +202,7 @@ pub fn execute(args: Args, output: &mut impl Write) -> Result<(), Box<dyn Error>
             .map(|((alias, _), table)| (alias.as_str(), table));
         if let Some(port) = args.web_port {
             let session = form_runtime::Session::open(&mut controls, table, &args.initializers)?;
-            return crate::form_web::serve(port, &form, session, output);
+            return crate::form_web::serve(port, &form, session, output, stop);
         }
         let trace = (!args.html).then_some(output as &mut dyn Write);
         let result = form_runtime::run(
@@ -210,11 +231,12 @@ pub fn execute(args: Args, output: &mut impl Write) -> Result<(), Box<dyn Error>
     Ok(())
 }
 
-fn load_pair(
+pub(crate) fn load_pair(
     path: &Path,
     primary: &str,
     extension: &str,
     methods: bool,
+    root: Option<&Path>,
 ) -> Result<Vec<Object>, Box<dyn Error>> {
     if !path
         .extension()
@@ -227,8 +249,12 @@ fn load_pair(
     if !sidecar.try_exists()? {
         sidecar = path.with_extension(extension.to_ascii_uppercase());
     }
-    let table = read_input(path, MAX_FORM_BYTES)?;
-    let memo = read_input(&sidecar, MAX_FORM_BYTES)?;
+    if let Some(root) = root {
+        sidecar = crate::ide::sidecar(root, path, extension)
+            .ok_or_else(|| format!("missing .{extension} sidecar for {}", path.display()))?;
+    }
+    let table = read_input(&crate::scoped_path(path, root)?, MAX_FORM_BYTES)?;
+    let memo = read_input(&crate::scoped_path(&sidecar, root)?, MAX_FORM_BYTES)?;
     let result = if methods {
         forms::parse_with_methods(&table, &memo)
     } else {

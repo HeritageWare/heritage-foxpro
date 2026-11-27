@@ -4,7 +4,25 @@ Independent Visual FoxPro 9.0 SP2 runtime, data engine, and tooling.
 
 Visual FoxPro 9.0 SP2 is the Foundation's flagship. Scope includes original PRG source, SQL, DBF and related data formats, object model, GUI and events, and original project and form assets. Execution of original compiled binaries is tracked separately.
 
-**Status:** Experimental native interpreter, read-only data tooling, and form layout previews.
+**Status:** Experimental desktop Project Manager, native interpreter, and read-only data and form tooling.
+
+## Project Manager
+
+On macOS, build the local app and open it in Finder. The build uses Swift and the pinned Rust toolchain.
+
+```sh
+mkdir -p "$HOME/Applications"
+tools/macos/build-app.sh "$HOME/Applications/Heritage FoxPro.app"
+open "$HOME/Applications/Heritage FoxPro.app"
+```
+
+Use **File → Open…** (Cmd+O) to choose a `.pjx` file or a folder containing projects. Keep the matching `.pjt` beside each project. Choose the common parent folder when projects share tables, forms, or class libraries across sibling folders. Select a project, then a member to inspect its source, table layout, or form. **Run** invokes the supported PRG, QPR, or SCX runtime for the selected member. The form opens in a separate window after you select **Open interactive form**.
+
+```sh
+cargo run --locked -- ide --root /path/to/projects --open /path/to/projects/example.pjx
+```
+
+The CLI prints an IPv4 loopback URL. Open it in a browser and stop the process when finished. See [Project workspace](projects.md) for the supported formats, path rules, and runtime limits.
 
 ## Quick start
 
@@ -27,7 +45,7 @@ cargo run --locked -- form serve /path/to/form.scx --init Choice
 - **SQL** executes a bounded read-only `SELECT` subset over fixed-width DBFs. Export the full result as TSV or open a standalone HTML table. See the [SQL profile](sql.md).
 - **Forms** read a single SCX/SCT layout and render supported controls in a standalone HTML preview. Supply external class libraries with `--library`. A loopback session connects supported browser actions to the Rust runtime. See the [form profile](forms.md).
 
-Write operations, data memo and index interpretation, broader form events and binding, the IDE, and compiled application execution remain pending. The public checks use independently authored inputs. See [Testing](TESTING.md) for the initial profile and evidence scope.
+Write operations, data memo and index interpretation, broader form events and binding, project editing and building, and compiled application execution remain pending. The public checks use independently authored inputs. See [Testing](TESTING.md) for the initial profile and evidence scope.
 
 This project is independent of the original vendors. Product names identify historical compatibility targets.
 

@@ -3,6 +3,8 @@
 use std::error::Error;
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, SocketAddrV4};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use heritage_foxpro::forms::Object;
 use tiny_http::{Header, Method, Request, Response, Server};
@@ -18,6 +20,7 @@ pub fn serve(
     form: &Object,
     mut session: Session<'_, '_>,
     output: &mut impl Write,
+    stop: Option<&AtomicBool>,
 ) -> Result<(), Box<dyn Error>> {
     let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
     let server = Server::http(address).map_err(io::Error::other)?;
@@ -30,7 +33,10 @@ pub fn serve(
     writeln!(output, "{origin}/")?;
     output.flush()?;
     let mut revision = 0_u64;
-    for mut request in server.incoming_requests() {
+    while !stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+        let Some(mut request) = server.recv_timeout(Duration::from_millis(200))? else {
+            continue;
+        };
         let response = if header(&request, "Host") != Some(&authority) {
             Reply::error(403, "Expected the local form host.")
         } else {

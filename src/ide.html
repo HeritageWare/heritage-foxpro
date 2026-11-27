@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; base-uri 'none'; object-src 'none'; form-action 'none'">
+  <title>Visual FoxPro Project Manager · HeritageWare</title>
+  <link rel="stylesheet" href="/ide.css">
+  <script src="/ide.js" defer></script>
+</head>
+<body>
+  <header class="app-header">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">VFP</span>
+      <div>
+        <span class="brand-name">HeritageWare</span>
+        <h1>Visual FoxPro Project Manager</h1>
+      </div>
+    </div>
+    <div class="project-controls">
+      <label for="project-picker">Project</label>
+      <select id="project-picker" disabled>
+        <option value="">Loading projects…</option>
+      </select>
+      <button id="open-project" type="button" hidden>Open Project…</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <aside class="navigator panel" aria-labelledby="navigator-title">
+      <header class="navigator-header">
+        <div class="section-heading">
+          <h2 id="navigator-title">Project Members</h2>
+          <span id="member-count" class="member-count" hidden></span>
+        </div>
+        <p id="project-path" class="project-path" hidden></p>
+        <label class="sr-only" for="member-search">Search project members</label>
+        <input id="member-search" type="search" placeholder="Search members" autocomplete="off" disabled>
+      </header>
+      <nav id="member-list" class="member-list" aria-label="Project members"></nav>
+      <p id="project-status" class="navigator-status" role="status">Loading projects…</p>
+    </aside>
+
+    <section class="inspector panel" aria-labelledby="member-title">
+      <header class="inspector-header">
+        <div class="member-heading">
+          <p id="member-kind" class="member-kind" hidden></p>
+          <h2 id="member-title">Member Details</h2>
+        </div>
+        <button id="run-member" type="button" hidden>Run</button>
+      </header>
+      <ul id="member-flags" class="member-flags" aria-label="Member details" hidden></ul>
+      <div class="view-header">
+        <h3 id="view-title">Inspector</h3>
+      </div>
+      <div id="member-view" class="member-view">
+        <p id="member-status" class="view-status" role="status">Select a project member to inspect it.</p>
+        <pre id="asset-text" class="asset-text" tabindex="0" aria-labelledby="view-title" hidden></pre>
+        <div id="form-preview" class="form-preview" hidden></div>
+      </div>
+    </section>
+
+    <section class="output panel" aria-labelledby="output-title">
+      <header class="output-header">
+        <h2 id="output-title">Output</h2>
+        <p id="output-status" class="output-status" role="status">No run output yet.</p>
+      </header>
+      <pre id="output-text" class="output-text" tabindex="0" aria-labelledby="output-title" hidden></pre>
+      <a id="output-link" class="output-link" target="_blank" rel="noopener noreferrer" hidden>Open interactive form in a new tab</a>
+    </section>
+  </main>
+</body>
+</html>

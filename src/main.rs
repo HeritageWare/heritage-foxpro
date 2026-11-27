@@ -13,9 +13,11 @@ mod form_nav;
 mod form_output;
 mod form_runtime;
 mod form_web;
+mod ide;
 mod sql_output;
 
 const HELP: &str = "Usage:
+  heritage-foxpro ide --root <directory> [--open <file.pjx>]
   heritage-foxpro run <file.prg> [--table <file.dbf>]
   heritage-foxpro form render <file.scx> [--library <file.vcx>]... [--format html|tsv]
   heritage-foxpro form run <file.scx> [--library <file.vcx>]... [--table alias=file.dbf] [--init control]... [--select control:index | --click control | --move first|previous|next|last]... [--format html|trace]
@@ -34,6 +36,7 @@ enum Command {
     Rows(OsString, bool),
     Query(QueryArgs),
     Form(form_cli::Args),
+    Ide(ide::Args),
 }
 
 struct QueryArgs {
@@ -63,6 +66,9 @@ fn main() -> ExitCode {
 fn parse_args(args: &[OsString]) -> Option<Command> {
     let keyword = |index: usize| args.get(index).and_then(|arg| arg.to_str());
     match args {
+        [_, options @ ..] if keyword(0) == Some("ide") => {
+            ide::Args::parse(options).map(Command::Ide)
+        }
         [_, _, path, options @ ..] if keyword(0) == Some("form") => {
             form_cli::Args::parse(path, options, keyword(1)?).map(Command::Form)
         }
@@ -158,13 +164,18 @@ fn execute(command: Command, output: &mut impl Write) -> Result<(), Box<dyn Erro
             let table = dbf::Table::parse(&data)?;
             rows(&table, hide_deleted, output)?;
         }
-        Command::Query(args) => execute_query(args, output)?,
+        Command::Query(args) => execute_query(args, output, None)?,
         Command::Form(args) => form_cli::execute(args, output)?,
+        Command::Ide(args) => ide::serve(args, output)?,
     }
     Ok(())
 }
 
-fn execute_query(args: QueryArgs, output: &mut impl Write) -> Result<(), Box<dyn Error>> {
+fn execute_query(
+    args: QueryArgs,
+    output: &mut impl Write,
+    root: Option<&Path>,
+) -> Result<(), Box<dyn Error>> {
     let input = read_input(&args.source, MAX_PRG_BYTES)?;
     let source = heritage_foxpro::text::decode_windows_1252(&input);
     let query = sql::Select::parse(&source)?;
@@ -188,7 +199,7 @@ fn execute_query(args: QueryArgs, output: &mut impl Write) -> Result<(), Box<dyn
         let path = files
             .get(name)
             .ok_or_else(|| format!("missing DBF for table {name}"))?;
-        let input = read_input(path, 32 * 1024 * 1024)?;
+        let input = read_input(&scoped_path(path, root)?, 32 * 1024 * 1024)?;
         catalog.insert_dbf(args.database.as_deref(), name, &input)?;
     }
     let result = query.execute(&catalog)?;
@@ -198,6 +209,22 @@ fn execute_query(args: QueryArgs, output: &mut impl Write) -> Result<(), Box<dyn
         sql_output::tsv(&result, output)?;
     }
     Ok(())
+}
+
+/// Resolve project assets before opening them. CLI callers already supply explicit paths.
+fn scoped_path(path: &Path, root: Option<&Path>) -> io::Result<PathBuf> {
+    let Some(root) = root else {
+        return Ok(path.to_owned());
+    };
+    let path = path.canonicalize()?;
+    if path.starts_with(root) {
+        Ok(path)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "asset is outside the selected folder",
+        ))
+    }
 }
 
 fn read_input(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
