@@ -353,7 +353,7 @@ impl<'a> Table<'a> {
     }
 
     /// Iterate all physical records in file order.
-    pub fn records(&self) -> impl Iterator<Item = Record<'_>> {
+    pub fn records(&self) -> impl DoubleEndedIterator<Item = Record<'_>> {
         self.rows.iter().map(move |bytes| Record {
             deleted: bytes[0] == b'*',
             bytes,

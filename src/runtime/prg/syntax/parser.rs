@@ -164,10 +164,13 @@ impl Parser<'_> {
                 }
                 Some("GO" | "GOTO") if !cursor.starts_assignment() => {
                     cursor.next += 1;
-                    if !cursor.take_word("TOP") {
-                        return Err(cursor.error("only GO TOP is supported"));
+                    if cursor.take_word("TOP") {
+                        Command::GoTop
+                    } else if cursor.take_word("BOTTOM") {
+                        Command::GoBottom
+                    } else {
+                        return Err(cursor.error("expected GO TOP or GO BOTTOM"));
                     }
-                    Command::GoTop
                 }
                 Some("SKIP") if !cursor.starts_assignment() => {
                     cursor.next += 1;

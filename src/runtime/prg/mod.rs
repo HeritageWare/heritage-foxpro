@@ -78,12 +78,13 @@ pub fn run(source: &str, output: &mut impl Write) -> Result<(), Error> {
 /// count across the whole table, with deletion visibility applied and talk
 /// output disabled, and leaves the record pointer at EOF.
 ///
-/// Navigation starts at the first physical record. `GO TOP` selects the
-/// first visible record and `SKIP` advances to the next visible record, in
-/// physical order. Changing `SET DELETED` leaves the current position alone.
+/// Navigation starts at the first physical record. `GO TOP` and `GO BOTTOM`
+/// select the first and last visible records in physical order. `SKIP`
+/// advances to the next visible record. Changing `SET DELETED` leaves the
+/// current position alone.
 /// If no visible record is found, `EOF()` is true, `RECNO()` is one past the
 /// physical record count (1 for an empty table), and `DELETED()` is false.
-/// `SKIP` with the pointer already at EOF is outside the supported subset.
+/// `SKIP` with the pointer already at EOF reports an execution error.
 pub fn run_with_table(
     source: &str,
     table: &Table<'_>,
@@ -158,6 +159,7 @@ impl CommandSession {
                 hide_deleted: false,
                 undeleted_count: None,
                 first_undeleted: None,
+                last_undeleted: None,
                 position: 0,
             }),
             exact: self.exact,
@@ -182,6 +184,7 @@ struct WorkArea<'a> {
     hide_deleted: bool,
     undeleted_count: Option<usize>,
     first_undeleted: Option<usize>,
+    last_undeleted: Option<usize>,
     position: usize,
 }
 
@@ -211,6 +214,21 @@ impl WorkArea<'_> {
         let first = self.first_undeleted.unwrap_or_else(|| self.next_visible(0));
         self.first_undeleted = Some(first);
         self.position = first;
+    }
+
+    fn go_bottom(&mut self) {
+        let count = self.table.record_count;
+        self.position = if self.hide_deleted {
+            *self.last_undeleted.get_or_insert_with(|| {
+                self.table
+                    .records()
+                    .rev()
+                    .position(|record| !record.deleted)
+                    .map_or(count, |offset| count - 1 - offset)
+            })
+        } else {
+            count.saturating_sub(1)
+        };
     }
 
     fn next_visible(&self, start: usize) -> usize {
@@ -383,10 +401,11 @@ impl<'table> Runtime<'_, 'table> {
                     self.store(name, Value::Number(count as f64));
                 }
                 Command::GoTop => self.work_area(line, "GO TOP")?.go_top(),
+                Command::GoBottom => self.work_area(line, "GO BOTTOM")?.go_bottom(),
                 Command::Skip => {
                     let area = self.work_area(line, "SKIP")?;
                     if area.eof() {
-                        return Err(Error::new(line, "SKIP at EOF is unsupported"));
+                        return Err(Error::new(line, "end of file encountered"));
                     }
                     area.position = area.next_visible(area.position + 1);
                 }
@@ -776,6 +795,39 @@ COUNT TO n
     }
 
     #[test]
+    fn go_bottom_respects_deletion_visibility_in_physical_order() {
+        let source = "
+GO BOTTOM
+? RECNO(), DELETED(), EOF()
+SET DELETED ON
+GOTO BOTTOM
+? RECNO(), DELETED(), EOF()
+SKIP
+? RECNO(), DELETED(), EOF()
+GO BOTTOM
+? RECNO(), DELETED(), EOF()";
+        assert_eq!(
+            table_output(source, 0, &[true, false, true, false, true]),
+            "\r\n5 .T. .F.\r\n4 .F. .F.\r\n6 .F. .T.\r\n4 .F. .F."
+        );
+        for deletions in [&[][..], &[true, true][..]] {
+            assert_eq!(
+                table_output("SET DELETED ON\nGO BOTTOM\n? RECNO(), EOF()", 0, deletions),
+                format!("\r\n{} .T.", deletions.len() + 1)
+            );
+        }
+        let bytes = table_bytes(0, &[true, false, true, false, true]);
+        let table = Table::parse(&bytes).unwrap();
+        let error = run_with_table(
+            "SET DELETED ON\nGO BOTTOM\nSKIP\nSKIP",
+            &table,
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "line 4: end of file encountered");
+    }
+
+    #[test]
     fn empty_and_fully_hidden_tables_report_eof_after_go_top() {
         let source = "
 SET DELETED ON
@@ -802,6 +854,7 @@ COUNT TO visible
             ("COUNT TO n", "COUNT"),
             ("SET DELETED OFF", "SET DELETED"),
             ("GO TOP", "GO TOP"),
+            ("GO BOTTOM", "GO BOTTOM"),
             ("SKIP", "SKIP"),
         ] {
             let error = run(&format!("* comment\n{source}"), &mut Vec::new()).unwrap_err();

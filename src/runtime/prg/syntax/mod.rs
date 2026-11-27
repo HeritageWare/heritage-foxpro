@@ -149,6 +149,7 @@ pub(super) enum Command {
     Deleted(bool),
     Count(String),
     GoTop,
+    GoBottom,
     Skip,
     Launch { form: bool, path: Expr },
     ReadEvents,

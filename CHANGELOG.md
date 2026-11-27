@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add `GO BOTTOM` for the preopened PRG work area, with physical order and deletion visibility.
+
 - Share the in-window menu bar and status footer across the workspace, with a searchable menu coverage inventory.
 - Open a read-only DBF Browse grid and choose runnable project members through Program > Do.
 

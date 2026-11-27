@@ -22,7 +22,7 @@ The read-only checks cover deleted-row visibility, physical positions, null flag
 
 `dbf rows --deleted on` hides deleted rows while preserving physical record numbers. The default includes all records.
 
-A PRG run with `--table` gets one preopened read-only work area. It supports `RECCOUNT()`, `FCOUNT()`, `CPDBF()`, `SET DELETED ON/OFF`, `COUNT TO`, `GO TOP`, forward `SKIP`, `RECNO()`, `EOF()`, and `DELETED()`. Table acquisition from inside a PRG and navigation beyond the supported forward scan are pending.
+A PRG run with `--table` gets one preopened read-only work area. It supports `RECCOUNT()`, `FCOUNT()`, `CPDBF()`, `SET DELETED ON/OFF`, `COUNT TO`, `GO TOP`, `GO BOTTOM`, forward `SKIP`, `RECNO()`, `EOF()`, and `DELETED()`. Table acquisition from inside a PRG and backward navigation are pending. The navigation regression covers the last physical row, the last visible row, and tables with zero visible rows.
 
 The CLI reads regular files up to 1 MiB for PRG scripts and 128 MiB for DBFs. Usage errors exit with status 2. Execution and input errors exit with status 1.
 
