@@ -27,15 +27,23 @@ pub struct Args {
     table: Option<(String, PathBuf)>,
     initializers: Vec<String>,
     actions: Vec<Action>,
+    web_port: Option<u16>,
 }
 
 impl Args {
-    pub fn parse(path: &OsStr, options: &[OsString], run: bool) -> Option<Self> {
+    pub fn parse(path: &OsStr, options: &[OsString], mode: &str) -> Option<Self> {
+        let serve = mode == "serve";
+        let run = match mode {
+            "render" => false,
+            "run" | "serve" => true,
+            _ => return None,
+        };
         let mut libraries = Vec::new();
         let mut html = None;
         let mut table = None;
         let mut initializers = Vec::new();
         let mut actions = Vec::new();
+        let mut port = None;
         let (pairs, remainder) = options.as_chunks::<2>();
         if !remainder.is_empty() {
             return None;
@@ -56,20 +64,21 @@ impl Args {
                     }
                     initializers.push(name.to_owned());
                 }
-                "--select" if run && actions.len() < 128 => {
+                "--port" if serve && port.is_none() => port = Some(value.to_str()?.parse().ok()?),
+                "--select" if mode == "run" && actions.len() < 128 => {
                     let (control, index) = value.to_str()?.split_once(':')?;
                     if !identifier(control) {
                         return None;
                     }
                     actions.push(Action::Select(control.to_owned(), index.parse().ok()?));
                 }
-                "--move" if run && actions.len() < 128 => {
+                "--move" if mode == "run" && actions.len() < 128 => {
                     actions.push(Action::Move(Move::parse(value.to_str()?)?))
                 }
                 "--library" if libraries.len() < MAX_LIBRARY_COUNT => {
                     libraries.push(PathBuf::from(value))
                 }
-                "--format" if html.is_none() => {
+                "--format" if !serve && html.is_none() => {
                     html = Some(match value.to_str()? {
                         "html" => true,
                         "tsv" if !run => false,
@@ -88,11 +97,12 @@ impl Args {
             table,
             initializers,
             actions,
+            web_port: serve.then_some(port.unwrap_or(0)),
         })
     }
 }
 
-fn identifier(value: &str) -> bool {
+pub fn identifier(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
         && value
@@ -148,6 +158,10 @@ pub fn execute(args: Args, output: &mut impl Write) -> Result<(), Box<dyn Error>
             .as_ref()
             .zip(bound.as_ref())
             .map(|((alias, _), table)| (alias.as_str(), table));
+        if let Some(port) = args.web_port {
+            let session = form_runtime::Session::open(&mut controls, table, &args.initializers)?;
+            return crate::form_web::serve(port, &form, session, output);
+        }
         let trace = (!args.html).then_some(output as &mut dyn Write);
         let lists = form_runtime::run(
             &mut controls,

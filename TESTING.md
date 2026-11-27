@@ -1,6 +1,6 @@
 # Testing
 
-The workspace uses Rust 1.99.1 with edition 2024. The lockfile represents a dependency-free package. Run the same checks as CI from the repository root.
+The workspace uses Rust 1.99.1 with edition 2024. The lockfile pins the browser transport and its dependencies. Run the same checks as CI from the repository root.
 
 ```sh
 cargo fmt --all -- --check

@@ -39,7 +39,7 @@ impl Move {
         }
     }
 
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::First => "first",
             Self::Previous => "previous",
@@ -51,7 +51,7 @@ impl Move {
 
 pub type Lists = BTreeMap<String, List>;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct List {
     pub items: Vec<String>,
     pub selected: Option<usize>,
@@ -64,30 +64,14 @@ pub fn run(
     actions: &[Action],
     trace: Option<&mut dyn Write>,
 ) -> Result<Lists, String> {
-    let mut session = Session::new(controls, table)?;
-    session.refresh()?;
-    for name in initializers {
-        let index = session.index(name)?;
-        session.dispatch(index, "Init")?;
-    }
+    let mut session = Session::open(controls, table, initializers)?;
     let mut rows = Vec::new();
     if trace.is_some() {
         rows.extend_from_slice(b"action\trecno\tcontrol\tclass\tvalue\titems\n");
         session.snapshot("open", &mut rows)?;
     }
     for action in actions {
-        let name = match action {
-            Action::Move(direction) => {
-                session.navigate(*direction)?;
-                direction.name().to_owned()
-            }
-            Action::Select(control, choice) => {
-                let index = session.index(control)?;
-                session.select(index, *choice)?;
-                session.dispatch(index, "InteractiveChange")?;
-                format!("select:{control}:{choice}")
-            }
-        };
+        let name = session.apply(action)?;
         if trace.is_some() {
             session.snapshot(&name, &mut rows)?;
         }
@@ -98,7 +82,7 @@ pub fn run(
     Ok(session.lists)
 }
 
-struct Session<'a, 'table> {
+pub struct Session<'a, 'table> {
     controls: &'a mut [Object],
     names: HashMap<String, usize>,
     table: Option<&'table Table<'table>>,
@@ -109,6 +93,51 @@ struct Session<'a, 'table> {
 }
 
 impl<'a, 'table> Session<'a, 'table> {
+    pub fn open(
+        controls: &'a mut [Object],
+        input: Option<(&str, &'table Table<'table>)>,
+        initializers: &[String],
+    ) -> Result<Self, String> {
+        let mut session = Self::new(controls, input)?;
+        session.refresh()?;
+        for name in initializers {
+            let index = session.index(name)?;
+            session.dispatch(index, "Init")?;
+        }
+        Ok(session)
+    }
+
+    pub fn controls(&self) -> &[Object] {
+        self.controls
+    }
+
+    pub fn lists(&self) -> &Lists {
+        &self.lists
+    }
+
+    pub fn record(&self) -> Option<(usize, usize)> {
+        self.table.map(|table| {
+            (
+                self.position.map_or(0, |position| position + 1),
+                table.record_count,
+            )
+        })
+    }
+
+    pub fn apply(&mut self, action: &Action) -> Result<String, String> {
+        match action {
+            Action::Move(direction) => {
+                self.navigate(*direction)?;
+                Ok(direction.name().to_owned())
+            }
+            Action::Select(control, choice) => {
+                let index = self.index(control)?;
+                self.change(index, *choice)?;
+                Ok(format!("select:{control}:{choice}"))
+            }
+        }
+    }
+
     fn new(
         controls: &'a mut [Object],
         input: Option<(&str, &'table Table<'table>)>,
@@ -185,6 +214,7 @@ impl<'a, 'table> Session<'a, 'table> {
             let record = self
                 .position
                 .and_then(|position| table.records().nth(position));
+            let mut values = Vec::with_capacity(self.bindings.len());
             for &(control, field) in &self.bindings {
                 let value = record
                     .as_ref()
@@ -205,6 +235,9 @@ impl<'a, 'table> Session<'a, 'table> {
                     }
                     None => String::new(),
                 };
+                values.push((control, property));
+            }
+            for (control, property) in values {
                 let control = &mut self.controls[control];
                 control.properties.insert("value".into(), property);
                 if control.base_class.eq_ignore_ascii_case("checkbox") {
@@ -219,6 +252,7 @@ impl<'a, 'table> Session<'a, 'table> {
 
     fn navigate(&mut self, direction: Move) -> Result<(), String> {
         let table = self.table.ok_or("navigation requires a bound table")?;
+        let original = self.position;
         if let Some(position) = self.position {
             let last = table.record_count - 1;
             self.position = Some(match direction {
@@ -228,7 +262,11 @@ impl<'a, 'table> Session<'a, 'table> {
                 Move::Last => last,
             });
         }
-        self.refresh()
+        if let Err(error) = self.refresh() {
+            self.position = original;
+            return Err(error);
+        }
+        Ok(())
     }
 
     fn select(&mut self, control: usize, choice: usize) -> Result<(), String> {
@@ -239,6 +277,31 @@ impl<'a, 'table> Session<'a, 'table> {
         let value = list.items.get(index).ok_or_else(invalid)?;
         list.selected = Some(index);
         object.properties.insert("value".into(), quote(value));
+        Ok(())
+    }
+
+    fn change(&mut self, control: usize, choice: usize) -> Result<(), String> {
+        let name = self.controls[control].name.clone();
+        let list = self.lists.get(&name).cloned();
+        let values: Vec<_> = self
+            .controls
+            .iter()
+            .map(|object| object.properties.get("value").cloned())
+            .collect();
+        self.select(control, choice)?;
+        if let Err(error) = self.dispatch(control, "InteractiveChange") {
+            for (object, value) in self.controls.iter_mut().zip(values) {
+                if let Some(value) = value {
+                    object.properties.insert("value".into(), value);
+                } else {
+                    object.properties.remove("value");
+                }
+            }
+            if let Some(list) = list {
+                self.lists.insert(name, list);
+            }
+            return Err(error);
+        }
         Ok(())
     }
 

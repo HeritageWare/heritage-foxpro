@@ -8,7 +8,8 @@ const HEAD: &str = r#"<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+"#;
+const STYLE: &str = r#"
 <style>
 :root { color-scheme: light; font: 8pt "MS Sans Serif", Tahoma, Arial, sans-serif; }
 body { margin: 8px; color: #161616; }
@@ -30,6 +31,9 @@ body { margin: 8px; color: #161616; }
 .editbox { resize: none; }
 .commandbutton { padding: 0 2px; }
 .label[data-disabled], .checkbox[data-disabled] { color: GrayText; }
+.record-navigation { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; padding: 6px; border-top: 1px solid #b8b8b8; }
+.record-navigation output { margin-left: auto; }
+#event-error { margin: 6px 0; }
 </style>
 <title>"#;
 
@@ -43,6 +47,31 @@ pub fn html_with_lists(
     lists: &Lists,
     output: &mut impl Write,
 ) -> io::Result<()> {
+    render(form, controls, lists, None, output)
+}
+
+pub struct Live {
+    pub record: Option<(usize, usize)>,
+    pub revision: u64,
+}
+
+pub fn html_live(
+    form: &Object,
+    controls: &[&Object],
+    lists: &Lists,
+    live: Live,
+    output: &mut impl Write,
+) -> io::Result<()> {
+    render(form, controls, lists, Some(live), output)
+}
+
+fn render(
+    form: &Object,
+    controls: &[&Object],
+    lists: &Lists,
+    live: Option<Live>,
+    output: &mut impl Write,
+) -> io::Result<()> {
     let caption = Caption::new(property(form, "caption").map_or(&form.name, literal));
     let title = caption.plain();
     let title = if title.is_empty() { "Form" } else { &title };
@@ -50,11 +79,27 @@ pub fn html_with_lists(
     let height = dimension(form, "height").unwrap_or(250);
 
     output.write_all(HEAD.as_bytes())?;
+    write!(
+        output,
+        "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'"
+    )?;
+    if live.is_some() {
+        write!(output, "; script-src 'self'; connect-src 'self'")?;
+    }
+    writeln!(output, "\">")?;
+    if live.is_some() {
+        writeln!(output, "<script src=\"/events.js\" defer></script>")?;
+    }
+    output.write_all(STYLE.as_bytes())?;
     escape(title, output)?;
     write!(
         output,
-        "</title></head><body>\n<main class=\"window\" aria-labelledby=\"form-title\" style=\"width:{width}px\"><h1 class=\"titlebar\" id=\"form-title\">"
+        "</title></head><body>\n<main class=\"window\" aria-labelledby=\"form-title\" style=\"width:{width}px\""
     )?;
+    if let Some(live) = &live {
+        write!(output, " data-revision=\"{}\"", live.revision)?;
+    }
+    write!(output, "><h1 class=\"titlebar\" id=\"form-title\">")?;
     escape(title, output)?;
     write!(
         output,
@@ -71,29 +116,89 @@ pub fn html_with_lists(
         .collect();
     let enabled_input =
         |item: &Control<'_>| form_enabled && item.focusable() && !is_false(item.object, "enabled");
-    for group in items.split_inclusive(enabled_input) {
-        let target = group
-            .last()
-            .filter(|item| enabled_input(item))
-            .map(|item| item.index);
-        let mut associated_label = false;
-        for control in group {
-            let label_target = target.filter(|_| {
-                control.class == "label"
-                    && control.caption.key.is_some()
-                    && !is_false(control.object, "enabled")
-            });
-            associated_label |= label_target.is_some();
+    if live.is_some() {
+        let labels: Vec<_> = items
+            .iter()
+            .filter(|label| label.class == "label" && label.caption.key.is_some())
+            .filter_map(|label| {
+                items
+                    .iter()
+                    .filter(|control| {
+                        enabled_input(control)
+                            && control.class == "combobox"
+                            && lists.contains_key(&control.object.name)
+                            && control.left >= label.left + label.width
+                            && control.top < label.top + label.height
+                            && label.top < control.top + control.height
+                    })
+                    .min_by_key(|control| control.left)
+                    .map(|control| (label.index, control.index))
+            })
+            .collect();
+        for control in &items {
             control.write(
                 form_enabled,
-                label_target,
-                associated_label && target == Some(control.index),
+                labels
+                    .iter()
+                    .find_map(|&(label, target)| (label == control.index).then_some(target)),
+                labels.iter().any(|&(_, target)| target == control.index),
                 lists.get(&control.object.name),
+                true,
                 output,
             )?;
         }
+    } else {
+        for group in items.split_inclusive(enabled_input) {
+            let target = group
+                .last()
+                .filter(|item| enabled_input(item))
+                .map(|item| item.index);
+            let mut associated_label = false;
+            for control in group {
+                let label_target = target.filter(|_| {
+                    control.class == "label"
+                        && control.caption.key.is_some()
+                        && !is_false(control.object, "enabled")
+                });
+                associated_label |= label_target.is_some();
+                control.write(
+                    form_enabled,
+                    label_target,
+                    associated_label && target == Some(control.index),
+                    lists.get(&control.object.name),
+                    false,
+                    output,
+                )?;
+            }
+        }
     }
-    writeln!(output, "</div></main></body></html>")
+    write!(output, "</div>")?;
+    if let Some(live) = live {
+        if let Some((position, total)) = live.record {
+            write!(
+                output,
+                "<nav class=\"record-navigation\" aria-label=\"Record navigation\">"
+            )?;
+            for (key, label, enabled) in [
+                ("first", "First", position > 1),
+                ("previous", "Previous", position > 1),
+                ("next", "Next", position > 0 && position < total),
+                ("last", "Last", position > 0 && position < total),
+            ] {
+                let disabled = if enabled { "" } else { " disabled" };
+                write!(
+                    output,
+                    "<button type=\"button\" data-move=\"{key}\"{disabled}>{label}</button>"
+                )?;
+            }
+            write!(
+                output,
+                "<output data-recno=\"{position}\" aria-live=\"polite\">{position} / {total}</output></nav>"
+            )?;
+        }
+        write!(output, "<p id=\"event-error\" role=\"alert\" hidden></p>")?;
+    }
+    writeln!(output, "</main></body></html>")
 }
 
 struct Control<'a> {
@@ -150,12 +255,17 @@ impl<'a> Control<'a> {
         label_target: Option<usize>,
         associated_label: bool,
         list: Option<&List>,
+        live: bool,
         output: &mut impl Write,
     ) -> io::Result<()> {
         let object = self.object;
         let class = self.class;
         let caption = &self.caption;
-        let disabled = !form_enabled || is_false(object, "enabled");
+        let value = property(object, "value").map_or("", literal);
+        let dispatchable = class == "combobox" && list.is_some();
+        let disabled = !form_enabled
+            || is_false(object, "enabled")
+            || (live && self.focusable() && !dispatchable);
         let tag = match class {
             "label" if label_target.is_some() => "label",
             "label" => "span",
@@ -181,6 +291,12 @@ impl<'a> Control<'a> {
         appearance(object, class, output)?;
         write!(output, "\"")?;
         attribute("data-vfp-name", &object.name, output)?;
+        if live && dispatchable {
+            write!(output, " data-form-select")?;
+        }
+        if live && class == "checkbox" {
+            attribute("data-vfp-value", value, output)?;
+        }
         if let Some(tooltip) = property(object, "tooltiptext").map(literal) {
             attribute("title", tooltip, output)?;
         }
@@ -198,7 +314,6 @@ impl<'a> Control<'a> {
             self.input_attributes(disabled, associated_label, output)?;
         }
 
-        let value = property(object, "value").map_or("", literal);
         match class {
             "textbox" => {
                 write!(output, " type=\"text\"")?;

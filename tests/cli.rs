@@ -1,10 +1,12 @@
 //! Implementation and integration checks with independently authored inputs.
 
 use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 struct Fixture(PathBuf);
 static FIXTURE_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
@@ -217,8 +219,7 @@ fn form_render_resolves_explicit_class_properties_and_escapes_labels() {
     assert_eq!(fs::read(&path.0).unwrap(), table);
 }
 
-#[test]
-fn form_run_dispatches_stored_change_and_refreshes_read_only_binding() {
+fn bound_form_fixture() -> (Fixture, PathBuf, Vec<u8>) {
     let (table, memo) = object_pair_with_methods(&[
         [
             "form",
@@ -263,6 +264,12 @@ fn form_run_dispatches_stored_change_and_refreshes_read_only_binding() {
     let data = synthetic_table();
     let file = folder.join("items.dbf");
     fs::write(&file, &data).unwrap();
+    (form, file, data)
+}
+
+#[test]
+fn form_run_dispatches_stored_change_and_refreshes_read_only_binding() {
+    let (form, file, data) = bound_form_fixture();
     let option = format!("items={}", file.display());
     let args = [
         "--table",
@@ -289,6 +296,89 @@ fn form_run_dispatches_stored_change_and_refreshes_read_only_binding() {
     assert!(text.contains("<option>.F.</option><option selected>.T.</option>"));
     assert!(text.contains("value=\"é  \""));
     assert_eq!(fs::read(file).unwrap(), data);
+}
+
+#[test]
+fn form_server_dispatches_same_origin_actions_and_preserves_state_on_error() {
+    let (form, file, data) = bound_form_fixture();
+    let child = Command::new(env!("CARGO_BIN_EXE_heritage-foxpro"))
+        .args(["form", "serve"])
+        .arg(&form.0)
+        .arg("--table")
+        .arg(format!("items={}", file.display()))
+        .args(["--init", "Choices"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut server = FormServer(child);
+    let mut url = String::new();
+    BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut url)
+        .unwrap();
+    let host = url
+        .trim()
+        .strip_prefix("http://")
+        .unwrap()
+        .strip_suffix('/')
+        .unwrap();
+    assert!(host.starts_with("127.0.0.1:"));
+
+    let get = || {
+        http(
+            host,
+            &format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"),
+        )
+    };
+    let post = |origin, action: &str| {
+        http(
+            host,
+            &format!(
+                "POST /event HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\nContent-Type: text/plain\r\nX-HeritageWare-Event: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{action}",
+                action.len(),
+            ),
+        )
+    };
+
+    let initial = get();
+    assert!(initial.starts_with("HTTP/1.1 200"));
+    assert!(initial.contains("data-recno=\"1\""));
+    let denied = post("http://example.invalid", "move:next");
+    assert!(denied.starts_with("HTTP/1.1 403"));
+    assert!(get().contains("data-revision=\"0\""));
+
+    let origin = format!("http://{host}");
+    let selected = post(&origin, "select:Choices:2");
+    assert!(selected.starts_with("HTTP/1.1 200"));
+    assert!(selected.contains("<option selected>.T.</option>"));
+    assert!(selected.contains("data-vfp-value=\".T.\""));
+    let invalid = post(&origin, "select:Choices:99");
+    assert!(invalid.starts_with("HTTP/1.1 422"));
+    assert!(get().contains("data-revision=\"1\""));
+    let second = post(&origin, "move:next");
+    assert!(second.starts_with("HTTP/1.1 200"));
+    assert!(second.contains("data-recno=\"2\""));
+    assert!(second.contains("value=\"é  \""));
+    assert_eq!(fs::read(file).unwrap(), data);
+}
+
+struct FormServer(Child);
+
+impl Drop for FormServer {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn http(host: &str, request: &str) -> String {
+    let mut socket = TcpStream::connect(host).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    socket.write_all(request.as_bytes()).unwrap();
+    let mut response = String::new();
+    socket.read_to_string(&mut response).unwrap();
+    response
 }
 
 fn object_pair(rows: &[[&str; 6]]) -> (Vec<u8>, Vec<u8>) {

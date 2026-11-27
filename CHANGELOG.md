@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Serve a read-only form session on loopback with browser selection and record navigation.
+
 - Dispatch a bounded subset of stored form events and refresh read-only DBF controls.
 
 - Read form metadata from SCX/SCT and render a subset of control layouts as standalone HTML.

@@ -24,4 +24,15 @@ cargo run --locked -- form run /path/to/dialog.scx --table inventory=/path/to/it
 
 For a supported ComboBox, `--init name` dispatches its stored Init handler. It supports literal `AddItem` calls and a one-based `ListIndex`. After initialization, `--select name:index` changes the list selection and dispatches its stored InteractiveChange handler. The supported transfer to an unbound CheckBox accepts logical values, NULL and the integers 0, 1 and 2. The runtime recognizes this operation from the stored method source and converts a restricted literal. General EVAL expressions, arbitrary methods, and inherited event dispatch are outside this profile.
 
-Execute `--move first|previous|next|last` to refresh bound controls. These are host actions over the DBF. They clamp at the ends of the table. The actions run in command-line order after initialization. `--format trace` records the resulting control values and physical record number at every step. The default HTML output shows the final state. Bound values are read-only in the preview. The HTML exports do not connect browser events back to the Rust session.
+Execute `--move first|previous|next|last` to refresh bound controls. These are host actions over the DBF. They clamp at the ends of the table. The actions run in command-line order after initialization. `--format trace` records the resulting control values and physical record number at every step. The default HTML output shows the final state. Bound values are read-only in the preview. For a browser session, use the serve command below.
+
+## Interactive browser session
+
+```sh
+cargo run --locked -- form serve /path/to/dialog.scx --library /path/to/controls.vcx \
+  --table inventory=/path/to/items.dbf --init Choice
+```
+
+Open the URL printed by the command. The server listens on IPv4 loopback and chooses a free port by default. Use `--port` to select a local port. End the process with Ctrl+C. Each invocation hosts one form session shared by tabs that open its URL.
+
+Changing an initialized ComboBox sends the selection to Rust. The record navigator sends the corresponding read-only movement to the same runtime. The browser applies the HTML state returned by Rust. The navigation buttons are host controls. Browser actions for other saved controls and inherited VFP button methods remain outside the current event profile.
