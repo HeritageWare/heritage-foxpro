@@ -1,6 +1,7 @@
 use std::io::{self, Write};
 
 use heritage_foxpro::sql::{Relation, Value};
+use heritage_foxpro::text::decode_windows_1252;
 
 use crate::write_escaped;
 
@@ -150,19 +151,4 @@ fn fixed(value: i128) -> String {
     let magnitude = value.unsigned_abs();
     let sign = if value < 0 { "-" } else { "" };
     format!("{sign}{}.{:04}", magnitude / 10_000, magnitude % 10_000)
-}
-
-pub fn decode_windows_1252(bytes: &[u8]) -> String {
-    const EXTENDED: [char; 32] = [
-        '€', '\u{0081}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{008d}', 'Ž',
-        '\u{008f}', '\u{0090}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ',
-        '\u{009d}', 'ž', 'Ÿ',
-    ];
-    bytes
-        .iter()
-        .map(|&byte| match byte {
-            0x80..=0x9F => EXTENDED[usize::from(byte - 0x80)],
-            _ => char::from(byte),
-        })
-        .collect()
 }

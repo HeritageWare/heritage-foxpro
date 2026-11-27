@@ -159,3 +159,113 @@ fn synthetic_table() -> Vec<u8> {
     data.extend_from_slice(&(-25_000_i64).to_le_bytes());
     data
 }
+
+#[test]
+fn form_render_resolves_explicit_class_properties_and_escapes_labels() {
+    let (table, memo) = object_pair(&[
+        [
+            "form",
+            "",
+            "form",
+            "Demo",
+            "",
+            "Width = 200\r\nHeight = 100\r\nCaption = \"A < B\"",
+        ],
+        [
+            "action",
+            "..\\controls.vcx",
+            "commandbutton",
+            "Run",
+            "Demo",
+            "Left = 17\r\nTop = 19\r\nCaption = \"Run & review\"",
+        ],
+    ]);
+    let (classes, class_memos) = object_pair(&[[
+        "commandbutton",
+        "",
+        "commandbutton",
+        "action",
+        "",
+        "Width = 100\r\nHeight = 24",
+    ]]);
+    let path = Fixture::new("demo.scx", &table);
+    let folder = path.0.parent().unwrap();
+    fs::write(folder.join("demo.sct"), memo).unwrap();
+    let class_path = folder.join("controls.vcx");
+    fs::write(&class_path, classes).unwrap();
+    fs::write(folder.join("controls.vct"), class_memos).unwrap();
+    let missing_library = path.invoke(&["form", "render"], &[]);
+    assert_eq!(missing_library.status.code(), Some(1));
+
+    let class_path = class_path.to_str().unwrap();
+    let html = path.invoke(&["form", "render"], &["--library", class_path]);
+    assert!(html.status.success(), "{html:?}");
+    let html = String::from_utf8(html.stdout).unwrap();
+    assert!(html.contains("A &lt; B"));
+    assert!(html.contains("Run &amp; review"));
+
+    let tsv = path.invoke(
+        &["form", "render"],
+        &["--format", "tsv", "--library", class_path],
+    );
+    assert!(tsv.status.success(), "{tsv:?}");
+    assert!(
+        String::from_utf8(tsv.stdout)
+            .unwrap()
+            .contains("Run\tDemo\taction\tcommandbutton\t17\t19\t100\t24")
+    );
+    assert_eq!(fs::read(&path.0).unwrap(), table);
+}
+
+fn object_pair(rows: &[[&str; 6]]) -> (Vec<u8>, Vec<u8>) {
+    let columns = [
+        "CLASS",
+        "CLASSLOC",
+        "BASECLASS",
+        "OBJNAME",
+        "PARENT",
+        "PROPERTIES",
+    ];
+    let header = 32 + (columns.len() + 1) * 32 + 1 + 263;
+    let width = 9 + columns.len() * 4;
+    let mut table = vec![0; header];
+    let mut memo = vec![0; 512];
+    memo[7] = 1;
+    table[0] = 0x30;
+    table[28] = 2;
+    table[29] = 0x57;
+    table[4..8].copy_from_slice(&u32::try_from(rows.len()).unwrap().to_le_bytes());
+    table[8..10].copy_from_slice(&u16::try_from(header).unwrap().to_le_bytes());
+    table[10..12].copy_from_slice(&u16::try_from(width).unwrap().to_le_bytes());
+    table[32..40].copy_from_slice(b"PLATFORM");
+    table[43] = b'C';
+    table[44..48].copy_from_slice(&1_u32.to_le_bytes());
+    table[48] = 8;
+    for (index, name) in columns.iter().enumerate() {
+        let start = 64 + 32 * index;
+        table[start..start + name.len()].copy_from_slice(name.as_bytes());
+        table[start + 11] = b'M';
+        table[start + 12..start + 16]
+            .copy_from_slice(&u32::try_from(9 + 4 * index).unwrap().to_le_bytes());
+        table[start + 16] = 4;
+    }
+    table[64 + columns.len() * 32] = 0x0D;
+    for row in rows {
+        table.extend_from_slice(b" WINDOWS ");
+        for value in row {
+            let pointer = if value.is_empty() {
+                0
+            } else {
+                let pointer = u32::try_from(memo.len()).unwrap();
+                memo.extend_from_slice(&1_u32.to_be_bytes());
+                memo.extend_from_slice(&u32::try_from(value.len()).unwrap().to_be_bytes());
+                memo.extend_from_slice(value.as_bytes());
+                pointer
+            };
+            table.extend_from_slice(&pointer.to_le_bytes());
+        }
+    }
+    let next_block = u32::try_from(memo.len()).unwrap();
+    memo[..4].copy_from_slice(&next_block.to_be_bytes());
+    (table, memo)
+}

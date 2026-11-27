@@ -1,0 +1,199 @@
+use std::collections::HashMap;
+use std::error::Error;
+use std::ffi::{OsStr, OsString};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use heritage_foxpro::forms::{self, Object};
+
+use crate::{form_output, read_input, write_escaped};
+
+const MAX_LIBRARY_COUNT: usize = 16;
+const MAX_FORM_BYTES: usize = 32 * 1024 * 1024;
+const MAX_CLASS_DEPTH: usize = 16;
+
+pub struct Args {
+    source: PathBuf,
+    libraries: Vec<PathBuf>,
+    html: bool,
+}
+
+impl Args {
+    pub fn parse(path: &OsStr, options: &[OsString]) -> Option<Self> {
+        let mut libraries = Vec::new();
+        let mut html = None;
+        let (pairs, remainder) = options.as_chunks::<2>();
+        if !remainder.is_empty() {
+            return None;
+        }
+        for [option, value] in pairs {
+            match option.to_str()? {
+                "--library" if libraries.len() < MAX_LIBRARY_COUNT => {
+                    libraries.push(PathBuf::from(value))
+                }
+                "--format" if html.is_none() => {
+                    html = Some(match value.to_str()? {
+                        "html" => true,
+                        "tsv" => false,
+                        _ => return None,
+                    })
+                }
+                _ => return None,
+            }
+        }
+        Some(Self {
+            source: PathBuf::from(path),
+            libraries,
+            html: html.unwrap_or(true),
+        })
+    }
+}
+
+pub fn execute(args: Args, output: &mut impl Write) -> Result<(), Box<dyn Error>> {
+    let mut libraries = HashMap::new();
+    for path in &args.libraries {
+        let library = load_pair(path, "vcx", "vct")?;
+        let name = library_key(
+            path.file_name()
+                .and_then(OsStr::to_str)
+                .ok_or("expected a UTF-8 class library filename")?,
+        );
+        if libraries.insert(name.clone(), library).is_some() {
+            return Err(format!("duplicate class library {name}").into());
+        }
+    }
+    let mut objects = load_pair(&args.source, "scx", "sct")?;
+    let mut roots = objects.iter().enumerate().filter(|(_, object)| {
+        object.parent.is_empty() && object.base_class.eq_ignore_ascii_case("form")
+    });
+    let (index, _) = roots.next().ok_or("form has no top-level Form record")?;
+    if roots.next().is_some() {
+        return Err("multiple top-level forms are outside the preview profile".into());
+    }
+    let mut form = objects.remove(index);
+    inherit(&mut form, &libraries, 0)?;
+    let mut controls = Vec::new();
+    for object in &mut objects {
+        if object.parent.eq_ignore_ascii_case(&form.name) && visual_class(&object.base_class) {
+            inherit(object, &libraries, 0)?;
+            controls.push(&*object);
+        }
+    }
+    if args.html {
+        form_output::html(&form, &controls, output)?;
+    } else {
+        tsv(&form, &controls, output)?;
+    }
+    Ok(())
+}
+
+fn load_pair(path: &Path, primary: &str, extension: &str) -> Result<Vec<Object>, Box<dyn Error>> {
+    if !path
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(primary))
+    {
+        return Err(format!("expected a .{primary} file: {}", path.display()).into());
+    }
+    let mut sidecar = path.with_extension(extension);
+    if !sidecar.try_exists()? {
+        sidecar = path.with_extension(extension.to_ascii_uppercase());
+    }
+    let table = read_input(path, MAX_FORM_BYTES)?;
+    let memo = read_input(&sidecar, MAX_FORM_BYTES)?;
+    forms::parse(&table, &memo).map_err(|error| format!("{}: {error}", path.display()).into())
+}
+
+fn library_key(path: &str) -> String {
+    path.rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+fn inherit(
+    object: &mut Object,
+    libraries: &HashMap<String, Vec<Object>>,
+    depth: usize,
+) -> Result<(), String> {
+    if object.class_location.is_empty() {
+        if !object.class.eq_ignore_ascii_case(&object.base_class) {
+            return Err(format!("unsupported inline class {}", object.class));
+        }
+        return Ok(());
+    }
+    if depth == MAX_CLASS_DEPTH {
+        return Err("form class inheritance limit exceeded".into());
+    }
+    let library = library_key(&object.class_location);
+    let definitions = libraries
+        .get(&library)
+        .ok_or_else(|| format!("supply class library {library} with --library"))?;
+    let mut matches = definitions.iter().filter(|definition| {
+        definition.parent.is_empty()
+            && definition.name.eq_ignore_ascii_case(&object.class)
+            && definition
+                .base_class
+                .eq_ignore_ascii_case(&object.base_class)
+    });
+    let mut definition = matches
+        .next()
+        .ok_or_else(|| format!("class {} was not found in library {library}", object.class))?
+        .clone();
+    if matches.next().is_some() {
+        return Err(format!(
+            "ambiguous class {} in library {library}",
+            object.class
+        ));
+    }
+    inherit(&mut definition, libraries, depth + 1)?;
+    definition.properties.append(&mut object.properties);
+    object.properties = definition.properties;
+    Ok(())
+}
+
+fn visual_class(class: &str) -> bool {
+    [
+        "label",
+        "shape",
+        "textbox",
+        "editbox",
+        "listbox",
+        "checkbox",
+        "combobox",
+        "commandbutton",
+        "container",
+    ]
+    .iter()
+    .any(|supported| class.eq_ignore_ascii_case(supported))
+}
+
+fn tsv(form: &Object, controls: &[&Object], output: &mut impl Write) -> io::Result<()> {
+    writeln!(
+        output,
+        "name\tparent\tclass\tbase-class\tleft\ttop\twidth\theight\tcaption\tvalue"
+    )?;
+    for object in std::iter::once(form).chain(controls.iter().copied()) {
+        let fields = [
+            &object.name,
+            &object.parent,
+            &object.class,
+            &object.base_class,
+        ];
+        for field in fields {
+            write_escaped(field.as_bytes(), output)?;
+            write!(output, "\t")?;
+        }
+        for key in ["left", "top", "width", "height", "caption"] {
+            if let Some(value) = object.properties.get(key) {
+                write_escaped(value.as_bytes(), output)?;
+            }
+            write!(output, "\t")?;
+        }
+        if let Some(value) = object.properties.get("value") {
+            write_escaped(value.as_bytes(), output)?;
+        }
+        writeln!(output)?;
+    }
+    Ok(())
+}

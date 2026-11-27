@@ -7,10 +7,13 @@ use std::process::ExitCode;
 
 use heritage_foxpro::{dbf, prg, sql};
 
+mod form_cli;
+mod form_output;
 mod sql_output;
 
 const HELP: &str = "Usage:
   heritage-foxpro run <file.prg> [--table <file.dbf>]
+  heritage-foxpro form render <file.scx> [--library <file.vcx>]... [--format html|tsv]
   heritage-foxpro dbf inspect <file.dbf>
   heritage-foxpro dbf rows <file.dbf> [--deleted on|off]
   heritage-foxpro sql query <file.qpr> --data-dir <dir> [--database <name>] [--format tsv|html]
@@ -24,6 +27,7 @@ enum Command {
     Inspect(OsString),
     Rows(OsString, bool),
     Query(QueryArgs),
+    Form(form_cli::Args),
 }
 
 struct QueryArgs {
@@ -53,6 +57,11 @@ fn main() -> ExitCode {
 fn parse_args(args: &[OsString]) -> Option<Command> {
     let keyword = |index: usize| args.get(index).and_then(|arg| arg.to_str());
     match args {
+        [_, _, path, options @ ..]
+            if keyword(0) == Some("form") && keyword(1) == Some("render") =>
+        {
+            form_cli::Args::parse(path, options).map(Command::Form)
+        }
         [_, _, path, options @ ..] if keyword(0) == Some("sql") && keyword(1) == Some("query") => {
             query_args(path, options).map(Command::Query)
         }
@@ -146,13 +155,14 @@ fn execute(command: Command, output: &mut impl Write) -> Result<(), Box<dyn Erro
             rows(&table, hide_deleted, output)?;
         }
         Command::Query(args) => execute_query(args, output)?,
+        Command::Form(args) => form_cli::execute(args, output)?,
     }
     Ok(())
 }
 
 fn execute_query(args: QueryArgs, output: &mut impl Write) -> Result<(), Box<dyn Error>> {
     let input = read_input(&args.source, MAX_PRG_BYTES)?;
-    let source = sql_output::decode_windows_1252(&input);
+    let source = heritage_foxpro::text::decode_windows_1252(&input);
     let query = sql::Select::parse(&source)?;
     let mut files = std::collections::HashMap::new();
     let tables = query.tables();
