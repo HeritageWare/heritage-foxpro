@@ -1,0 +1,14 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "heritage-foxpro"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99.1"
+license = "Apache-2.0"
+description = "An independent runtime and data engine for Visual FoxPro"
+publish = false
+
+[lints.rust]
+unsafe_code = "forbid"

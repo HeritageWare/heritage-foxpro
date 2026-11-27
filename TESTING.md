@@ -1,5 +1,27 @@
 # Testing
 
-The repository currently contains project documentation. Add commands and native CI results alongside the first Rust workspace. Follow the [Foundation conformance and CI plan](https://github.com/heritageware/foundation/blob/main/CONFORMANCE.md).
+The workspace uses Rust 1.99.1 with edition 2024. The lockfile represents a dependency-free package. Run the same checks as CI from the repository root.
 
-Use synthetic or explicitly redistributable fixtures. Record exact reference versions and distinguish reference-verified, specification-derived, and implementation-only cases. Keep expected results independent of the implementation.
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+```
+
+The CI matrix configures Linux x86-64 and ARM64, macOS ARM64, and Windows x86-64. Native runner availability and results depend on executed jobs.
+
+## Case provenance
+
+The inline fixtures, CLI test inputs, and example PRGs are independently authored for HeritageWare under Apache-2.0. The tests cover specification-derived operations and implementation boundaries. They provide no full-product or SP2 validation claim. Follow the [Foundation conformance and CI plan](https://github.com/heritageware/foundation/blob/main/CONFORMANCE.md) for adding independently sourced expected results and expanding evidence.
+
+The read-only checks cover deleted-row visibility, physical positions, null flags, exact currency values, autoincrement metadata, opaque sidecar pointers, and malformed files. The checked-in PRG cases exercise ASCII scalar behavior, display newlines, and bounded control flow. Numeric display padding and scale remain pending.
+
+## CLI output
+
+`dbf inspect` emits tab-separated metadata and field descriptors. The optional `code-page` row reports a recognized mark. `dbf rows` emits a header followed by physical record number, deletion state, and field values. `N` denotes null and `V` prefixes non-null fields. Text, fixed-width decimal/date text, and opaque storage bytes preserve padding. Backslashes are escaped and bytes outside printable ASCII are written as `\xNN`. Currency has exactly four decimal places. Integers are signed decimal values. Logical values are `T`, `F`, or `?`.
+
+`dbf rows --deleted on` hides deleted rows while preserving physical record numbers. The default includes all records.
+
+A PRG run with `--table` gets one preopened read-only work area. It supports `RECCOUNT()`, `FCOUNT()`, `CPDBF()`, `SET DELETED ON/OFF`, `COUNT TO`, `GO TOP`, forward `SKIP`, `RECNO()`, `EOF()`, and `DELETED()`. Table acquisition from inside a PRG and navigation beyond the supported forward scan are pending.
+
+The CLI reads regular files up to 1 MiB for PRG scripts and 128 MiB for DBFs. Usage errors exit with status 2. Execution and input errors exit with status 1.

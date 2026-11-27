@@ -4,13 +4,24 @@ Independent Visual FoxPro 9.0 SP2 runtime, data engine, and tooling.
 
 Visual FoxPro 9.0 SP2 is the Foundation's flagship. Scope includes original PRG source, SQL, DBF and related data formats, object model, GUI and events, and original project and form assets. Execution of original compiled binaries is tracked separately.
 
-**Status:** Reference research. Implementation and conformance runs are future milestones.
+**Status:** Experimental native interpreter and read-only DBF tooling.
 
-## First milestone
+## Quick start
 
-Start with the [read-only DBF research profile](research/vfp-dbf-profile.md). Public compatibility reports describe the supported behavior, evidence class, and coverage of independently authored cases.
+The workspace pins Rust 1.99.1 and uses edition 2024. Run these examples from the repository root.
 
-See the [Foundation roadmap](https://github.com/heritageware/foundation/blob/main/ROADMAP.md), [compatibility policy](https://github.com/heritageware/foundation/blob/main/COMPATIBILITY.md), and [conformance plan](https://github.com/heritageware/foundation/blob/main/CONFORMANCE.md).
+```sh
+cargo run --locked -- run examples/scalars.prg
+cargo run --locked -- dbf inspect /path/to/table.dbf
+cargo run --locked -- dbf rows /path/to/table.dbf --deleted on
+cargo run --locked -- run examples/table-count.prg --table /path/to/table.dbf
+```
+
+- **PRG** supports ASCII character expressions, finite numeric expressions, logical and null values, memory variables, output, conditionals, bounded loops, and a small set of scalar functions. Numeric display uses a simplified decimal representation.
+- **DBF** reports fixed-width Visual FoxPro table layout, code-page marks, field flags for the supported types, physical row order, nullable fields, and exact four-place currency values. The reader opens files read-only. Memo pointers are available as raw bytes. See the [DBF profile](research/vfp-dbf-profile.md).
+- **Work area** supports read-only counts, metadata, and forward record navigation over one preopened table. The CLI supplies that table through `--table`.
+
+This milestone leaves SQL evaluation, write operations, memo and index sidecar interpretation, forms, the IDE, and compiled application execution pending. The public checks use independently authored inputs. See [Testing](TESTING.md) for the initial profile and evidence scope.
 
 This project is independent of the original vendors. Product names identify historical compatibility targets.
 

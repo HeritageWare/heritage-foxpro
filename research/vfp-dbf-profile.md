@@ -1,10 +1,10 @@
 # Read-only Visual FoxPro DBF research profile
 
-This is a specification-derived research draft. Byte-level results from the original product and execution results from HeritageWare are still pending. The first slice should inspect simple free tables with fixed-width fields and no sidecar dependencies. Proprietary reference files and application data stay private.
+This specification-derived profile documents the starting point for the read-only reader. The implementation reads supported fixed-width `0x30` and `0x31` tables, including nullable fields, current autoincrement values and their descriptor metadata. It preserves backlink bytes and treats memo pointers as opaque storage. The remaining research cases guide later profiles.
 
 ## Documented layout
 
-Offsets are zero-based. Relevant table header and field descriptor integers use little-endian byte order. The help documents `0x30` for VFP tables, `0x31` for autoincrement-enabled tables, and `0x32` for Varchar, Varbinary or Blob-enabled tables. Start with the constrained `0x30` subset. Include the other markers in identification cases and require separate evidence before supporting their field semantics. [Table File Structure](https://github.com/VFPX/HelpFile/blob/b911ff18b06f421ece242c1d4dfa9fb140864a4a/sources/dv_foxhelp/html/465e7a94-51b7-4e0c-98f9-432864fe5bcc.htm)
+Offsets are zero-based. Relevant table header and field descriptor integers use little-endian byte order. The help documents `0x30` for VFP tables, `0x31` for autoincrement-enabled tables, and `0x32` for Varchar, Varbinary or Blob-enabled tables. The current reader covers fixed-width `0x30` and `0x31` descriptors. Variable-length fields and the `0x32` layout need separate evidence. [Table File Structure](https://github.com/VFPX/HelpFile/blob/b911ff18b06f421ece242c1d4dfa9fb140864a4a/sources/dv_foxhelp/html/465e7a94-51b7-4e0c-98f9-432864fe5bcc.htm)
 
 | Bytes | Documented meaning | Initial research check |
 | --- | --- | --- |
