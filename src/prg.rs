@@ -66,7 +66,7 @@ impl std::error::Error for Error {}
 /// The entire program is parsed before execution. A runtime error can leave
 /// partial output. The writer remains owned by the caller.
 pub fn run(source: &str, output: &mut impl Write) -> Result<(), Error> {
-    run_program(source, None, output)
+    CommandSession::default().execute(source, output)
 }
 
 /// Runs a PRG with the supplied table in its current work area.
@@ -88,36 +88,64 @@ pub fn run_with_table(
     table: &Table<'_>,
     output: &mut impl Write,
 ) -> Result<(), Error> {
-    run_program(source, Some(table), output)
+    CommandSession::default().run_program(source, Some(table), output)
 }
 
-fn run_program(
-    source: &str,
-    table: Option<&Table<'_>>,
-    output: &mut impl Write,
-) -> Result<(), Error> {
-    let lines = lex(source)?;
-    let program = Parser {
-        lines: &lines,
-        next: 0,
+/// A bounded Command Window data session. Memory variables and SET EXACT
+/// persist between successful parses. Each command has a fresh step budget.
+pub struct CommandSession {
+    variables: HashMap<String, Variable>,
+    exact: bool,
+    string_work_left: usize,
+}
+
+impl Default for CommandSession {
+    fn default() -> Self {
+        Self {
+            variables: HashMap::new(),
+            exact: false,
+            string_work_left: MAX_STRING_WORK_BYTES,
+        }
     }
-    .block(0, false)?;
-    Runtime {
-        output,
-        variables: HashMap::new(),
-        work_area: table.map(|table| WorkArea {
-            table,
-            hide_deleted: false,
-            undeleted_count: None,
-            first_undeleted: None,
-            position: 0,
-        }),
-        exact: false,
-        steps_left: MAX_STEPS,
-        string_work_left: MAX_STRING_WORK_BYTES,
+}
+
+impl CommandSession {
+    pub fn execute(&mut self, source: &str, output: &mut impl Write) -> Result<(), Error> {
+        self.run_program(source, None, output)
     }
-    .block(&program)?;
-    Ok(())
+
+    fn run_program(
+        &mut self,
+        source: &str,
+        table: Option<&Table<'_>>,
+        output: &mut impl Write,
+    ) -> Result<(), Error> {
+        let lines = lex(source)?;
+        let program = Parser {
+            lines: &lines,
+            next: 0,
+        }
+        .block(0, false)?;
+        let mut runtime = Runtime {
+            output,
+            variables: std::mem::take(&mut self.variables),
+            work_area: table.map(|table| WorkArea {
+                table,
+                hide_deleted: false,
+                undeleted_count: None,
+                first_undeleted: None,
+                position: 0,
+            }),
+            exact: self.exact,
+            steps_left: MAX_STEPS,
+            string_work_left: self.string_work_left,
+        };
+        let result = runtime.block(&program);
+        self.variables = runtime.variables;
+        self.exact = runtime.exact;
+        self.string_work_left = runtime.string_work_left;
+        result.map(|_| ())
+    }
 }
 
 #[derive(Clone, Debug)]

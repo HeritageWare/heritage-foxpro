@@ -16,7 +16,7 @@ tools/macos/build-app.sh "$HOME/Applications/Heritage FoxPro.app"
 open "$HOME/Applications/Heritage FoxPro.app"
 ```
 
-Use **File → Open…** (Cmd+O) to choose a `.pjx` file or a folder containing projects. Keep the matching `.pjt` beside each project. Choose the common parent folder when projects share tables, forms, or class libraries across sibling folders. Select a project, then a member to inspect its source, table layout, or form. **Run** invokes the supported PRG, QPR, or SCX runtime for the selected member. The form opens in a separate window after you select **Open interactive form**.
+Use **Window → Command Window** to enter supported FoxPro statements and **File → Open…** (Cmd+O) to choose a `.pjx` file or a folder containing projects. Keep the matching `.pjt` beside each project. Choose the common parent folder when projects share tables, forms, or class libraries across sibling folders. Select a project and use **All**, **Data**, **Documents**, **Classes**, **Code**, or **Other** to find a member. Select the member to inspect its source, table layout, or form. **Project → Run File** or **Run** invokes the supported PRG, QPR, or SCX runtime for the selected member. The form opens in a separate window after you select **Open interactive form**.
 
 ```sh
 cargo run --locked -- ide --root /path/to/projects --open /path/to/projects/example.pjx

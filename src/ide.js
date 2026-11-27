@@ -5,6 +5,11 @@
   const openButton = document.getElementById("open-project");
   const projectPath = document.getElementById("project-path");
   const projectStatus = document.getElementById("project-status");
+  const tabs = document.getElementById("project-tabs");
+  const commandWindow = document.getElementById("command-window");
+  const commandInput = document.getElementById("command-input");
+  const commandHistory = document.getElementById("command-history");
+  const projectState = window.webkit?.messageHandlers?.projectState;
   const search = document.getElementById("member-search");
   const memberList = document.getElementById("member-list");
   const memberCount = document.getElementById("member-count");
@@ -32,6 +37,69 @@
   let member = null;
   let memberRequest = null;
   let running = false;
+  let category = "All";
+  const commandLines = [];
+  let commandCursor = 0;
+  let commandPending = false;
+
+  function showCommand() {
+    commandWindow.hidden = false;
+    commandInput.focus();
+  }
+
+  function hideCommand() {
+    commandWindow.hidden = true;
+    document.getElementById("show-command").focus();
+  }
+
+  function showProject() {
+    hideCommand();
+    picker.focus();
+  }
+
+  function writeCommand(text, className) {
+    if (!text) return;
+    const displayLimit = 65536;
+    const visible = text.length > displayLimit
+      ? `${text.slice(0, displayLimit)}
+[Display limit reached.]`
+      : text;
+    commandHistory.append(element("pre", visible, className));
+    while (commandHistory.childElementCount > 120) commandHistory.firstElementChild.remove();
+    commandHistory.scrollTop = commandHistory.scrollHeight;
+  }
+
+  async function sendCommand(event) {
+    event.preventDefault();
+    const source = commandInput.value;
+    if (commandPending || !source.trim()) return;
+    commandPending = true;
+    commandInput.value = "";
+    commandLines.push(source);
+    if (commandLines.length > 120) commandLines.shift();
+    commandCursor = commandLines.length;
+    writeCommand(source, "submitted");
+    try {
+      const result = await requestJson("/api/command", {
+        method: "POST",
+        headers: { "Content-Type": "text/plain", "X-HeritageWare-Event": "1" },
+        body: source,
+      });
+      writeCommand(result.output);
+      writeCommand(result.error, "error");
+    } catch (error) {
+      writeCommand(error.message, "error");
+    } finally {
+      commandPending = false;
+    }
+  }
+
+  function selectCategory(value) {
+    category = value;
+    for (const button of tabs.querySelectorAll("button")) {
+      button.setAttribute("aria-pressed", String(button.dataset.category === category));
+    }
+  }
 
   function status(element, message, error = false) {
     element.textContent = message;
@@ -63,6 +131,7 @@
     const groups = new Map();
     let visible = 0;
     for (const entry of entries) {
+      if (category !== "All" && entry.category !== category) continue;
       if (query && !entry.name.toLowerCase().includes(query) &&
           !entry.kind.toLowerCase().includes(query)) continue;
       if (!groups.has(entry.kind)) groups.set(entry.kind, []);
@@ -93,9 +162,9 @@
       sections.append(section);
     }
     memberList.replaceChildren(sections);
-    memberCount.textContent = query ? `${visible} of ${entries.length}` : entries.length;
+    memberCount.textContent = (query || category !== "All") ? `${visible} of ${entries.length}` : entries.length;
     memberCount.hidden = false;
-    status(projectStatus, visible ? "" : query ? "No matching members." : "This project has no members.");
+    status(projectStatus, visible ? "" : (query || category !== "All") ? "No matching members." : "This project has no members.");
   }
 
   function canRun(entry) {
@@ -106,6 +175,7 @@
   function updateRunButton() {
     runButton.hidden = !canRun(member);
     runButton.disabled = running;
+    projectState?.postMessage({ open: !tabs.hidden, runnable: canRun(member) === true && !running });
   }
 
   function showPreview(query, signal) {
@@ -184,6 +254,8 @@
     projectRequest?.abort();
     project = id;
     entries = [];
+    tabs.hidden = true;
+    selectCategory("All");
     search.value = "";
     search.disabled = true;
     memberList.replaceChildren();
@@ -204,6 +276,7 @@
       entries = data.entries;
       projectPath.textContent = data.path;
       projectPath.hidden = !data.path;
+      tabs.hidden = false;
       search.disabled = !entries.length;
       renderMembers();
       selectMember(entries.find((entry) => entry.main && entry.available) ?? null);
@@ -226,6 +299,7 @@
         picker.value = selected;
         selectProject(selected);
       } else {
+        if (!projects.length) showCommand();
         status(projectStatus, projects.length ? "Choose a project to see its members." : "No projects are open.");
       }
     } catch (error) {
@@ -299,5 +373,29 @@
     if (entry && entry !== member) selectMember(entry);
   });
   runButton.addEventListener("click", runMember);
+  tabs.addEventListener("click", (event) => {
+    const button = event.target.closest("button[data-category]");
+    if (!button) return;
+    selectCategory(button.dataset.category);
+    renderMembers();
+    if (category !== "All" && member?.category !== category) selectMember(null);
+  });
+  commandInput.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      hideCommand();
+    } else if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+      event.preventDefault();
+      const step = event.key === "ArrowUp" ? -1 : 1;
+      commandCursor = Math.max(0, Math.min(commandLines.length, commandCursor + step));
+      commandInput.value = commandLines[commandCursor] ?? "";
+    }
+  });
+  document.getElementById("show-command").addEventListener("click", showCommand);
+  document.getElementById("hide-command").addEventListener("click", hideCommand);
+  document.getElementById("command-form").addEventListener("submit", sendCommand);
+  window.foxproMenu = {
+    showCommand, showProject, runMember,
+    closeProject() { picker.value = ""; selectProject(null); },
+  };
   loadProjects();
 })();

@@ -27,12 +27,18 @@ const MAX_PROJECT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 
 pub struct Args {
-    root: PathBuf,
+    root: Option<PathBuf>,
     open: Option<PathBuf>,
 }
 
 impl Args {
     pub fn parse(options: &[OsString]) -> Option<Self> {
+        if options.is_empty() {
+            return Some(Self {
+                root: None,
+                open: None,
+            });
+        }
         let (pairs, remainder) = options.as_chunks::<2>();
         if !remainder.is_empty() {
             return None;
@@ -46,7 +52,10 @@ impl Args {
                 _ => return None,
             }
         }
-        Some(Self { root: root?, open })
+        Some(Self {
+            root: Some(root?),
+            open,
+        })
     }
 }
 
@@ -79,6 +88,8 @@ struct Workspace {
     selected: Option<usize>,
     loaded: Option<(usize, LoadedProject)>,
     session: Option<FormSession>,
+    command: prg::CommandSession,
+    command_count: usize,
 }
 
 struct LoadedProject {
@@ -93,7 +104,11 @@ struct Member {
 
 impl Workspace {
     fn open(args: Args) -> Result<Self, Box<dyn Error>> {
-        let root = args.root.canonicalize()?;
+        let browse = args.root.is_some();
+        let root = args
+            .root
+            .map_or_else(std::env::current_dir, Ok)?
+            .canonicalize()?;
         if !root.is_dir() {
             return Err("expected a project folder".into());
         }
@@ -114,7 +129,7 @@ impl Workspace {
         {
             return Err("expected a .pjx project file".into());
         }
-        let mut projects = discover(&root)?;
+        let mut projects = if browse { discover(&root)? } else { Vec::new() };
         if let Some(path) = &open
             && !projects.contains(path)
         {
@@ -130,6 +145,8 @@ impl Workspace {
             selected,
             loaded: None,
             session: None,
+            command: prg::CommandSession::default(),
+            command_count: 0,
         })
     }
 
@@ -150,6 +167,10 @@ impl Workspace {
                 };
                 self.inspect_asset(route, ids)
             }
+            (&Method::Post, "/api/command") => match action_body(request, origin, 4096) {
+                Ok(source) => self.command(&source),
+                Err(reply) => return reply,
+            },
             (&Method::Post, "/api/run") => match run_ids(request, origin) {
                 Ok((project, asset)) => self.run_member(project, asset),
                 Err(reply) => return reply,
@@ -157,6 +178,27 @@ impl Workspace {
             _ => return Reply::error(404, "Unknown workspace route."),
         };
         result.unwrap_or_else(|error| Reply::error(422, error.to_string()))
+    }
+
+    fn command(&mut self, source: &str) -> Result<Reply, Box<dyn Error>> {
+        if self.command_count >= 512 {
+            return Err("Command Window session limit reached. Reopen the workspace to start a new session.".into());
+        }
+        self.command_count += 1;
+        let mut output = BoundedOutput::default();
+        let diagnostic = self
+            .command
+            .execute(source, &mut output)
+            .err()
+            .map(|error| error.to_string());
+        let text = output.string()?;
+        let diagnostic = diagnostic
+            .as_deref()
+            .map_or_else(|| "null".to_owned(), json);
+        Ok(Reply::new(
+            "application/json",
+            format!(r#"{{"output":{},"error":{diagnostic}}}"#, json(&text)),
+        ))
     }
 
     fn catalog(&self) -> String {
@@ -309,8 +351,8 @@ impl LoadedProject {
             let entry = &member.entry;
             write!(
                 response,
-                r#"{{"id":{id},"name":{},"kind":{},"main":{},"excluded":{},"available":{},"view":"{}"}}"#,
-                json(&entry.name), json(&member.kind()), entry.main, entry.excluded, member.file.is_some(), member.view()
+                r#"{{"id":{id},"name":{},"kind":{},"main":{},"excluded":{},"available":{},"view":"{}","category":"{}"}}"#,
+                json(&entry.name), json(&member.kind()), entry.main, entry.excluded, member.file.is_some(), member.view(), member.category()
             ).unwrap();
         }
         response.push_str("]}");
@@ -450,6 +492,16 @@ impl Member {
             "table"
         } else {
             "metadata"
+        }
+    }
+
+    fn category(&self) -> &'static str {
+        match self.entry.kind {
+            b'd' | b'D' | b'Q' => "Data",
+            b'K' | b'R' | b'B' => "Documents",
+            b'V' => "Classes",
+            b'P' | b'A' => "Code",
+            _ => "Other",
         }
     }
 
@@ -717,10 +769,19 @@ fn request_ids(query: &str, needs_asset: bool) -> Option<(usize, Option<usize>)>
 }
 
 fn run_ids(request: &mut Request, origin: &str) -> Result<(usize, usize), Reply> {
+    let body = action_body(request, origin, 48)?;
+    let ids = || {
+        let (project, asset) = body.split_once(':')?;
+        Some((project.parse().ok()?, asset.parse().ok()?))
+    };
+    ids().ok_or_else(|| Reply::error(400, "Invalid project or member ID."))
+}
+
+fn action_body(request: &mut Request, origin: &str, limit: usize) -> Result<String, Reply> {
     if header(request, "Origin") != Some(origin)
         || header(request, "X-HeritageWare-Event") != Some("1")
     {
-        return Err(Reply::error(403, "Expected a same-origin run action."));
+        return Err(Reply::error(403, "Expected a same-origin action."));
     }
     if !header(request, "Content-Type")
         .is_some_and(|kind| kind.split(';').next() == Some("text/plain"))
@@ -730,24 +791,18 @@ fn run_ids(request: &mut Request, origin: &str) -> Result<(usize, usize), Reply>
                 .any(|name| header.field.equiv(name))
         })
     {
-        return Err(Reply::error(400, "Expected a plain-text run action."));
+        return Err(Reply::error(400, "Expected a plain-text action."));
     }
-    let mut bytes = [0; 48];
     let length = request
         .body_length()
-        .filter(|length| (1..=bytes.len()).contains(length))
-        .ok_or_else(|| Reply::error(400, "Invalid run action length."))?;
+        .filter(|length| (1..=limit).contains(length))
+        .ok_or_else(|| Reply::error(400, "Invalid action length."))?;
+    let mut bytes = vec![0; length];
     request
         .as_reader()
-        .read_exact(&mut bytes[..length])
-        .map_err(|_| Reply::error(400, "Could not read the run action."))?;
-    let ids = || {
-        let (project, asset) = std::str::from_utf8(&bytes[..length])
-            .ok()?
-            .split_once(':')?;
-        Some((project.parse().ok()?, asset.parse().ok()?))
-    };
-    ids().ok_or_else(|| Reply::error(400, "Invalid project or member ID."))
+        .read_exact(&mut bytes)
+        .map_err(|_| Reply::error(400, "Could not read the action."))?;
+    String::from_utf8(bytes).map_err(|_| Reply::error(400, "Expected UTF-8 action text."))
 }
 
 fn header<'a>(request: &'a Request, name: &'static str) -> Option<&'a str> {

@@ -17,7 +17,7 @@ mod ide;
 mod sql_output;
 
 const HELP: &str = "Usage:
-  heritage-foxpro ide --root <directory> [--open <file.pjx>]
+  heritage-foxpro ide [--root <directory> [--open <file.pjx>]]
   heritage-foxpro run <file.prg> [--table <file.dbf>]
   heritage-foxpro form render <file.scx> [--library <file.vcx>]... [--format html|tsv]
   heritage-foxpro form run <file.scx> [--library <file.vcx>]... [--table alias=file.dbf] [--init control]... [--select control:index | --click control | --move first|previous|next|last]... [--format html|trace]

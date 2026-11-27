@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add the Visual FoxPro menu layout, Project Manager categories, and interactive Command Window to the desktop workspace.
+
 - Open original PJX/PJT projects in a read-only Project Manager with a macOS app and browser entry point. Inspect project files and invoke the supported PRG, QPR, and SCX runtimes from the same workspace.
 
 - Execute supported inherited form methods and connect saved command buttons to the browser session.

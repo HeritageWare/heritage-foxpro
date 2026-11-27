@@ -310,7 +310,7 @@ fn form_server_dispatches_same_origin_actions_and_preserves_state_on_error() {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    let mut server = FormServer(child);
+    let mut server = LocalServer(child);
     let mut url = String::new();
     BufReader::new(server.0.stdout.take().unwrap())
         .read_line(&mut url)
@@ -450,9 +450,39 @@ fn form_click_uses_the_nearest_method_across_class_layers() {
     assert!(trace.contains("click:Override\t1\tShown\ttextbox\tA  \t0\n"));
 }
 
-struct FormServer(Child);
+#[test]
+fn ide_command_window_retains_session_state_and_rejects_cross_origin_commands() {
+    let child = Command::new(env!("CARGO_BIN_EXE_heritage-foxpro"))
+        .arg("ide")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut server = LocalServer(child);
+    let mut address = String::new();
+    BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut address)
+        .unwrap();
+    let origin = address.trim().trim_end_matches('/');
+    let host = origin.strip_prefix("http://").unwrap();
+    let submit = |from: &str, source: &str| {
+        http(
+            host,
+            &format!(
+                "POST /api/command HTTP/1.1\r\nHost: {host}\r\nOrigin: {from}\r\nContent-Type: text/plain\r\nX-HeritageWare-Event: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{source}",
+                source.len()
+            ),
+        )
+    };
 
-impl Drop for FormServer {
+    assert!(submit(origin, "STORE 41 TO answer").contains(r#"{"output":"","error":null}"#));
+    assert!(submit("http://example.invalid", "answer = 1").starts_with("HTTP/1.1 403"));
+    assert!(submit(origin, "answer =").contains(r#""error":"line 1:"#));
+    assert!(submit(origin, "? answer + 1").contains(r#"{"output":"\r\n42","error":null}"#));
+}
+
+struct LocalServer(Child);
+
+impl Drop for LocalServer {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();

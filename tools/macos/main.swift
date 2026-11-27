@@ -72,9 +72,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
                                   backing: .buffered, defer: false)
     private let browserContainer = NSView()
     private let status = NSTextField(labelWithString: "Open a FoxPro project or directory.")
-    private lazy var back = NSButton(title: "Back", target: self, action: #selector(goBack))
     private var webView: WKWebView?
-    private var backObservation: NSKeyValueObservation?
     private var process: Process?
     private var port: Int?
     private var panel: NSOpenPanel?
@@ -83,14 +81,17 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
     private var formPort: Int?
     private var pendingWorkspace: Workspace?
     private var launched = false
+    private var workspaceRoot: URL?
+    private var projectMenuItem: NSMenuItem?
+    private var projectWindowItem: NSMenuItem?
+    private var runFileItem: NSMenuItem?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMenus()
-        let controls = NSStackView(views: [back, status])
+        let controls = NSStackView(views: [status])
         controls.edgeInsets = NSEdgeInsets(top: 4, left: 10, bottom: 4, right: 10)
         status.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        back.isEnabled = false
-        let content = NSStackView(views: [controls, browserContainer])
+        let content = NSStackView(views: [browserContainer, controls])
         content.orientation = .vertical
         content.alignment = .width
         content.spacing = 0
@@ -128,10 +129,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
             }
         }
         if arguments.isEmpty {
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.process == nil else { return }
-                self.openProject()
-            }
+            start(nil)
         } else if let workspace = Workspace(root: root, project: project) {
             start(workspace)
         } else {
@@ -164,25 +162,97 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
     }
 
     private func installMenus() {
-        let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "About Heritage FoxPro",
-                        action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)),
-                        keyEquivalent: "")
-        appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Quit Heritage FoxPro",
-                        action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-
-        let fileMenu = NSMenu(title: "File")
-        let open = fileMenu.addItem(withTitle: "Open…", action: #selector(openProject),
-                                    keyEquivalent: "o")
-        open.target = self
-        fileMenu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)),
-                         keyEquivalent: "w")
-
         let mainMenu = NSMenu()
-        mainMenu.addItem(withTitle: "", action: nil, keyEquivalent: "").submenu = appMenu
-        mainMenu.addItem(withTitle: "File", action: nil, keyEquivalent: "").submenu = fileMenu
+        func menu(_ title: String) -> NSMenu {
+            let submenu = NSMenu(title: title)
+            mainMenu.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = submenu
+            return submenu
+        }
+        func pending(_ titles: [String], in menu: NSMenu) {
+            for title in titles {
+                menu.addItem(withTitle: title, action: nil, keyEquivalent: "").isEnabled = false
+            }
+        }
+        func command(_ title: String, _ selector: Selector, in menu: NSMenu,
+                     key: String = "", modifiers: NSEvent.ModifierFlags = .command) -> NSMenuItem {
+            let item = menu.addItem(withTitle: title, action: selector, keyEquivalent: key)
+            item.target = self
+            item.keyEquivalentModifierMask = modifiers
+            return item
+        }
+
+        let appMenu = menu("")
+        appMenu.addItem(withTitle: "About Heritage FoxPro",
+                        action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "Quit Heritage FoxPro", action: #selector(NSApplication.terminate(_:)),
+                        keyEquivalent: "q")
+
+        let file = menu("File")
+        pending(["New…"], in: file)
+        _ = command("Open…", #selector(openProject), in: file, key: "o")
+        _ = command("Close", #selector(closeActive), in: file, key: "w")
+        pending(["Save", "Save As…"], in: file)
+
+        let edit = menu("Edit")
+        for (title, action, key) in [("Undo", "undo:", "z"), ("Redo", "redo:", "Z"),
+                                     ("Cut", "cut:", "x"), ("Copy", "copy:", "c"),
+                                     ("Paste", "paste:", "v"), ("Select All", "selectAll:", "a")] {
+            edit.addItem(withTitle: title, action: NSSelectorFromString(action), keyEquivalent: key)
+        }
+        pending(["Toolbars…"], in: menu("View"))
+        pending(["Wizards", "Macros…", "Options…"], in: menu("Tools"))
+        pending(["Do…", "Cancel", "Resume", "Suspend", "Compile…"], in: menu("Program"))
+
+        let project = menu("Project")
+        projectMenuItem = mainMenu.item(withTitle: "Project")
+        projectMenuItem?.isHidden = true
+        pending(["New File", "Add File", "Modify File", "Browse File"], in: project)
+        runFileItem = command("Run File", #selector(runFile), in: project)
+        pending(["Remove File", "Build…"], in: project)
+        project.autoenablesItems = false
+
+        let windows = menu("Window")
+        windows.autoenablesItems = false
+        pending(["Cascade", "Arrange All"], in: windows)
+        windows.addItem(.separator())
+        _ = command("Command Window", #selector(openCommandWindow), in: windows,
+                    key: String(UnicodeScalar(NSF2FunctionKey)!), modifiers: .control)
+        pending(["Data Session"], in: windows)
+        windows.addItem(.separator())
+        projectWindowItem = command("Project Manager", #selector(focusProjectManager), in: windows)
+        projectWindowItem?.isEnabled = false
+
+        _ = command("Visual FoxPro Help", #selector(openFoxProHelp), in: menu("Help"))
         NSApp.mainMenu = mainMenu
+    }
+
+    @objc private func openFoxProHelp() {
+        if let url = URL(string: "https://www.vfphelp.com/vfp9/index.htm") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc private func openCommandWindow() {
+        window.makeKeyAndOrderFront(nil)
+        webView?.evaluateJavaScript("window.foxproMenu?.showCommand()")
+    }
+
+    @objc private func focusProjectManager() {
+        window.makeKeyAndOrderFront(nil)
+        webView?.evaluateJavaScript("window.foxproMenu?.showProject()")
+    }
+
+    @objc private func runFile() {
+        webView?.evaluateJavaScript("window.foxproMenu?.runMember()")
+    }
+
+    @objc private func closeActive() {
+        if let formWindow, NSApp.keyWindow === formWindow {
+            closeForm()
+        } else {
+            webView?.evaluateJavaScript("window.foxproMenu?.closeProject()")
+        }
     }
 
     @objc private func openProject() {
@@ -190,6 +260,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
         let picker = NSOpenPanel()
         picker.title = "Open FoxPro Project or Directory"
         picker.prompt = "Open"
+        picker.directoryURL = workspaceRoot
         picker.canChooseFiles = true
         picker.canChooseDirectories = true
         picker.allowedContentTypes = [projectType, UTType(filenameExtension: "pjx") ?? projectType]
@@ -206,7 +277,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
         }
     }
 
-    private func start(_ workspace: Workspace) {
+    private func start(_ workspace: Workspace?) {
         stop()
         guard let executable = Bundle.main.url(forAuxiliaryExecutable: "heritage-foxpro") else {
             showError("The app bundle is missing the Heritage FoxPro executable.")
@@ -216,10 +287,14 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
         let child = Process()
         let stdout = Pipe()
         child.executableURL = executable
-        var arguments = ["ide", "--root", workspace.root.path]
-        if let project = workspace.project { arguments += ["--open", project.path] }
+        var arguments = ["ide"]
+        if let workspace {
+            arguments += ["--root", workspace.root.path]
+            if let project = workspace.project { arguments += ["--open", project.path] }
+            child.currentDirectoryURL = workspace.root
+            workspaceRoot = workspace.root
+        }
         child.arguments = arguments
-        child.currentDirectoryURL = workspace.root
         child.standardOutput = stdout
         child.standardInput = FileHandle.nullDevice
         child.terminationHandler = { [weak self] exited in
@@ -258,16 +333,18 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
         let child = process
         process = nil
         port = nil
-        backObservation = nil
+        projectMenuItem?.isHidden = true
+        projectWindowItem?.isEnabled = false
+        runFileItem?.isEnabled = false
         closeForm()
         if let webView {
             webView.stopLoading()
             webView.configuration.userContentController.removeScriptMessageHandler(forName: "openProject")
             webView.configuration.userContentController.removeScriptMessageHandler(forName: "openForm")
+            webView.configuration.userContentController.removeScriptMessageHandler(forName: "projectState")
             webView.removeFromSuperview()
             self.webView = nil
         }
-        back.isEnabled = false
         status.stringValue = "Open a FoxPro project or directory."
         if let child, child.isRunning { child.terminate() }
     }
@@ -290,11 +367,12 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
         alert.beginSheetModal(for: window)
     }
 
-    private func showIDE(_ address: URL, workspace: Workspace) {
+    private func showIDE(_ address: URL, workspace: Workspace?) {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         config.userContentController.add(self, name: "openProject")
         config.userContentController.add(self, name: "openForm")
+        config.userContentController.add(self, name: "projectState")
         let browser = WKWebView(frame: .zero, configuration: config)
         browser.navigationDelegate = self
         browser.uiDelegate = self
@@ -307,18 +385,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
             browser.trailingAnchor.constraint(equalTo: browserContainer.trailingAnchor),
         ])
         webView = browser
-        backObservation = browser.observe(\.canGoBack) { [weak self] observed, _ in
-            DispatchQueue.main.async {
-                guard let self, self.webView === observed else { return }
-                self.back.isEnabled = observed.canGoBack
-            }
-        }
-        status.stringValue = (workspace.project ?? workspace.root).lastPathComponent
+        status.stringValue = workspace.map { ($0.project ?? $0.root).lastPathComponent } ?? "Ready"
         browser.load(URLRequest(url: address))
-    }
-
-    @objc private func goBack() {
-        webView?.goBack()
     }
 
     private func allows(_ url: URL?) -> Bool {
@@ -398,6 +466,11 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
         } else if message.name == "openForm", let address = message.body as? String,
                   let url = URL(string: address) {
             showForm(url)
+        } else if message.name == "projectState", let state = message.body as? [String: Bool] {
+            let open = state["open"] == true
+            projectMenuItem?.isHidden = !open
+            projectWindowItem?.isEnabled = open
+            runFileItem?.isEnabled = open && state["runnable"] == true
         }
     }
 }

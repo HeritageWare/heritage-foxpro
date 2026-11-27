@@ -11,10 +11,9 @@
 <body>
   <header class="app-header">
     <div class="brand">
-      <span class="brand-mark" aria-hidden="true">VFP</span>
       <div>
         <span class="brand-name">HeritageWare</span>
-        <h1>Visual FoxPro Project Manager</h1>
+        <h1>Project Manager</h1>
       </div>
     </div>
     <div class="project-controls">
@@ -22,7 +21,8 @@
       <select id="project-picker" disabled>
         <option value="">Loading projects…</option>
       </select>
-      <button id="open-project" type="button" hidden>Open Project…</button>
+      <button id="show-command" type="button">Command Window</button>
+      <button id="open-project" type="button" hidden>Open…</button>
     </div>
   </header>
 
@@ -34,6 +34,14 @@
           <span id="member-count" class="member-count" hidden></span>
         </div>
         <p id="project-path" class="project-path" hidden></p>
+        <div id="project-tabs" class="project-tabs" role="group" aria-label="Project categories" hidden>
+          <button type="button" data-category="All" aria-pressed="true">All</button>
+          <button type="button" data-category="Data" aria-pressed="false">Data</button>
+          <button type="button" data-category="Documents" aria-pressed="false">Documents</button>
+          <button type="button" data-category="Classes" aria-pressed="false">Classes</button>
+          <button type="button" data-category="Code" aria-pressed="false">Code</button>
+          <button type="button" data-category="Other" aria-pressed="false">Other</button>
+        </div>
         <label class="sr-only" for="member-search">Search project members</label>
         <input id="member-search" type="search" placeholder="Search members" autocomplete="off" disabled>
       </header>
@@ -69,5 +77,16 @@
       <a id="output-link" class="output-link" target="_blank" rel="noopener noreferrer" hidden>Open interactive form in a new tab</a>
     </section>
   </main>
+  <section id="command-window" class="command-window" aria-labelledby="command-title" hidden>
+    <header>
+      <h2 id="command-title">Command Window</h2>
+      <button id="hide-command" type="button" aria-label="Close Command Window">Close</button>
+    </header>
+    <div id="command-history" role="log" aria-label="Command history" tabindex="0"></div>
+    <form id="command-form">
+      <label class="sr-only" for="command-input">Visual FoxPro command</label>
+      <input id="command-input" type="text" autocomplete="off" spellcheck="false" maxlength="4096">
+    </form>
+  </section>
 </body>
 </html>
