@@ -22,7 +22,7 @@ Use **Window → Command Window** to enter supported FoxPro statements and **Fil
 cargo run --locked -- ide --root /path/to/projects --open /path/to/projects/example.pjx
 ```
 
-The CLI prints an IPv4 loopback URL. Open it in a browser and stop the process when finished. See [Project workspace](projects.md) for the supported formats, path rules, and runtime limits.
+The CLI prints an IPv4 loopback URL. Open it in a browser and stop the process when finished. See [Project workspace](projects.md) for the supported formats, path rules, and runtime limits. The menu inventory is available through **Help → Menu Coverage** or in the [coverage catalog](menus.md).
 
 ## Quick start
 

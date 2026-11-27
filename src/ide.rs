@@ -1,4 +1,4 @@
-//! Read-only project workspace and loopback transport for the desktop shell.
+//! Project workspace and loopback transport for the desktop shell.
 
 use std::error::Error;
 use std::ffi::OsString;
@@ -161,12 +161,29 @@ impl Workspace {
             (&Method::Get, "/designer.js") => {
                 return Reply::new("text/javascript", include_str!("designer.js"));
             }
+            (&Method::Get, "/menus.js") => {
+                return Reply::new("text/javascript", include_str!("menus.js"));
+            }
+            (&Method::Get, "/menu-catalog.json") => {
+                return Reply::new("application/json", include_str!("menu-catalog.json"));
+            }
             (&Method::Get, "/ide.css") => return Reply::new("text/css", include_str!("ide.css")),
             (&Method::Get, "/ide.js") => {
                 return Reply::new("text/javascript", include_str!("ide.js"));
             }
             (&Method::Get, "/api/projects") => {
                 return Reply::new("application/json", self.catalog());
+            }
+            (&Method::Get, "/api/browse") => {
+                let Some((asset, start)) = query.rsplit_once("&start=") else {
+                    return Reply::error(400, "Missing Browse page.");
+                };
+                let (Some((project, Some(asset))), Ok(start)) =
+                    (request_ids(asset, true), start.parse())
+                else {
+                    return Reply::error(400, "Invalid Browse selection.");
+                };
+                self.browse(project, asset, start)
             }
             (&Method::Get, "/api/project" | "/api/asset" | "/preview") => {
                 let Some(ids) = request_ids(query, route != "/api/project") else {
@@ -180,6 +197,14 @@ impl Workspace {
             },
             (&Method::Post, "/api/designer/save") => match action_body(request, origin, 65536) {
                 Ok(body) => self.save_designer(&body),
+                Err(reply) => return reply,
+            },
+            (&Method::Post, "/api/form/close") => match action_body(request, origin, 1) {
+                Ok(body) if body == "1" => {
+                    self.session = None;
+                    return Reply::new("application/json", "{}");
+                }
+                Ok(_) => return Reply::error(400, "Invalid form close action."),
                 Err(reply) => return reply,
             },
             (&Method::Post, "/api/command") => match action_body(request, origin, 4096) {
@@ -341,6 +366,41 @@ impl Workspace {
         Ok(Reply::new(
             "application/json",
             format!(r#"{{"text":{}}}"#, json(&text)),
+        ))
+    }
+
+    fn browse(
+        &mut self,
+        project: usize,
+        asset: usize,
+        start: usize,
+    ) -> Result<Reply, Box<dyn Error>> {
+        const PAGE_SIZE: usize = 50;
+        self.load(project)?;
+        let member = self
+            .loaded
+            .as_ref()
+            .ok_or("No open project.")?
+            .1
+            .member(asset)?;
+        if member.view() != "table" {
+            return Err("Select a DBF table to browse.".into());
+        }
+        let path = member.path(&self.root)?;
+        let input = read_input(&path, MAX_DBF_BYTES)?;
+        let table = dbf::Table::parse(&input)?;
+        let total = table.record_count;
+        if start > 0 && (start >= total || !start.is_multiple_of(PAGE_SIZE)) {
+            return Err("The requested Browse page is outside the table.".into());
+        }
+        let mut output = BoundedOutput::default();
+        crate::rows_page(&table, false, start, PAGE_SIZE, &mut output)?;
+        Ok(Reply::new(
+            "application/json",
+            format!(
+                r#"{{"start":{start},"total":{total},"pageSize":{PAGE_SIZE},"text":{}}}"#,
+                json(&output.string()?)
+            ),
         ))
     }
 

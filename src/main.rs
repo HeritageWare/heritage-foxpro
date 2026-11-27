@@ -293,13 +293,23 @@ fn rows(
     hide_deleted: bool,
     output: &mut impl Write,
 ) -> Result<(), Box<dyn Error>> {
+    rows_page(table, hide_deleted, 0, table.record_count, output)
+}
+
+fn rows_page(
+    table: &dbf::Table<'_>,
+    hide_deleted: bool,
+    start: usize,
+    limit: usize,
+    output: &mut impl Write,
+) -> Result<(), Box<dyn Error>> {
     write!(output, "recno\tdeleted")?;
     for field in &table.fields {
         write!(output, "\t")?;
         write_escaped(field.name.as_bytes(), output)?;
     }
     writeln!(output)?;
-    for (index, record) in table.records().enumerate() {
+    for (index, record) in table.records().enumerate().skip(start).take(limit) {
         if hide_deleted && record.deleted {
             continue;
         }

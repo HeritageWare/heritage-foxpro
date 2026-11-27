@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="/ide.css">
   <script src="/designer.js" defer></script>
   <script src="/ide.js" defer></script>
+  <script src="/menus.js" defer></script>
 </head>
 <body>
   <div class="window-chrome" id="window-chrome" hidden>
@@ -18,6 +19,7 @@
       <button type="button" data-window="close" aria-label="Close window">×</button>
     </div>
   </div>
+  <nav id="workspace-menus" aria-label="Application menu" role="menubar"></nav>
   <header class="app-header">
     <div class="brand">
       <div>
@@ -30,8 +32,8 @@
       <select id="project-picker" disabled>
         <option value="">Loading projects…</option>
       </select>
-      <button id="show-command" type="button">Command Window</button>
-      <button id="open-project" type="button" hidden>Open…</button>
+      <button class="toolbar-shortcut" id="show-command" type="button">Command Window</button>
+      <button class="toolbar-shortcut" id="open-project" type="button" hidden>Open…</button>
     </div>
   </header>
 
@@ -89,6 +91,44 @@
       <a id="output-link" class="output-link" target="_blank" rel="noopener noreferrer" hidden>Open interactive form in a new tab</a>
     </section>
   </main>
+  <footer class="window-status">
+    <span id="workspace-status" role="status">Ready</span>
+    <span id="workspace-location"></span>
+  </footer>
+  <dialog id="browse-window" class="workspace-dialog" aria-labelledby="browse-title">
+    <header class="designer-toolbar">
+      <h2 id="browse-title">Browse</h2>
+      <button data-dialog-close type="button">Close</button>
+    </header>
+    <div class="browse-records" tabindex="0"><table id="browse-table"></table></div>
+    <footer class="browse-pages">
+      <button id="browse-previous" type="button">Previous</button>
+      <span id="browse-status" role="status"></span>
+      <button id="browse-next" type="button">Next</button>
+    </footer>
+  </dialog>
+  <dialog id="do-window" class="workspace-dialog compact-dialog" aria-labelledby="do-title">
+    <header class="designer-toolbar"><h2 id="do-title">Do</h2><button data-dialog-close type="button">Cancel</button></header>
+    <label class="do-picker">File <select id="do-member"></select></label>
+    <div class="dialog-actions"><button id="do-run" type="button">Do</button></div>
+  </dialog>
+  <dialog id="menu-coverage" class="workspace-dialog" aria-labelledby="coverage-title">
+    <header class="designer-toolbar"><h2 id="coverage-title">Menu Coverage</h2><button data-dialog-close type="button">Close</button></header>
+    <div class="coverage-filters">
+      <label>Search <input id="coverage-search" type="search"></label>
+      <label>Status <select id="coverage-filter">
+        <option value="">All</option><option value="implemented">Implemented</option>
+        <option value="partial">Partial</option><option value="pending">Pending</option>
+      </select></label>
+      <span id="coverage-count" role="status"></span>
+    </div>
+    <div class="coverage-results" id="coverage-results" tabindex="0"></div>
+  </dialog>
+  <dialog id="about-workspace" class="workspace-dialog compact-dialog" aria-labelledby="about-title">
+    <header class="designer-toolbar"><h2 id="about-title">About Heritage FoxPro</h2><button data-dialog-close type="button">Close</button></header>
+    <p class="about-description">An independent implementation targeting Visual FoxPro 9.0 SP2.</p>
+  </dialog>
+
   <dialog id="form-designer" aria-labelledby="designer-title">
     <header class="designer-toolbar">
       <h2 id="designer-title">Form Designer</h2>

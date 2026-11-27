@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Share the in-window menu bar and status footer across the workspace, with a searchable menu coverage inventory.
+- Open a read-only DBF Browse grid and choose runnable project members through Program > Do.
+
 - Edit supported SCX form properties and control placement from the Project Manager and save the original SCX/SCT pair.
 - Draw the main macOS window title bar in the shared workspace.
 

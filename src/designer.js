@@ -213,7 +213,10 @@
         (object) => new Option(`${object.name} (${object.class})`, object.row),
       ));
       note("");
-      dialog.showModal();
+      dialog.show();
+      document.querySelector(".workspace").inert = true;
+      document.querySelector(".app-header").inert = true;
+      closeButton.focus();
       select(state.objects[0]);
       preview();
       sync();
@@ -264,6 +267,8 @@
       return;
     }
     dialog.close();
+    document.querySelector(".workspace").inert = false;
+    document.querySelector(".app-header").inert = false;
     surface.replaceChildren();
     const notify = state?.notify;
     state = null;
@@ -279,20 +284,26 @@
   });
   saveButton.addEventListener("click", save);
   closeButton.addEventListener("click", close);
-  discardButton.addEventListener("click", () => {
+  function discard() {
+    if (!state || state.busy) return;
     const selected = state.selected;
     state.changes.clear();
     select(selected);
     preview();
     note("Changes discarded.");
     sync();
-  });
+  }
+
+  discardButton.addEventListener("click", discard);
   dialog.addEventListener("cancel", (event) => { event.preventDefault(); close(); });
   dialog.addEventListener("keydown", (event) => {
-    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      close();
+    } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
       event.preventDefault();
       save();
     }
   });
-  window.formDesigner = { show, save, close, get open() { return dialog.open; }, get dirty() { return Boolean(state?.changes.size); } };
+  window.formDesigner = { show, save, close, discard, properties() { options.focus(); }, get open() { return dialog.open; }, get dirty() { return Boolean(state?.changes.size); } };
 })();

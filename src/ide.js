@@ -18,6 +18,16 @@
   const memberFlags = document.getElementById("member-flags");
   const memberStatus = document.getElementById("member-status");
   const viewTitle = document.getElementById("view-title");
+  const browseWindow = document.getElementById("browse-window");
+  const browseTitle = document.getElementById("browse-title");
+  const browseTable = document.getElementById("browse-table");
+  const browseStatus = document.getElementById("browse-status");
+  const browsePrevious = document.getElementById("browse-previous");
+  const browseNext = document.getElementById("browse-next");
+  const doWindow = document.getElementById("do-window");
+  const doPicker = document.getElementById("do-member");
+  let browseRequest;
+  let browseStart = 0;
   const assetText = document.getElementById("asset-text");
   const preview = document.getElementById("form-preview");
   const modifyButton = document.getElementById("modify-member");
@@ -50,7 +60,8 @@
 
   function hideCommand() {
     commandWindow.hidden = true;
-    document.getElementById("show-command").focus();
+    (document.body.classList.contains("compact-toolbar")
+      ? document.querySelector(".menu-heading") : document.getElementById("show-command"))?.focus();
   }
 
   function showProject() {
@@ -178,6 +189,12 @@
     runButton.disabled = running;
     const modifiable = member?.available === true && member.view === "form";
     modifyButton.hidden = !modifiable;
+    const location = document.getElementById("workspace-location");
+    location.textContent = tabs.hidden ? "" : [projectPath.textContent, member?.name].filter(Boolean).join(" / ");
+    document.getElementById("workspace-status").textContent = window.formDesigner.open
+      ? (window.formDesigner.dirty ? "Form Designer · Unsaved" : "Form Designer")
+      : running ? "Running…" : "Ready";
+    window.refreshWorkspaceMenus?.();
     projectState?.postMessage({ open: !tabs.hidden, runnable: canRun(member) === true && !running,
       modifiable, designer: window.formDesigner.open, dirty: window.formDesigner.dirty });
   }
@@ -412,13 +429,152 @@
   document.getElementById("show-command").addEventListener("click", showCommand);
   document.getElementById("hide-command").addEventListener("click", hideCommand);
   document.getElementById("command-form").addEventListener("submit", sendCommand);
-  window.foxproMenu = {
-    showCommand, showProject, runMember, modifyMember,
-    saveForm() { window.formDesigner.save(); },
-    closeProject() {
-      if (window.formDesigner.open) window.formDesigner.close();
-      else { picker.value = ""; selectProject(null); }
-    },
+  async function showBrowse(start = 0) {
+    if (member?.view !== "table" || !member.available) return;
+    const owner = member;
+    browseRequest?.abort();
+    browseRequest = new AbortController();
+    const { signal } = browseRequest;
+    if (!browseWindow.open) {
+      browseTitle.textContent = `Browse — ${member.name}`;
+      browseTable.replaceChildren();
+      browseWindow.showModal();
+    }
+    browsePrevious.disabled = true;
+    browseNext.disabled = true;
+    status(browseStatus, "Loading records…");
+    try {
+      const data = await requestJson(`/api/browse?${assetQuery()}&start=${start}`, { signal });
+      if (signal.aborted || member !== owner) return;
+      const [header, ...records] = data.text.slice(0, -1).split("\n").map((line) => line.split("\t"));
+      const head = document.createElement("thead");
+      const headings = head.insertRow();
+      for (const field of header) {
+        const cell = element("th", field);
+        cell.scope = "col";
+        headings.append(cell);
+      }
+      const body = document.createElement("tbody");
+      for (const [record, deleted, ...values] of records) {
+        const row = body.insertRow();
+        row.dataset.deleted = deleted;
+        row.append(element("td", record), element("td", deleted === "true" ? "*" : ""));
+        for (const value of values) row.append(element("td", value === "N" ? ".NULL." : value.slice(1)));
+      }
+      browseTable.replaceChildren(head, body);
+      browseStart = data.start;
+      browsePrevious.disabled = browseStart === 0;
+      browseNext.disabled = browseStart + data.pageSize >= data.total;
+      status(browseStatus, data.total
+        ? `${browseStart + 1}–${Math.min(browseStart + data.pageSize, data.total)} of ${data.total} records · Read-only`
+        : "No records");
+      browsePrevious.dataset.start = Math.max(0, browseStart - data.pageSize);
+      browseNext.dataset.start = browseStart + data.pageSize;
+    } catch (error) {
+      if (!signal.aborted) status(browseStatus, error.message, true);
+    }
+  }
+
+  function showDo() {
+    doPicker.replaceChildren(...entries.filter(canRun).map((entry) => new Option(entry.name, entry.id)));
+    if (!doPicker.options.length) return;
+    if (canRun(member)) doPicker.value = member.id;
+    doWindow.showModal();
+    doPicker.focus();
+  }
+
+  const native = window.webkit?.messageHandlers;
+  function closeProject() {
+    picker.value = "";
+    selectProject(null);
+  }
+
+  function closeActive() {
+    if (window.formDesigner.open) window.formDesigner.close();
+    else if (!commandWindow.hidden) hideCommand();
+    else closeProject();
+  }
+
+  async function closeAll() {
+    if (window.formDesigner.open) {
+      window.formDesigner.close();
+      if (window.formDesigner.open) return;
+    }
+    hideCommand();
+    closeProject();
+    outputLink.hidden = true;
+    outputLink.removeAttribute("href");
+    outputText.hidden = true;
+    outputText.textContent = "";
+    status(outputStatus, "No run output yet.");
+    native?.windowControl?.postMessage("close-form");
+    try {
+      await requestJson("/api/form/close", {
+        method: "POST",
+        headers: { "Content-Type": "text/plain", "X-HeritageWare-Event": "1" },
+        body: "1",
+      });
+    } catch (error) {
+      status(outputStatus, error.message, true);
+    }
+  }
+
+  function openWorkspace() {
+    if (openProject) openProject.postMessage("open");
+    else {
+      picker.focus();
+      if ("showPicker" in picker) {
+        try { picker.showPicker(); } catch { /* keyboard focus remains available */ }
+      }
+    }
+  }
+
+  const programActions = {
+    open: openWorkspace, close: closeActive, "close-all": closeAll,
+    save() { window.formDesigner.save(); },
+    revert() { if (window.confirm("Discard unsaved form changes?")) window.formDesigner.discard(); },
+    exit() { native?.windowControl?.postMessage("quit"); },
+    toolbars() { document.body.classList.toggle("compact-toolbar"); },
+    do: showDo, command: showCommand, project: showProject, modify: modifyMember,
+    run: runMember, browse: () => showBrowse(),
+    "run-form"() { window.formDesigner.close(); if (!window.formDesigner.open) runMember(); },
+    properties() { window.formDesigner.properties(); },
   };
+
+  window.menuWorkspace = {
+    state() {
+      return {
+        project: !tabs.hidden,
+        designer: window.formDesigner.open,
+        format: window.formDesigner.open || member?.view === "source",
+        dirty: window.formDesigner.dirty,
+        table: member?.available === true && member.view === "table",
+        browse: browseWindow.open,
+        runnable: canRun(member) === true && !running,
+        modifiable: !modifyButton.hidden,
+        busy: running,
+        active: project !== null || !commandWindow.hidden || window.formDesigner.open,
+        hasPrograms: entries.some(canRun),
+        canOpen: Boolean(openProject) || !picker.disabled,
+        desktop: Boolean(windowControl),
+      };
+    },
+    activate(name) { programActions[name]?.(); },
+  };
+
+  for (const button of document.querySelectorAll("[data-dialog-close]")) {
+    button.addEventListener("click", () => button.closest("dialog").close());
+  }
+  browseWindow.addEventListener("close", () => browseRequest?.abort());
+  for (const button of [browsePrevious, browseNext]) {
+    button.addEventListener("click", () => showBrowse(Number(button.dataset.start)));
+  }
+  document.getElementById("do-run").addEventListener("click", () => {
+    const chosen = entries.find((entry) => entry.id === Number(doPicker.value));
+    if (!chosen || !canRun(chosen)) return;
+    doWindow.close();
+    selectMember(chosen);
+    runMember();
+  });
   loadProjects();
 })();

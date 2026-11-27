@@ -91,25 +91,17 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
     private var pendingWorkspace: Workspace?
     private var launched = false
     private var workspaceRoot: URL?
-    private var projectMenuItem: NSMenuItem?
-    private var projectWindowItem: NSMenuItem?
-    private var runFileItem: NSMenuItem?
-    private var modifyFileItem: NSMenuItem?
-    private var saveFileItem: NSMenuItem?
     private var designerDirty = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMenus()
-        let controls = NSStackView(views: [status])
-        controls.edgeInsets = NSEdgeInsets(top: 4, left: 10, bottom: 4, right: 10)
-        status.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let content = NSStackView(views: [browserContainer, controls])
-        content.orientation = .vertical
-        content.alignment = .width
-        content.spacing = 0
-        browserContainer.setContentHuggingPriority(.defaultLow, for: .vertical)
-        controls.setContentHuggingPriority(.defaultHigh, for: .vertical)
-        window.contentView = content
+        status.translatesAutoresizingMaskIntoConstraints = false
+        browserContainer.addSubview(status)
+        NSLayoutConstraint.activate([
+            status.centerXAnchor.constraint(equalTo: browserContainer.centerXAnchor),
+            status.centerYAnchor.constraint(equalTo: browserContainer.centerYAnchor),
+        ])
+        window.contentView = browserContainer
         window.title = "Heritage FoxPro"
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
@@ -205,109 +197,24 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
 
     private func installMenus() {
         let mainMenu = NSMenu()
-        func menu(_ title: String) -> NSMenu {
-            let submenu = NSMenu(title: title)
-            mainMenu.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = submenu
-            return submenu
-        }
-        func pending(_ titles: [String], in menu: NSMenu) {
-            for title in titles {
-                menu.addItem(withTitle: title, action: nil, keyEquivalent: "").isEnabled = false
-            }
-        }
-        func command(_ title: String, _ selector: Selector, in menu: NSMenu,
-                     key: String = "", modifiers: NSEvent.ModifierFlags = .command) -> NSMenuItem {
-            let item = menu.addItem(withTitle: title, action: selector, keyEquivalent: key)
-            item.target = self
-            item.keyEquivalentModifierMask = modifiers
-            return item
-        }
-
-        let appMenu = menu("")
+        let appMenu = NSMenu()
+        mainMenu.addItem(withTitle: "", action: nil, keyEquivalent: "").submenu = appMenu
         appMenu.addItem(withTitle: "About Heritage FoxPro",
-                        action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+                        action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)),
+                        keyEquivalent: "")
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Quit Heritage FoxPro", action: #selector(NSApplication.terminate(_:)),
                         keyEquivalent: "q")
 
-        let file = menu("File")
-        pending(["New…"], in: file)
-        _ = command("Open…", #selector(openProject), in: file, key: "o")
-        _ = command("Close", #selector(closeActive), in: file, key: "w")
-        saveFileItem = command("Save", #selector(saveForm), in: file, key: "s")
-        saveFileItem?.isEnabled = false
-        pending(["Save As…"], in: file)
-        file.autoenablesItems = false
-
-        let edit = menu("Edit")
+        // Keep native text editing accelerators available to WKWebView and AppKit sheets.
+        let edit = NSMenu(title: "Edit")
         for (title, action, key) in [("Undo", "undo:", "z"), ("Redo", "redo:", "Z"),
                                      ("Cut", "cut:", "x"), ("Copy", "copy:", "c"),
                                      ("Paste", "paste:", "v"), ("Select All", "selectAll:", "a")] {
             edit.addItem(withTitle: title, action: NSSelectorFromString(action), keyEquivalent: key)
         }
-        pending(["Toolbars…"], in: menu("View"))
-        pending(["Wizards", "Macros…", "Options…"], in: menu("Tools"))
-        pending(["Do…", "Cancel", "Resume", "Suspend", "Compile…"], in: menu("Program"))
-
-        let project = menu("Project")
-        projectMenuItem = mainMenu.item(withTitle: "Project")
-        projectMenuItem?.isHidden = true
-        pending(["New File", "Add File"], in: project)
-        modifyFileItem = command("Modify File", #selector(modifyFile), in: project)
-        pending(["Browse File"], in: project)
-        runFileItem = command("Run File", #selector(runFile), in: project)
-        pending(["Remove File", "Build…"], in: project)
-        project.autoenablesItems = false
-
-        let windows = menu("Window")
-        windows.autoenablesItems = false
-        pending(["Cascade", "Arrange All"], in: windows)
-        windows.addItem(.separator())
-        _ = command("Command Window", #selector(openCommandWindow), in: windows,
-                    key: String(UnicodeScalar(NSF2FunctionKey)!), modifiers: .control)
-        pending(["Data Session"], in: windows)
-        windows.addItem(.separator())
-        projectWindowItem = command("Project Manager", #selector(focusProjectManager), in: windows)
-        projectWindowItem?.isEnabled = false
-
-        _ = command("Visual FoxPro Help", #selector(openFoxProHelp), in: menu("Help"))
+        mainMenu.addItem(withTitle: "Edit", action: nil, keyEquivalent: "").submenu = edit
         NSApp.mainMenu = mainMenu
-    }
-
-    @objc private func openFoxProHelp() {
-        if let url = URL(string: "https://www.vfphelp.com/vfp9/index.htm") {
-            NSWorkspace.shared.open(url)
-        }
-    }
-
-    @objc private func openCommandWindow() {
-        window.makeKeyAndOrderFront(nil)
-        webView?.evaluateJavaScript("window.foxproMenu?.showCommand()")
-    }
-
-    @objc private func focusProjectManager() {
-        window.makeKeyAndOrderFront(nil)
-        webView?.evaluateJavaScript("window.foxproMenu?.showProject()")
-    }
-
-    @objc private func runFile() {
-        webView?.evaluateJavaScript("window.foxproMenu?.runMember()")
-    }
-
-    @objc private func modifyFile() {
-        webView?.evaluateJavaScript("window.foxproMenu?.modifyMember()")
-    }
-
-    @objc private func saveForm() {
-        webView?.evaluateJavaScript("window.foxproMenu?.saveForm()")
-    }
-
-    @objc private func closeActive() {
-        if let formWindow, NSApp.keyWindow === formWindow {
-            closeForm()
-        } else {
-            webView?.evaluateJavaScript("window.foxproMenu?.closeProject()")
-        }
     }
 
     @objc private func openProject() {
@@ -375,7 +282,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
                     return
                 }
                 self.port = port
-                self.showIDE(address, workspace: workspace)
+                self.showIDE(address)
             }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
@@ -388,11 +295,6 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
         let child = process
         process = nil
         port = nil
-        projectMenuItem?.isHidden = true
-        projectWindowItem?.isEnabled = false
-        runFileItem?.isEnabled = false
-        modifyFileItem?.isEnabled = false
-        saveFileItem?.isEnabled = false
         designerDirty = false
         closeForm()
         if let webView {
@@ -401,11 +303,14 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
             webView.configuration.userContentController.removeScriptMessageHandler(forName: "openForm")
             webView.configuration.userContentController.removeScriptMessageHandler(forName: "projectState")
             webView.configuration.userContentController.removeScriptMessageHandler(forName: "windowControl")
+            webView.configuration.userContentController.removeScriptMessageHandler(forName: "editCommand")
+            webView.configuration.userContentController.removeScriptMessageHandler(forName: "openDocumentation")
             browserContainer.subviews.filter { $0 is TitleDragView }.forEach { $0.removeFromSuperview() }
             webView.removeFromSuperview()
             self.webView = nil
         }
         status.stringValue = "Open a FoxPro project or directory."
+        status.isHidden = false
         if let child, child.isRunning { child.terminate() }
     }
 
@@ -427,13 +332,15 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
         alert.beginSheetModal(for: window)
     }
 
-    private func showIDE(_ address: URL, workspace: Workspace?) {
+    private func showIDE(_ address: URL) {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         config.userContentController.add(self, name: "openProject")
         config.userContentController.add(self, name: "openForm")
         config.userContentController.add(self, name: "projectState")
         config.userContentController.add(self, name: "windowControl")
+        config.userContentController.add(self, name: "editCommand")
+        config.userContentController.add(self, name: "openDocumentation")
         let browser = WKWebView(frame: .zero, configuration: config)
         browser.navigationDelegate = self
         browser.uiDelegate = self
@@ -455,7 +362,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
             drag.heightAnchor.constraint(equalToConstant: 34),
         ])
         webView = browser
-        status.stringValue = workspace.map { ($0.project ?? $0.root).lastPathComponent } ?? "Ready"
+        status.isHidden = true
         browser.load(URLRequest(url: address))
     }
 
@@ -524,6 +431,21 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
         return nil
     }
 
+    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
+        guard webView === self.webView, frame.isMainFrame, allows(frame.request.url) else {
+            completionHandler(false)
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = message
+        alert.addButton(withTitle: "Discard Changes")
+        alert.addButton(withTitle: "Keep Editing")
+        alert.beginSheetModal(for: window) { response in
+            completionHandler(response == .alertFirstButtonReturn)
+        }
+    }
+
     func userContentController(_ userContentController: WKUserContentController,
                                didReceive message: WKScriptMessage) {
         let origin = message.frameInfo.securityOrigin
@@ -537,19 +459,26 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
                   let url = URL(string: address) {
             showForm(url)
         } else if message.name == "projectState", let state = message.body as? [String: Bool] {
-            let open = state["open"] == true
-            projectMenuItem?.isHidden = !open
-            projectWindowItem?.isEnabled = open
-            let designing = state["designer"] == true
             designerDirty = state["dirty"] == true
-            runFileItem?.isEnabled = open && !designing && state["runnable"] == true
-            modifyFileItem?.isEnabled = open && !designing && state["modifiable"] == true
-            saveFileItem?.isEnabled = designing && designerDirty
+        } else if message.name == "editCommand", let action = message.body as? String {
+            let selectors = [
+                "undo": "undo:", "redo": "redo:", "cut": "cut:", "copy": "copy:",
+                "paste": "paste:", "clear": "deleteBackward:", "select-all": "selectAll:",
+            ]
+            if let selector = selectors[action] {
+                NSApp.sendAction(NSSelectorFromString(selector), to: nil, from: nil)
+            }
+        } else if message.name == "openDocumentation", let address = message.body as? String,
+                  let url = URL(string: address), url.scheme == "https", url.host == "www.vfphelp.com",
+                  url.user == nil, url.password == nil, url.port == nil, url.path.hasPrefix("/vfp9/") {
+            NSWorkspace.shared.open(url)
         } else if message.name == "windowControl", let action = message.body as? String {
             switch action {
             case "minimize": window.miniaturize(nil)
             case "zoom": window.zoom(nil)
             case "close": window.performClose(nil)
+            case "close-form": closeForm()
+            case "quit": NSApp.terminate(nil)
             default: break
             }
         }
