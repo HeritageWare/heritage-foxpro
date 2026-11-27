@@ -6,9 +6,18 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; base-uri 'none'; object-src 'none'; form-action 'none'">
   <title>Visual FoxPro Project Manager · HeritageWare</title>
   <link rel="stylesheet" href="/ide.css">
+  <script src="/designer.js" defer></script>
   <script src="/ide.js" defer></script>
 </head>
 <body>
+  <div class="window-chrome" id="window-chrome" hidden>
+    <span>Heritage FoxPro</span>
+    <div class="window-actions" aria-label="Window controls">
+      <button type="button" data-window="minimize" aria-label="Minimize">−</button>
+      <button type="button" data-window="zoom" aria-label="Zoom window">□</button>
+      <button type="button" data-window="close" aria-label="Close window">×</button>
+    </div>
+  </div>
   <header class="app-header">
     <div class="brand">
       <div>
@@ -55,7 +64,10 @@
           <p id="member-kind" class="member-kind" hidden></p>
           <h2 id="member-title">Member Details</h2>
         </div>
-        <button id="run-member" type="button" hidden>Run</button>
+        <div class="member-actions">
+          <button id="modify-member" type="button" hidden>Modify</button>
+          <button id="run-member" type="button" hidden>Run</button>
+        </div>
       </header>
       <ul id="member-flags" class="member-flags" aria-label="Member details" hidden></ul>
       <div class="view-header">
@@ -77,6 +89,32 @@
       <a id="output-link" class="output-link" target="_blank" rel="noopener noreferrer" hidden>Open interactive form in a new tab</a>
     </section>
   </main>
+  <dialog id="form-designer" aria-labelledby="designer-title">
+    <header class="designer-toolbar">
+      <h2 id="designer-title">Form Designer</h2>
+      <div>
+        <button id="designer-save" type="button" disabled>Save</button>
+        <button id="designer-discard" type="button" hidden>Discard Changes</button>
+        <button id="designer-close" type="button">Close</button>
+      </div>
+    </header>
+    <div class="designer-body">
+      <div id="designer-surface" class="designer-surface"></div>
+      <aside class="designer-properties" aria-labelledby="properties-title">
+        <h3 id="properties-title">Properties</h3>
+        <label for="designer-object">Object</label>
+        <select id="designer-object"></select>
+        <div id="designer-fields">
+          <label>Left <input name="left" type="number" step="1"></label>
+          <label>Top <input name="top" type="number" step="1"></label>
+          <label>Width <input name="width" type="number" min="1" step="1"></label>
+          <label>Height <input name="height" type="number" min="1" step="1"></label>
+          <label>Caption <input name="caption" type="text" maxlength="1024"></label>
+        </div>
+      </aside>
+    </div>
+    <p id="designer-status" role="status"></p>
+  </dialog>
   <section id="command-window" class="command-window" aria-labelledby="command-title" hidden>
     <header>
       <h2 id="command-title">Command Window</h2>

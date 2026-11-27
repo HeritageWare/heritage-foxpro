@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Edit supported SCX form properties and control placement from the Project Manager and save the original SCX/SCT pair.
+- Draw the main macOS window title bar in the shared workspace.
+
 - Add the Visual FoxPro menu layout, Project Manager categories, and interactive Command Window to the desktop workspace.
 
 - Open original PJX/PJT projects in a read-only Project Manager with a macOS app and browser entry point. Inspect project files and invoke the supported PRG, QPR, and SCX runtimes from the same workspace.

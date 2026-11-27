@@ -20,6 +20,7 @@
   const viewTitle = document.getElementById("view-title");
   const assetText = document.getElementById("asset-text");
   const preview = document.getElementById("form-preview");
+  const modifyButton = document.getElementById("modify-member");
   const runButton = document.getElementById("run-member");
   const outputStatus = document.getElementById("output-status");
   const outputText = document.getElementById("output-text");
@@ -175,7 +176,10 @@
   function updateRunButton() {
     runButton.hidden = !canRun(member);
     runButton.disabled = running;
-    projectState?.postMessage({ open: !tabs.hidden, runnable: canRun(member) === true && !running });
+    const modifiable = member?.available === true && member.view === "form";
+    modifyButton.hidden = !modifiable;
+    projectState?.postMessage({ open: !tabs.hidden, runnable: canRun(member) === true && !running,
+      modifiable, designer: window.formDesigner.open, dirty: window.formDesigner.dirty });
   }
 
   function showPreview(query, signal) {
@@ -351,6 +355,20 @@
     }
   }
 
+  function modifyMember() {
+    if (!modifyButton.hidden) window.formDesigner.show(project, member, updateRunButton, () => selectMember(member));
+  }
+
+  const windowControl = window.webkit?.messageHandlers?.windowControl;
+  if (windowControl) {
+    document.body.classList.add("desktop");
+    const chrome = document.getElementById("window-chrome");
+    chrome.hidden = false;
+    chrome.addEventListener("click", (event) => {
+      const button = event.target.closest("[data-window]");
+      if (button) windowControl.postMessage(button.dataset.window);
+    });
+  }
   const openForm = window.webkit?.messageHandlers?.openForm;
   if (openForm) {
     outputLink.textContent = "Open interactive form";
@@ -373,6 +391,7 @@
     if (entry && entry !== member) selectMember(entry);
   });
   runButton.addEventListener("click", runMember);
+  modifyButton.addEventListener("click", modifyMember);
   tabs.addEventListener("click", (event) => {
     const button = event.target.closest("button[data-category]");
     if (!button) return;
@@ -394,8 +413,12 @@
   document.getElementById("hide-command").addEventListener("click", hideCommand);
   document.getElementById("command-form").addEventListener("submit", sendCommand);
   window.foxproMenu = {
-    showCommand, showProject, runMember,
-    closeProject() { picker.value = ""; selectProject(null); },
+    showCommand, showProject, runMember, modifyMember,
+    saveForm() { window.formDesigner.save(); },
+    closeProject() {
+      if (window.formDesigner.open) window.formDesigner.close();
+      else { picker.value = ""; selectProject(null); }
+    },
   };
   loadProjects();
 })();

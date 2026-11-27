@@ -8,6 +8,7 @@ use std::process::ExitCode;
 use heritage_foxpro::{dbf, prg, sql};
 
 mod form_cli;
+mod form_designer;
 mod form_events;
 mod form_nav;
 mod form_output;

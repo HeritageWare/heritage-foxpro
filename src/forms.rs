@@ -1,4 +1,4 @@
-//! Read-only Visual FoxPro 9.0 SP2 SCX/SCT and VCX/VCT object metadata.
+//! Visual FoxPro 9.0 SP2 SCX/SCT and VCX/VCT object metadata.
 //!
 //! This profile uses the Visual FoxPro DBF layout and FPT-family text blocks,
 //! with implementation coverage from synthetic fixtures. It reads Windows,
@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::dbf::{self, Field, Record, Table, Value};
-use crate::text::decode_windows_1252;
+use crate::text::{decode_windows_1252, encode_windows_1252};
 
 const MEMO_HEADER_SIZE: usize = 512;
 const MAX_OBJECTS: usize = 65_536;
@@ -75,15 +75,26 @@ impl From<dbf::Error> for Error {
 /// Property assignments are line-oriented, with the last value for a key
 /// winning. The decoder preserves expression text as well as empty values.
 pub fn parse(table: &[u8], memo: &[u8]) -> Result<Vec<Object>, Error> {
-    parse_objects(table, memo, false)
+    Ok(indexed_objects(table, memo, false)?
+        .into_iter()
+        .map(|(_, object)| object)
+        .collect())
 }
 
 /// Decode stored method source along with the saved properties.
 pub fn parse_with_methods(table: &[u8], memo: &[u8]) -> Result<Vec<Object>, Error> {
-    parse_objects(table, memo, true)
+    Ok(indexed_objects(table, memo, true)?
+        .into_iter()
+        .map(|(_, object)| object)
+        .collect())
 }
 
-fn parse_objects(table: &[u8], memo: &[u8], include_methods: bool) -> Result<Vec<Object>, Error> {
+/// Decode named objects along with their zero-based physical SCX or VCX row.
+pub fn indexed_objects(
+    table: &[u8],
+    memo: &[u8],
+    include_methods: bool,
+) -> Result<Vec<(usize, Object)>, Error> {
     let table = Table::parse(table)?;
     let platform = field(&table, "PLATFORM", b'C')?;
     let class = field(&table, "CLASS", b'M')?;
@@ -106,7 +117,10 @@ fn parse_objects(table: &[u8], memo: &[u8], include_methods: bool) -> Result<Vec
     let mut objects = Vec::new();
     let mut assignments_left = MAX_ASSIGNMENTS;
 
-    for record in table.records().filter(|record| !record.deleted) {
+    for (row, record) in table.records().enumerate() {
+        if record.deleted {
+            continue;
+        }
         if let Value::Bytes(value) = record.value(platform)? {
             let value = value.trim_ascii();
             if !(value.is_empty()
@@ -126,19 +140,22 @@ fn parse_objects(table: &[u8], memo: &[u8], include_methods: bool) -> Result<Vec
             return Err(Error::LimitExceeded("object count"));
         }
 
-        objects.push(Object {
-            class: memos.read(&record, class)?.trim().to_owned(),
-            class_location: memos.read(&record, class_location)?.trim().to_owned(),
-            base_class: memos.read(&record, base_class)?.trim().to_owned(),
-            name: object_name.to_owned(),
-            parent: memos.read(&record, parent)?.trim().to_owned(),
-            properties: property_map(&memos.read(&record, properties)?, &mut assignments_left)?,
-            inherited_methods: Vec::new(),
-            methods: methods
-                .map(|field| memos.read(&record, field))
-                .transpose()?
-                .unwrap_or_default(),
-        });
+        objects.push((
+            row,
+            Object {
+                class: memos.read(&record, class)?.trim().to_owned(),
+                class_location: memos.read(&record, class_location)?.trim().to_owned(),
+                base_class: memos.read(&record, base_class)?.trim().to_owned(),
+                name: object_name.to_owned(),
+                parent: memos.read(&record, parent)?.trim().to_owned(),
+                properties: property_map(&memos.read(&record, properties)?, &mut assignments_left)?,
+                inherited_methods: Vec::new(),
+                methods: methods
+                    .map(|field| memos.read(&record, field))
+                    .transpose()?
+                    .unwrap_or_default(),
+            },
+        ));
     }
     Ok(objects)
 }
@@ -185,6 +202,15 @@ impl<'a> Memos<'a> {
             return Ok(String::new());
         }
 
+        let text = self.payload(block)?;
+        self.text_bytes_left = self
+            .text_bytes_left
+            .checked_sub(text.len())
+            .ok_or(Error::LimitExceeded("total memo text size"))?;
+        Ok(decode_windows_1252(text))
+    }
+
+    fn payload(&self, block: u32) -> Result<&'a [u8], Error> {
         let invalid = |reason| Error::InvalidMemo { block, reason };
         let offset = usize::try_from(block)
             .ok()
@@ -206,14 +232,153 @@ impl<'a> Memos<'a> {
         if length > MAX_MEMO_TEXT_BYTES {
             return Err(Error::LimitExceeded("memo text size"));
         }
-        let text = tail[8..]
+        tail[8..]
             .get(..length)
-            .ok_or_else(|| invalid("truncated block text"))?;
-        self.text_bytes_left = self
-            .text_bytes_left
-            .checked_sub(length)
-            .ok_or(Error::LimitExceeded("total memo text size"))?;
-        Ok(decode_windows_1252(text))
+            .ok_or_else(|| invalid("truncated block text"))
+    }
+}
+
+/// Editable properties for one physical SCX object record.
+pub type PropertyEdits = BTreeMap<usize, BTreeMap<String, String>>;
+
+/// Patch stored properties while preserving every original memo block and
+/// record. Publish the new SCT before its SCX so old pointers remain readable.
+pub fn update_properties(
+    table: &[u8],
+    memo: &[u8],
+    changes: &PropertyEdits,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    const MAX_PAIR_FILE: usize = 32 * 1024 * 1024;
+    let objects = indexed_objects(table, memo, false).map_err(|error| error.to_string())?;
+    let layout = Table::parse(table).map_err(|error| error.to_string())?;
+    if (layout.code_page_mark != 0 && layout.code_page() != Some(1252))
+        || layout.table_flags & 1 != 0
+    {
+        return Err(
+            "Form editing requires Windows-1252 or an unmarked form without a structural index."
+                .into(),
+        );
+    }
+    let property = field(&layout, "PROPERTIES", b'M').map_err(|error| error.to_string())?;
+    let memos = Memos::new(memo).map_err(|error| error.to_string())?;
+    let mut scx = table.to_vec();
+    let mut sct = memo.to_vec();
+    for (row, record) in layout.records().enumerate() {
+        let Some(properties) = changes.get(&row) else {
+            continue;
+        };
+        let (_, object) = objects
+            .binary_search_by_key(&row, |(index, _)| *index)
+            .ok()
+            .map(|index| &objects[index])
+            .ok_or("The object record is not editable.")?;
+        let Value::Bytes(pointer) = record.value(property).map_err(|error| error.to_string())?
+        else {
+            return Err("The object has a null properties field.".into());
+        };
+        let block = u32::from_le_bytes(
+            pointer
+                .try_into()
+                .map_err(|_| "Invalid properties pointer.")?,
+        );
+        let raw = if block == 0 {
+            &[]
+        } else {
+            memos.payload(block).map_err(|error| error.to_string())?
+        };
+        let mut updated = decode_windows_1252(raw);
+        for (key, value) in properties {
+            let value = property_value(key, value, object)?;
+            updated = replace_property(&updated, key, &value);
+        }
+        let updated =
+            encode_windows_1252(&updated).ok_or("Properties require Windows-1252 text.")?;
+        if updated == raw {
+            continue;
+        }
+        let offset = sct.len().div_ceil(memos.block_size) * memos.block_size;
+        let capacity = (offset + 8 + updated.len()).div_ceil(memos.block_size) * memos.block_size;
+        if capacity > MAX_PAIR_FILE || updated.len() > MAX_MEMO_TEXT_BYTES {
+            return Err("Edited form exceeds the memo size limit.".into());
+        }
+        sct.resize(offset, 0);
+        sct.extend_from_slice(&1_u32.to_be_bytes());
+        sct.extend_from_slice(&(updated.len() as u32).to_be_bytes());
+        sct.extend_from_slice(&updated);
+        sct.resize(capacity, 0);
+        sct[..4].copy_from_slice(&((capacity / memos.block_size) as u32).to_be_bytes());
+        let slot = pointer.as_ptr().addr() - table.as_ptr().addr();
+        scx[slot..slot + 4].copy_from_slice(&((offset / memos.block_size) as u32).to_le_bytes());
+    }
+    if changes.keys().any(|&row| row >= layout.record_count) {
+        return Err("Unknown form object record.".into());
+    }
+    Ok((scx, sct))
+}
+
+fn property_value(key: &str, value: &str, object: &Object) -> Result<String, String> {
+    match key {
+        "left" | "top" | "width" | "height" => {
+            let n: i32 = value
+                .parse()
+                .map_err(|_| "Enter a whole number for geometry.")?;
+            let min = if matches!(key, "left" | "top") {
+                -16384
+            } else {
+                1
+            };
+            if !(min..=16384).contains(&n) {
+                return Err(format!("{key} must be between {min} and 16384."));
+            }
+            Ok(n.to_string())
+        }
+        "caption"
+            if ["form", "label", "commandbutton", "checkbox"]
+                .iter()
+                .any(|class| object.base_class.eq_ignore_ascii_case(class)) =>
+        {
+            if value.chars().any(char::is_control) || value.len() > 1024 {
+                return Err("Caption must be single-line text up to 1024 bytes.".into());
+            }
+            for (start, end) in [('"', '"'), ('\'', '\''), ('[', ']')] {
+                if !value.contains(end) {
+                    return Ok(format!("{start}{value}{end}"));
+                }
+            }
+            Err("Caption contains every Visual FoxPro string delimiter.".into())
+        }
+        _ => Err(format!("Property {key} is outside the editable profile.")),
+    }
+}
+
+fn replace_property(text: &str, property: &str, value: &str) -> String {
+    let mut lines: Vec<_> = text.split_inclusive(['\r', '\n']).collect();
+    let setting = lines.iter().rposition(|line| {
+        line.split_once('=')
+            .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case(property))
+    });
+    if let Some(index) = setting {
+        let line = lines[index];
+        let (key, old) = line.split_once('=').expect("matched assignment");
+        let ending = if line.ends_with('\r') {
+            "\r"
+        } else if line.ends_with('\n') {
+            "\n"
+        } else {
+            ""
+        };
+        let old = old.trim_end_matches(['\r', '\n']);
+        let leading = &old[..old.len() - old.trim_start().len()];
+        let changed = format!("{key}={leading}{value}{ending}");
+        lines[index] = &changed;
+        lines.concat()
+    } else {
+        let separator = if text.is_empty() || text.ends_with(['\r', '\n']) {
+            ""
+        } else {
+            "\r\n"
+        };
+        format!("{text}{separator}{property} = {value}\r\n")
     }
 }
 
@@ -359,6 +524,45 @@ mod tests {
         );
         assert_eq!(objects[1].parent, "Café");
         assert!(objects[1].properties.is_empty());
+    }
+
+    #[test]
+    fn property_updates_keep_old_scx_readable_from_the_published_memo() {
+        let mut old_memo = memo();
+        let name = add_memo(&mut old_memo, b"Window");
+        let form = add_memo(&mut old_memo, b"form");
+        let properties = add_memo(
+            &mut old_memo,
+            b"Caption = \"Before\"\r\nTop = 5\r\nOther = ALEN(x)\r\n",
+        );
+        let old_table = table(&[(b"WINDOWS", false, [form, 0, form, name, 0, properties])]);
+        let edits = PropertyEdits::from([(
+            0,
+            BTreeMap::from([
+                ("caption".into(), "Café €".into()),
+                ("width".into(), "280".into()),
+            ]),
+        )]);
+        let (new_table, new_memo) = update_properties(&old_table, &old_memo, &edits).unwrap();
+        assert_eq!(new_table.len(), old_table.len());
+        assert_eq!(&new_memo[4..old_memo.len()], &old_memo[4..]);
+        assert_eq!(
+            parse(&old_table, &new_memo).unwrap(),
+            parse(&old_table, &old_memo).unwrap()
+        );
+        let objects = parse(&new_table, &new_memo).unwrap();
+        assert_eq!(objects[0].properties["caption"], r#""Café €""#);
+        assert_eq!(objects[0].properties["width"], "280");
+        assert_eq!(objects[0].properties["top"], "5");
+        assert_eq!(objects[0].properties["other"], "ALEN(x)");
+        assert!(
+            update_properties(
+                &old_table,
+                &old_memo,
+                &PropertyEdits::from([(0, BTreeMap::from([("width".into(), "-1".into())])),])
+            )
+            .is_err()
+        );
     }
 
     #[test]

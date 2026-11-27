@@ -63,12 +63,21 @@ private func readStartupURL(from output: FileHandle) -> URL? {
     }
 }
 
+private final class TitleDragView: NSView {
+    override func mouseDown(with event: NSEvent) {
+        if event.clickCount == 2 { window?.zoom(nil) }
+        else { window?.performDrag(with: event) }
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
 @MainActor
 private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
-    WKUIDelegate, WKScriptMessageHandler
+    WKUIDelegate, WKScriptMessageHandler, NSWindowDelegate
 {
     private let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1080, height: 740),
-                                  styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                                  styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                                   backing: .buffered, defer: false)
     private let browserContainer = NSView()
     private let status = NSTextField(labelWithString: "Open a FoxPro project or directory.")
@@ -85,6 +94,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
     private var projectMenuItem: NSMenuItem?
     private var projectWindowItem: NSMenuItem?
     private var runFileItem: NSMenuItem?
+    private var modifyFileItem: NSMenuItem?
+    private var saveFileItem: NSMenuItem?
+    private var designerDirty = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMenus()
@@ -99,6 +111,12 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
         controls.setContentHuggingPriority(.defaultHigh, for: .vertical)
         window.contentView = content
         window.title = "Heritage FoxPro"
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        for button in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
+            window.standardWindowButton(button)?.isHidden = true
+        }
+        window.delegate = self
         window.minSize = NSSize(width: 520, height: 360)
         window.isReleasedWhenClosed = false
         window.center()
@@ -145,6 +163,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
             return
         }
         if launched {
+            guard mayDiscardDesign() else {
+                sender.reply(toOpenOrPrint: .cancel)
+                return
+            }
             panel?.cancel(nil)
             start(workspace)
         } else {
@@ -155,6 +177,26 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         true
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard mayDiscardDesign() else { return false }
+        designerDirty = false
+        return true
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        mayDiscardDesign() ? .terminateNow : .terminateCancel
+    }
+
+    private func mayDiscardDesign() -> Bool {
+        guard designerDirty else { return true }
+        let alert = NSAlert()
+        alert.messageText = "Discard unsaved form changes?"
+        alert.informativeText = "Save the form in the Form Designer to keep your changes."
+        alert.addButton(withTitle: "Keep Editing")
+        alert.addButton(withTitle: "Discard Changes")
+        return alert.runModal() == .alertSecondButtonReturn
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -192,7 +234,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
         pending(["New…"], in: file)
         _ = command("Open…", #selector(openProject), in: file, key: "o")
         _ = command("Close", #selector(closeActive), in: file, key: "w")
-        pending(["Save", "Save As…"], in: file)
+        saveFileItem = command("Save", #selector(saveForm), in: file, key: "s")
+        saveFileItem?.isEnabled = false
+        pending(["Save As…"], in: file)
+        file.autoenablesItems = false
 
         let edit = menu("Edit")
         for (title, action, key) in [("Undo", "undo:", "z"), ("Redo", "redo:", "Z"),
@@ -207,7 +252,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
         let project = menu("Project")
         projectMenuItem = mainMenu.item(withTitle: "Project")
         projectMenuItem?.isHidden = true
-        pending(["New File", "Add File", "Modify File", "Browse File"], in: project)
+        pending(["New File", "Add File"], in: project)
+        modifyFileItem = command("Modify File", #selector(modifyFile), in: project)
+        pending(["Browse File"], in: project)
         runFileItem = command("Run File", #selector(runFile), in: project)
         pending(["Remove File", "Build…"], in: project)
         project.autoenablesItems = false
@@ -247,6 +294,14 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
         webView?.evaluateJavaScript("window.foxproMenu?.runMember()")
     }
 
+    @objc private func modifyFile() {
+        webView?.evaluateJavaScript("window.foxproMenu?.modifyMember()")
+    }
+
+    @objc private func saveForm() {
+        webView?.evaluateJavaScript("window.foxproMenu?.saveForm()")
+    }
+
     @objc private func closeActive() {
         if let formWindow, NSApp.keyWindow === formWindow {
             closeForm()
@@ -273,7 +328,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
                 self.showError("The selected directory or project could not be opened.")
                 return
             }
-            self.start(workspace)
+            if self.mayDiscardDesign() { self.start(workspace) }
         }
     }
 
@@ -336,12 +391,17 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
         projectMenuItem?.isHidden = true
         projectWindowItem?.isEnabled = false
         runFileItem?.isEnabled = false
+        modifyFileItem?.isEnabled = false
+        saveFileItem?.isEnabled = false
+        designerDirty = false
         closeForm()
         if let webView {
             webView.stopLoading()
             webView.configuration.userContentController.removeScriptMessageHandler(forName: "openProject")
             webView.configuration.userContentController.removeScriptMessageHandler(forName: "openForm")
             webView.configuration.userContentController.removeScriptMessageHandler(forName: "projectState")
+            webView.configuration.userContentController.removeScriptMessageHandler(forName: "windowControl")
+            browserContainer.subviews.filter { $0 is TitleDragView }.forEach { $0.removeFromSuperview() }
             webView.removeFromSuperview()
             self.webView = nil
         }
@@ -373,6 +433,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
         config.userContentController.add(self, name: "openProject")
         config.userContentController.add(self, name: "openForm")
         config.userContentController.add(self, name: "projectState")
+        config.userContentController.add(self, name: "windowControl")
         let browser = WKWebView(frame: .zero, configuration: config)
         browser.navigationDelegate = self
         browser.uiDelegate = self
@@ -383,6 +444,15 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
             browser.bottomAnchor.constraint(equalTo: browserContainer.bottomAnchor),
             browser.leadingAnchor.constraint(equalTo: browserContainer.leadingAnchor),
             browser.trailingAnchor.constraint(equalTo: browserContainer.trailingAnchor),
+        ])
+        let drag = TitleDragView()
+        drag.translatesAutoresizingMaskIntoConstraints = false
+        browserContainer.addSubview(drag)
+        NSLayoutConstraint.activate([
+            drag.topAnchor.constraint(equalTo: browser.topAnchor),
+            drag.leadingAnchor.constraint(equalTo: browser.leadingAnchor),
+            drag.trailingAnchor.constraint(equalTo: browser.trailingAnchor, constant: -120),
+            drag.heightAnchor.constraint(equalToConstant: 34),
         ])
         webView = browser
         status.stringValue = workspace.map { ($0.project ?? $0.root).lastPathComponent } ?? "Ready"
@@ -470,7 +540,18 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
             let open = state["open"] == true
             projectMenuItem?.isHidden = !open
             projectWindowItem?.isEnabled = open
-            runFileItem?.isEnabled = open && state["runnable"] == true
+            let designing = state["designer"] == true
+            designerDirty = state["dirty"] == true
+            runFileItem?.isEnabled = open && !designing && state["runnable"] == true
+            modifyFileItem?.isEnabled = open && !designing && state["modifiable"] == true
+            saveFileItem?.isEnabled = designing && designerDirty
+        } else if message.name == "windowControl", let action = message.body as? String {
+            switch action {
+            case "minimize": window.miniaturize(nil)
+            case "zoom": window.zoom(nil)
+            case "close": window.performClose(nil)
+            default: break
+            }
         }
     }
 }

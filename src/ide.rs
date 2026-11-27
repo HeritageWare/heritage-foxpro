@@ -88,6 +88,8 @@ struct Workspace {
     selected: Option<usize>,
     loaded: Option<(usize, LoadedProject)>,
     session: Option<FormSession>,
+    designer: Option<crate::form_designer::Designer>,
+    next_designer: u64,
     command: prg::CommandSession,
     command_count: usize,
 }
@@ -145,6 +147,8 @@ impl Workspace {
             selected,
             loaded: None,
             session: None,
+            designer: None,
+            next_designer: 0,
             command: prg::CommandSession::default(),
             command_count: 0,
         })
@@ -154,6 +158,9 @@ impl Workspace {
         let (route, query) = request.url().split_once('?').unwrap_or((request.url(), ""));
         let result = match (request.method(), route) {
             (&Method::Get, "/") => return Reply::new("text/html", include_str!("ide.html")),
+            (&Method::Get, "/designer.js") => {
+                return Reply::new("text/javascript", include_str!("designer.js"));
+            }
             (&Method::Get, "/ide.css") => return Reply::new("text/css", include_str!("ide.css")),
             (&Method::Get, "/ide.js") => {
                 return Reply::new("text/javascript", include_str!("ide.js"));
@@ -167,6 +174,14 @@ impl Workspace {
                 };
                 self.inspect_asset(route, ids)
             }
+            (&Method::Post, "/api/designer/open") => match run_ids(request, origin) {
+                Ok((project, asset)) => self.open_designer(project, asset),
+                Err(reply) => return reply,
+            },
+            (&Method::Post, "/api/designer/save") => match action_body(request, origin, 65536) {
+                Ok(body) => self.save_designer(&body),
+                Err(reply) => return reply,
+            },
             (&Method::Post, "/api/command") => match action_body(request, origin, 4096) {
                 Ok(source) => self.command(&source),
                 Err(reply) => return reply,
@@ -178,6 +193,37 @@ impl Workspace {
             _ => return Reply::error(404, "Unknown workspace route."),
         };
         result.unwrap_or_else(|error| Reply::error(422, error.to_string()))
+    }
+
+    fn open_designer(&mut self, project: usize, asset: usize) -> Result<Reply, Box<dyn Error>> {
+        self.load(project)?;
+        let member = self
+            .loaded
+            .as_ref()
+            .ok_or("No project open.")?
+            .1
+            .member(asset)?;
+        if member.view() != "form" {
+            return Err("Select a form to modify.".into());
+        }
+        self.next_designer = self
+            .next_designer
+            .checked_add(1)
+            .ok_or("Designer ID limit reached.")?;
+        let path = member.path(&self.root)?;
+        let designer = crate::form_designer::Designer::open(&self.root, path, self.next_designer)?;
+        let reply = Reply::new("application/json", designer.describe()?);
+        self.designer = Some(designer);
+        Ok(reply)
+    }
+
+    fn save_designer(&mut self, body: &str) -> Result<Reply, Box<dyn Error>> {
+        let designer = self
+            .designer
+            .as_mut()
+            .ok_or("No form is open in the designer.")?;
+        designer.save(&self.root, body)?;
+        Ok(Reply::new("application/json", designer.describe()?))
     }
 
     fn command(&mut self, source: &str) -> Result<Reply, Box<dyn Error>> {
@@ -814,7 +860,7 @@ fn header<'a>(request: &'a Request, name: &'static str) -> Option<&'a str> {
     values.next().is_none().then(|| first.value.as_str())
 }
 
-fn json(value: &str) -> String {
+pub(crate) fn json(value: &str) -> String {
     let mut escaped = String::from("\"");
     for ch in value.chars() {
         match ch {

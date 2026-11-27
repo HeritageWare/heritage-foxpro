@@ -357,7 +357,7 @@ fn place_child(container: &Object, child: &mut Object) -> Result<(), String> {
     Ok(())
 }
 
-fn visual_class(class: &str) -> bool {
+pub(crate) fn visual_class(class: &str) -> bool {
     [
         "label",
         "shape",
