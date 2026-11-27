@@ -8,7 +8,7 @@ Visual FoxPro 9.0 SP2 is the Foundation's flagship. Scope includes original PRG 
 
 ## First milestone
 
-Start with the [Visual FoxPro 9.0 SP2 reference inventory](research/visual-foxpro-9-sp2.md) and the [read-only DBF research profile](research/vfp-dbf-profile.md). Record exact build and lawful reference access before publishing reference results for PRG execution or DBF inspection.
+Start with the [read-only DBF research profile](research/vfp-dbf-profile.md). Public compatibility reports describe the supported behavior, evidence class, and coverage of independently authored cases.
 
 See the [Foundation roadmap](https://github.com/heritageware/foundation/blob/main/ROADMAP.md), [compatibility policy](https://github.com/heritageware/foundation/blob/main/COMPATIBILITY.md), and [conformance plan](https://github.com/heritageware/foundation/blob/main/CONFORMANCE.md).
 
