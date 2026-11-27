@@ -85,6 +85,29 @@ fn invalid_mode_is_a_usage_error() {
 }
 
 #[test]
+fn sql_html_exports_actual_rows_and_escapes_table_values() {
+    let query = Fixture::new("view.qpr", b"SELECT NAME, TOTAL FROM report");
+    let folder = query.0.parent().unwrap();
+    let original = folder.join("RePoRt.DBF");
+    let mut bytes = synthetic_table();
+    const DATA: usize = 32 + 2 * 32 + 1 + 263;
+    bytes[DATA + 1..DATA + 4].copy_from_slice(b"<&>");
+    fs::write(&original, &bytes).unwrap();
+
+    let output = query.invoke(
+        &["sql", "query"],
+        &["--data-dir", folder.to_str().unwrap(), "--format", "html"],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let html = String::from_utf8(output.stdout).unwrap();
+    assert!(html.contains("1 row · 2 columns"));
+    assert!(html.contains("<td>&lt;&amp;&gt;</td>"));
+    assert!(html.contains("<td class=\"number\">0.0001</td>"));
+    assert!(!html.contains("-2.5000"));
+    assert_eq!(fs::read(original).unwrap(), bytes);
+}
+
+#[test]
 fn prg_reads_counts_from_the_cli_work_area() {
     let program = Fixture::new(
         "count.prg",

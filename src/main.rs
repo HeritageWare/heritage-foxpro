@@ -1,16 +1,19 @@
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use heritage_foxpro::{dbf, prg};
+use heritage_foxpro::{dbf, prg, sql};
+
+mod sql_output;
 
 const HELP: &str = "Usage:
   heritage-foxpro run <file.prg> [--table <file.dbf>]
   heritage-foxpro dbf inspect <file.dbf>
   heritage-foxpro dbf rows <file.dbf> [--deleted on|off]
+  heritage-foxpro sql query <file.qpr> --data-dir <dir> [--database <name>] [--format tsv|html]
 ";
 const MAX_DBF_BYTES: usize = 128 * 1024 * 1024;
 const MAX_PRG_BYTES: usize = 1024 * 1024;
@@ -20,6 +23,14 @@ enum Command {
     Run(OsString, Option<OsString>),
     Inspect(OsString),
     Rows(OsString, bool),
+    Query(QueryArgs),
+}
+
+struct QueryArgs {
+    source: PathBuf,
+    directory: PathBuf,
+    database: Option<String>,
+    html: bool,
 }
 
 fn main() -> ExitCode {
@@ -42,6 +53,9 @@ fn main() -> ExitCode {
 fn parse_args(args: &[OsString]) -> Option<Command> {
     let keyword = |index: usize| args.get(index).and_then(|arg| arg.to_str());
     match args {
+        [_, _, path, options @ ..] if keyword(0) == Some("sql") && keyword(1) == Some("query") => {
+            query_args(path, options).map(Command::Query)
+        }
         [] => Some(Command::Help),
         [_] if matches!(keyword(0), Some("--help" | "-h")) => Some(Command::Help),
         [_, path] if keyword(0) == Some("run") => Some(Command::Run(path.clone(), None)),
@@ -68,6 +82,46 @@ fn parse_args(args: &[OsString]) -> Option<Command> {
     }
 }
 
+fn query_args(path: &OsStr, options: &[OsString]) -> Option<QueryArgs> {
+    let mut directory = None;
+    let mut database = None;
+    let mut html = None;
+    let (pairs, remainder) = options.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    for [option, value] in pairs {
+        match option.to_str()? {
+            "--data-dir" if directory.is_none() => directory = Some(PathBuf::from(value)),
+            "--database" if database.is_none() => {
+                let value = value.to_str()?;
+                if value.is_empty()
+                    || !value
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    return None;
+                }
+                database = Some(value.to_owned());
+            }
+            "--format" if html.is_none() => {
+                html = Some(match value.to_str()? {
+                    "html" => true,
+                    "tsv" => false,
+                    _ => return None,
+                });
+            }
+            _ => return None,
+        }
+    }
+    Some(QueryArgs {
+        source: PathBuf::from(path),
+        directory: directory?,
+        database,
+        html: html.unwrap_or(false),
+    })
+}
+
 fn execute(command: Command, output: &mut impl Write) -> Result<(), Box<dyn Error>> {
     match command {
         Command::Help => output.write_all(HELP.as_bytes())?,
@@ -91,6 +145,43 @@ fn execute(command: Command, output: &mut impl Write) -> Result<(), Box<dyn Erro
             let table = dbf::Table::parse(&data)?;
             rows(&table, hide_deleted, output)?;
         }
+        Command::Query(args) => execute_query(args, output)?,
+    }
+    Ok(())
+}
+
+fn execute_query(args: QueryArgs, output: &mut impl Write) -> Result<(), Box<dyn Error>> {
+    let input = read_input(&args.source, MAX_PRG_BYTES)?;
+    let source = sql_output::decode_windows_1252(&input);
+    let query = sql::Select::parse(&source)?;
+    let mut files = std::collections::HashMap::new();
+    let tables = query.tables();
+    for entry in fs::read_dir(&args.directory)? {
+        let path = entry?.path();
+        if let (Some(extension), Some(stem)) = (
+            path.extension().and_then(OsStr::to_str),
+            path.file_stem().and_then(OsStr::to_str),
+        ) && extension.eq_ignore_ascii_case("dbf")
+            && let Some(&name) = tables.iter().find(|name| stem.eq_ignore_ascii_case(name))
+            && files.insert(name, path.clone()).is_some()
+        {
+            return Err(format!("multiple DBF files match table {name}").into());
+        }
+    }
+
+    let mut catalog = sql::Catalog::default();
+    for name in tables {
+        let path = files
+            .get(name)
+            .ok_or_else(|| format!("missing DBF for table {name}"))?;
+        let input = read_input(path, 32 * 1024 * 1024)?;
+        catalog.insert_dbf(args.database.as_deref(), name, &input)?;
+    }
+    let result = query.execute(&catalog)?;
+    if args.html {
+        sql_output::html(&result, output)?;
+    } else {
+        sql_output::tsv(&result, output)?;
     }
     Ok(())
 }

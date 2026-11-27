@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Execute an initial read-only Visual FoxPro SELECT profile and export query results as TSV or HTML.
 - Add a bounded interpreter for an initial Visual FoxPro PRG subset.
 - Add read-only DBF inspection and row export for supported fixed-width tables.
 - Run PRG work-area counts and metadata functions against one preopened table.

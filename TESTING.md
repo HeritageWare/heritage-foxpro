@@ -25,3 +25,7 @@ The read-only checks cover deleted-row visibility, physical positions, null flag
 A PRG run with `--table` gets one preopened read-only work area. It supports `RECCOUNT()`, `FCOUNT()`, `CPDBF()`, `SET DELETED ON/OFF`, `COUNT TO`, `GO TOP`, forward `SKIP`, `RECNO()`, `EOF()`, and `DELETED()`. Table acquisition from inside a PRG and navigation beyond the supported forward scan are pending.
 
 The CLI reads regular files up to 1 MiB for PRG scripts and 128 MiB for DBFs. Usage errors exit with status 2. Execution and input errors exit with status 1.
+
+## SQL checks
+
+The SQL integration tests build independently authored DBF bytes in memory and execute the SELECT through the Rust library. The CLI supports the same planner and executor with read-only file inputs. Test ordered results in row order and unordered results as multisets, retaining duplicate rows. Compare nullability and fixed-width character bytes separately from display formatting. See the [SQL profile](sql.md).
