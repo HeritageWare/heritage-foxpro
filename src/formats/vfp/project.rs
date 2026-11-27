@@ -7,7 +7,7 @@
 use crate::dbf::{Field, Record, Table, Value};
 use crate::text::decode_windows_1252;
 
-const MEMO_HEADER_SIZE: usize = 512;
+use super::memo::{BlockError, Blocks};
 const MAX_ENTRIES: usize = 65_536;
 const MAX_MEMO_BYTES: usize = 1024 * 1024;
 const MAX_TOTAL_MEMO_BYTES: usize = 32 * MAX_MEMO_BYTES;
@@ -93,23 +93,21 @@ fn logical(record: &Record<'_>, field: &Field) -> Result<bool, String> {
 }
 
 struct Memos<'a> {
-    bytes: &'a [u8],
-    block_size: usize,
+    blocks: Blocks<'a>,
     bytes_left: usize,
 }
 
 impl<'a> Memos<'a> {
     fn new(bytes: &'a [u8]) -> Result<Self, String> {
-        let header = bytes
-            .get(..MEMO_HEADER_SIZE)
-            .ok_or("truncated PJT file header")?;
-        let block_size = usize::from(u16::from_be_bytes([header[6], header[7]]));
-        if block_size == 0 {
-            return Err("invalid PJT block size".to_owned());
-        }
+        let blocks = Blocks::new(bytes).map_err(|_| {
+            if bytes.len() < super::memo::HEADER_SIZE {
+                "truncated PJT file header"
+            } else {
+                "invalid PJT block size"
+            }
+        })?;
         Ok(Self {
-            bytes,
-            block_size,
+            blocks,
             bytes_left: MAX_TOTAL_MEMO_BYTES,
         })
     }
@@ -124,31 +122,16 @@ impl<'a> Memos<'a> {
         }
 
         let invalid = |reason| format!("invalid PJT block {block}: {reason}");
-        let offset = usize::try_from(block)
-            .ok()
-            .and_then(|index| index.checked_mul(self.block_size))
-            .filter(|&offset| offset >= MEMO_HEADER_SIZE)
-            .ok_or_else(|| invalid("offset outside the memo record area"))?;
-        let tail = self
-            .bytes
-            .get(offset..)
-            .ok_or_else(|| invalid("offset outside the file"))?;
-        let [kind, length, ..] = tail.as_chunks::<4>().0 else {
-            return Err(invalid("truncated block header"));
-        };
-        if u32::from_be_bytes(*kind) != 1 {
-            return Err(invalid("expected a text block"));
-        }
-        let length = usize::try_from(u32::from_be_bytes(*length))
-            .ok()
-            .filter(|&length| length <= MAX_MEMO_BYTES)
-            .ok_or_else(|| invalid("memo exceeds the text size limit"))?;
-        let text = tail[8..]
-            .get(..length)
-            .ok_or_else(|| invalid("truncated block text"))?;
+        let text = self
+            .blocks
+            .text(block, MAX_MEMO_BYTES)
+            .map_err(|error| match error {
+                BlockError::Invalid(reason) => invalid(reason),
+                BlockError::TextLimit => invalid("memo exceeds the text size limit"),
+            })?;
         self.bytes_left = self
             .bytes_left
-            .checked_sub(length)
+            .checked_sub(text.len())
             .ok_or("PJT exceeds the total memo text size limit")?;
         let end = text
             .iter()
@@ -160,6 +143,7 @@ impl<'a> Memos<'a> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::memo::HEADER_SIZE as MEMO_HEADER_SIZE;
     use super::*;
 
     // Original synthetic fixtures, assembled from the field and block layouts.

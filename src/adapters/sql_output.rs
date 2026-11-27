@@ -3,7 +3,7 @@ use std::io::{self, Write};
 use heritage_foxpro::sql::{Relation, Value};
 use heritage_foxpro::text::decode_windows_1252;
 
-use crate::write_escaped;
+use crate::output::write_escaped;
 
 pub fn tsv(relation: &Relation, output: &mut impl Write) -> io::Result<()> {
     for (index, column) in relation.columns.iter().enumerate() {

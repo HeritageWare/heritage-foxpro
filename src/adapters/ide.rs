@@ -18,9 +18,15 @@ use std::time::Duration;
 use heritage_foxpro::{dbf, prg, project, text::decode_windows_1252};
 use tiny_http::{Header, Method, Request, Response, Server};
 
-use crate::{
-    MAX_DBF_BYTES, MAX_PRG_BYTES, QueryArgs, execute_query, form_cli, form_events, inspect,
-    read_input, scoped_path,
+use super::{dbf_output, form_output, form_web};
+use crate::application::{
+    designer::Designer,
+    forms::{self as form_app, FormSource},
+    paths::{
+        MAX_DBF_BYTES, has_extension, project_relative, read_input, resolve, scoped_path, sidecar,
+    },
+    program::{self, MAX_PRG_BYTES},
+    query::{self, QuerySource},
 };
 
 const MAX_PROJECT_BYTES: usize = 32 * 1024 * 1024;
@@ -88,7 +94,7 @@ struct Workspace {
     selected: Option<usize>,
     loaded: Option<(usize, LoadedProject)>,
     session: Option<FormSession>,
-    designer: Option<crate::form_designer::Designer>,
+    designer: Option<Designer>,
     next_designer: u64,
     command: prg::CommandSession,
     command_count: usize,
@@ -157,19 +163,26 @@ impl Workspace {
     fn route(&mut self, request: &mut Request, origin: &str) -> Reply {
         let (route, query) = request.url().split_once('?').unwrap_or((request.url(), ""));
         let result = match (request.method(), route) {
-            (&Method::Get, "/") => return Reply::new("text/html", include_str!("ide.html")),
+            (&Method::Get, "/") => {
+                return Reply::new("text/html", include_str!("../../ui/web/ide.html"));
+            }
             (&Method::Get, "/designer.js") => {
-                return Reply::new("text/javascript", include_str!("designer.js"));
+                return Reply::new("text/javascript", include_str!("../../ui/web/designer.js"));
             }
             (&Method::Get, "/menus.js") => {
-                return Reply::new("text/javascript", include_str!("menus.js"));
+                return Reply::new("text/javascript", include_str!("../../ui/web/menus.js"));
             }
             (&Method::Get, "/menu-catalog.json") => {
-                return Reply::new("application/json", include_str!("menu-catalog.json"));
+                return Reply::new(
+                    "application/json",
+                    include_str!("../../ui/web/menu-catalog.json"),
+                );
             }
-            (&Method::Get, "/ide.css") => return Reply::new("text/css", include_str!("ide.css")),
+            (&Method::Get, "/ide.css") => {
+                return Reply::new("text/css", include_str!("../../ui/web/ide.css"));
+            }
             (&Method::Get, "/ide.js") => {
-                return Reply::new("text/javascript", include_str!("ide.js"));
+                return Reply::new("text/javascript", include_str!("../../ui/web/ide.js"));
             }
             (&Method::Get, "/api/projects") => {
                 return Reply::new("application/json", self.catalog());
@@ -243,8 +256,8 @@ impl Workspace {
             .checked_add(1)
             .ok_or("Designer ID limit reached.")?;
         let path = member.path(&self.root)?;
-        let designer = crate::form_designer::Designer::open(&self.root, path, self.next_designer)?;
-        let reply = Reply::new("application/json", designer.describe()?);
+        let designer = Designer::open(&self.root, path, self.next_designer)?;
+        let reply = Reply::new("application/json", describe_designer(&designer)?);
         self.designer = Some(designer);
         Ok(reply)
     }
@@ -254,8 +267,37 @@ impl Workspace {
             .designer
             .as_mut()
             .ok_or("No form is open in the designer.")?;
-        designer.save(&self.root, body)?;
-        Ok(Reply::new("application/json", designer.describe()?))
+        let (id, lines) = body
+            .split_once('\n')
+            .ok_or("Expected designer ID and property changes.")?;
+        if id.parse::<u64>().ok() != Some(designer.id()) {
+            return Err("The designer is out of date. Reopen the form.".into());
+        }
+        let mut changes = heritage_foxpro::forms::PropertyEdits::new();
+        for (index, line) in lines.split('\n').enumerate() {
+            if index == 256 {
+                return Err("Too many property changes in one save.".into());
+            }
+            let mut fields = line.splitn(3, '\t');
+            let [Some(row), Some(key), Some(value)] = [fields.next(), fields.next(), fields.next()]
+            else {
+                return Err("Expected an object, property, and value.".into());
+            };
+            let row = row.parse()?;
+            if !designer.contains_row(row) {
+                return Err("The object is outside the editable form layout.".into());
+            }
+            if changes
+                .entry(row)
+                .or_default()
+                .insert(key.to_owned(), value.to_owned())
+                .is_some()
+            {
+                return Err("Duplicate property change.".into());
+            }
+        }
+        designer.save(&self.root, &changes)?;
+        Ok(Reply::new("application/json", describe_designer(designer)?))
     }
 
     fn command(&mut self, source: &str) -> Result<Reply, Box<dyn Error>> {
@@ -351,9 +393,9 @@ impl Workspace {
         let member = loaded.member(asset)?;
         let path = member.path(&self.root)?;
         if route == "/preview" {
-            let args = loaded.form_args(&self.root, &path, false)?;
+            let args = loaded.form_source(&self.root, &path, false)?;
             let mut output = BoundedOutput::default();
-            form_cli::execute(args, &mut output)?;
+            form_output::preview(args, &mut output)?;
             return Ok(Reply::new("text/html", output.string()?));
         }
         let text = match member.view() {
@@ -361,7 +403,7 @@ impl Workspace {
             "table" => {
                 let input = read_input(&path, MAX_DBF_BYTES)?;
                 let mut output = BoundedOutput::default();
-                inspect(&dbf::Table::parse(&input)?, &mut output)?;
+                dbf_output::inspect(&dbf::Table::parse(&input)?, &mut output)?;
                 output.string()?
             }
             _ => format!(
@@ -401,7 +443,7 @@ impl Workspace {
             return Err("The requested Browse page is outside the table.".into());
         }
         let mut output = BoundedOutput::default();
-        crate::rows_page(&table, false, start, PAGE_SIZE, &mut output)?;
+        dbf_output::rows_page(&table, false, start, PAGE_SIZE, &mut output)?;
         Ok(Reply::new(
             "application/json",
             format!(
@@ -434,25 +476,17 @@ impl Workspace {
         let form = if has_extension(&path, "scx") {
             Some(path)
         } else if has_extension(&path, "prg") {
-            let mut program = ProjectProgram {
-                root: &self.root,
-                directory: &loaded.directory,
-                stack: Vec::new(),
-                invocations_left: 64,
-                source_bytes_left: 4 * MAX_PRG_BYTES,
-                form: None,
-            };
-            program.run(path, &mut output)?;
-            program.form
+            program::run(&self.root, &loaded.directory, path, &mut output)?
         } else if has_extension(&path, "qpr") {
-            execute_query(loaded.query_args(path), &mut output, Some(&self.root))?;
+            let result = query::execute(loaded.query_source(path), Some(&self.root))?;
+            super::sql_output::tsv(&result, &mut output)?;
             None
         } else {
             return Err("No runtime entry point for this member type.".into());
         };
         let text = output.string()?;
         let (kind, result, program_output) = if let Some(path) = form {
-            let args = loaded.form_args(&self.root, &path, true)?;
+            let args = loaded.form_source(&self.root, &path, true)?;
             let (session, address) = FormSession::start(args)?;
             self.session = Some(session);
             ("url", address, text)
@@ -470,83 +504,33 @@ impl Workspace {
     }
 }
 
-struct ProjectProgram<'a> {
-    root: &'a Path,
-    directory: &'a Path,
-    stack: Vec<PathBuf>,
-    invocations_left: usize,
-    source_bytes_left: usize,
-    form: Option<PathBuf>,
-}
-
-impl ProjectProgram<'_> {
-    fn run(&mut self, path: PathBuf, output: &mut dyn Write) -> Result<(), String> {
-        if self.stack.len() == 8 || self.stack.contains(&path) {
-            return Err("Recursive project program or call depth limit reached.".into());
+fn describe_designer(designer: &Designer) -> Result<String, Box<dyn Error>> {
+    let objects = designer.objects()?;
+    let mut out = format!(r#"{{"id":"{}","objects":["#, designer.id());
+    for (index, (row, object)) in objects.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
         }
-        self.invocations_left = self
-            .invocations_left
-            .checked_sub(1)
-            .ok_or("Project program invocation limit reached.")?;
-        let source = read_input(&path, self.source_bytes_left.min(MAX_PRG_BYTES))
-            .map_err(|error| error.to_string())?;
-        self.source_bytes_left -= source.len();
-        self.stack.push(path);
-        let result = prg::run_in_project(&decode_windows_1252(&source), self, output)
-            .map_err(|error| error.to_string());
-        self.stack.pop();
-        result
-    }
-
-    fn resolve(&self, operand: &str, extension: &str) -> Result<PathBuf, String> {
-        let name = operand.rsplit(['\\', '/']).next().unwrap_or("");
-        if name.is_empty() || matches!(name, "." | "..") || operand.len() > 1024 {
-            return Err("Invalid project file name.".into());
-        }
-        let mut file = operand.to_owned();
-        if Path::new(name).extension().is_none() {
-            file.push('.');
-            file.push_str(extension);
-        } else if !has_extension(Path::new(name), extension) {
-            return Err(format!("Expected a .{extension} project file."));
-        }
-        let caller = self
-            .stack
-            .last()
-            .and_then(|path| path.parent())
-            .unwrap_or(self.directory);
-        [self.directory, caller]
+        write!(
+            out,
+            r#"{{"row":{row},"name":{},"class":{},"properties":{{"#,
+            json(&object.name),
+            json(&object.base_class)
+        )?;
+        for (i, key) in ["left", "top", "width", "height", "caption"]
             .into_iter()
-            .find_map(|directory| {
-                resolve(self.root, directory, &file).filter(|path| path.is_file())
-            })
-            .ok_or_else(|| format!("Project file {file} was not found inside the selected folder."))
-    }
-}
-
-impl prg::ProjectHost for ProjectProgram<'_> {
-    fn execute(
-        &mut self,
-        command: prg::ProjectCommand<'_>,
-        output: &mut dyn Write,
-    ) -> Result<(), String> {
-        match command {
-            prg::ProjectCommand::Do(target) => self.run(self.resolve(target, "prg")?, output),
-            prg::ProjectCommand::DoForm(target) => {
-                if self.form.is_some() {
-                    return Err("Project startup supports one form.".into());
-                }
-                self.form = Some(self.resolve(target, "scx")?);
-                Ok(())
+            .enumerate()
+        {
+            if i > 0 {
+                out.push(',');
             }
-            prg::ProjectCommand::ReadEvents if self.stack.len() == 1 && self.form.is_some() => {
-                Ok(())
-            }
-            prg::ProjectCommand::ReadEvents => {
-                Err("READ EVENTS requires a form launched by the entry program.".into())
-            }
+            let value = object.properties.get(key).map_or("", String::as_str);
+            write!(out, r#""{key}":{}"#, json(value))?;
         }
+        out.push_str("}}");
     }
+    out.push_str("]}");
+    Ok(out)
 }
 
 impl LoadedProject {
@@ -579,7 +563,7 @@ impl LoadedProject {
         response
     }
 
-    fn query_args(&self, source: PathBuf) -> QueryArgs {
+    fn query_source(&self, source: PathBuf) -> QuerySource {
         let parent = source.parent().unwrap_or(&self.directory);
         let mut databases: Vec<_> = self
             .members
@@ -599,7 +583,7 @@ impl LoadedProject {
                 nearby.next().filter(|_| nearby.next().is_none())
             }
         };
-        QueryArgs {
+        QuerySource {
             directory: database_path
                 .and_then(Path::parent)
                 .unwrap_or(parent)
@@ -608,84 +592,22 @@ impl LoadedProject {
                 .and_then(Path::file_stem)
                 .and_then(|name| name.to_str())
                 .map(str::to_owned),
-            source,
-            html: false,
+            path: source,
         }
     }
 
-    fn form_args(
+    fn form_source(
         &self,
         root: &Path,
         path: &Path,
         live: bool,
-    ) -> Result<form_cli::Args, Box<dyn Error>> {
-        let objects = form_cli::load_pair(path, "scx", "sct", live, Some(root))?;
-        let mut options = Vec::new();
-        let mut libraries = Vec::new();
-        self.form_libraries(root, path, &objects, &mut libraries)?;
-        for library in libraries {
-            options.extend(["--library".into(), library.into_os_string()]);
-        }
-        if live {
-            if let Some(binding) = form_binding(root, path, &objects)? {
-                options.extend(["--table".into(), binding.into()]);
-            }
-            for object in objects
-                .iter()
-                .filter(|object| object.base_class.eq_ignore_ascii_case("combobox"))
-            {
-                if form_events::handler(&object.methods, "init").is_ok_and(|body| body.is_some()) {
-                    options.extend(["--init".into(), object.name.clone().into()]);
-                }
-            }
-        }
-        let mode = if live { "serve" } else { "render" };
-        let mut args = form_cli::Args::parse(path.as_os_str(), &options, mode)
-            .ok_or("Unsupported form options.")?;
-        args.project_root = Some(root.to_owned());
-        Ok(args)
-    }
-
-    fn form_libraries(
-        &self,
-        root: &Path,
-        owner: &Path,
-        objects: &[heritage_foxpro::forms::Object],
-        libraries: &mut Vec<PathBuf>,
-    ) -> Result<(), Box<dyn Error>> {
-        for location in objects
+    ) -> Result<FormSource, Box<dyn Error>> {
+        let members: Vec<_> = self
+            .members
             .iter()
-            .map(|object| object.class_location.as_str())
-            .filter(|location| !location.is_empty())
-        {
-            let parent = owner.parent().ok_or("Missing form folder.")?;
-            let name = location.rsplit(['\\', '/']).next().unwrap_or(location);
-            let library = resolve(root, parent, location)
-                .or_else(|| {
-                    let mut matches = self
-                        .members
-                        .iter()
-                        .filter_map(|member| member.file.as_ref())
-                        .filter(|path| {
-                            path.file_name()
-                                .and_then(|file| file.to_str())
-                                .is_some_and(|file| file.eq_ignore_ascii_case(name))
-                        });
-                    let first = matches.next()?;
-                    matches.all(|path| path == first).then(|| first.clone())
-                })
-                .ok_or_else(|| format!("Missing class library {name}."))?;
-            if libraries.contains(&library) {
-                continue;
-            }
-            if libraries.len() == 16 {
-                return Err("Form class library limit exceeded.".into());
-            }
-            let definitions = form_cli::load_pair(&library, "vcx", "vct", false, Some(root))?;
-            libraries.push(library.clone());
-            self.form_libraries(root, &library, &definitions, libraries)?;
-        }
-        Ok(())
+            .filter_map(|member| member.file.as_deref())
+            .collect();
+        form_app::project_source(root, path, live, &members)
     }
 }
 
@@ -743,68 +665,6 @@ impl Member {
     }
 }
 
-fn form_binding(
-    root: &Path,
-    form: &Path,
-    objects: &[heritage_foxpro::forms::Object],
-) -> Result<Option<String>, Box<dyn Error>> {
-    let mut cursors = objects
-        .iter()
-        .filter(|object| object.base_class.eq_ignore_ascii_case("cursor"));
-    let Some(cursor) = cursors.next() else {
-        return Ok(None);
-    };
-    if cursors.next().is_some() {
-        return Err("This runtime supports one form data cursor.".into());
-    }
-    let property = |key: &str| {
-        cursor.properties.get(key).and_then(|value| {
-            let value = value.trim();
-            value
-                .strip_prefix('"')
-                .and_then(|value| value.strip_suffix('"'))
-                .or_else(|| {
-                    value
-                        .strip_prefix('\'')
-                        .and_then(|value| value.strip_suffix('\''))
-                })
-        })
-    };
-    let alias = property("alias").ok_or("Expected a literal data cursor alias.")?;
-    let source = property("cursorsource").ok_or("Expected a literal data cursor source.")?;
-    if !form_cli::identifier(alias) {
-        return Err("Unsupported alias for the form data cursor.".into());
-    }
-    let directory = form.parent().ok_or("Missing form folder.")?;
-    let database = cursor
-        .properties
-        .get("database")
-        .map(|value| property("database").unwrap_or_else(|| value.trim()));
-    let table_directory = if let Some(database) = database.filter(|database| !database.is_empty()) {
-        let database = resolve(root, directory, database)
-            .filter(|path| path.is_file())
-            .ok_or("Missing form database.")?;
-        database
-            .parent()
-            .ok_or("Missing form database folder.")?
-            .to_owned()
-    } else {
-        directory.to_owned()
-    };
-    let filename = if has_extension(Path::new(source), "dbf") {
-        source.to_owned()
-    } else {
-        format!("{source}.dbf")
-    };
-    let table = resolve(root, &table_directory, &filename)
-        .filter(|path| path.is_file())
-        .ok_or("Missing DBF for the form data cursor.")?;
-    Ok(Some(format!(
-        "{alias}={}",
-        table.to_str().ok_or("Expected a UTF-8 DBF path.")?
-    )))
-}
-
 fn discover(root: &Path) -> io::Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     let mut pending = vec![(root.to_owned(), 0)];
@@ -833,72 +693,13 @@ fn discover(root: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-fn project_relative(name: &str, home: &str) -> Option<String> {
-    let name = name.replace('\\', "/");
-    if !name.starts_with('/') && !name.contains(':') {
-        return Some(name);
-    }
-    let home = home.replace('\\', "/");
-    let home = home.trim_end_matches('/');
-    if home.is_empty() || !name.get(..home.len())?.eq_ignore_ascii_case(home) {
-        return None;
-    }
-    Some(name.get(home.len()..)?.strip_prefix('/')?.to_owned())
-}
-
-fn resolve(root: &Path, directory: &Path, stored: &str) -> Option<PathBuf> {
-    if stored.is_empty() || stored.starts_with(['\\', '/']) || stored.contains([':', '\0']) {
-        return None;
-    }
-    let mut current = scoped_path(directory, Some(root)).ok()?;
-    for part in stored.split(['\\', '/']) {
-        match part {
-            "" | "." => {}
-            ".." => {
-                if current == root || !current.pop() {
-                    return None;
-                }
-            }
-            name => {
-                let mut matches =
-                    fs::read_dir(&current)
-                        .ok()?
-                        .filter_map(Result::ok)
-                        .filter(|entry| {
-                            entry
-                                .file_name()
-                                .to_str()
-                                .is_some_and(|file| file.eq_ignore_ascii_case(name))
-                        });
-                let entry = matches.next()?;
-                if matches.next().is_some() || entry.file_type().ok()?.is_symlink() {
-                    return None;
-                }
-                current = scoped_path(&entry.path(), Some(root)).ok()?;
-            }
-        }
-    }
-    Some(current)
-}
-
-pub(crate) fn sidecar(root: &Path, primary: &Path, extension: &str) -> Option<PathBuf> {
-    let sibling = primary.with_extension(extension);
-    resolve(root, primary.parent()?, sibling.file_name()?.to_str()?).filter(|path| path.is_file())
-}
-
-fn has_extension(path: &Path, expected: &str) -> bool {
-    path.extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case(expected))
-}
-
 struct FormSession {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl FormSession {
-    fn start(args: form_cli::Args) -> Result<(Self, String), Box<dyn Error>> {
+    fn start(args: FormSource) -> Result<(Self, String), Box<dyn Error>> {
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
         let (sender, receiver) = mpsc::sync_channel(1);
@@ -909,7 +710,7 @@ impl FormSession {
                     bytes: Vec::new(),
                     sender: Some(sender),
                 };
-                let result = form_cli::execute_with_session(args, &mut output, Some(&thread_stop));
+                let result = form_web::serve_form(args, 0, &mut output, Some(&thread_stop));
                 if let (Err(error), Some(sender)) = (result, output.sender.take()) {
                     let _ = sender.send(Err(error.to_string()));
                 }

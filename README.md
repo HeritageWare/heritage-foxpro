@@ -26,7 +26,7 @@ The CLI prints an IPv4 loopback URL. Open it in a browser and stop the process w
 
 ## Quick start
 
-The workspace pins Rust 1.99.1 and uses edition 2024. Run these examples from the repository root.
+The workspace pins Rust 1.99.1 and uses edition 2024. Cargo fetches the locked dependencies from crates.io and the public `xbase-core` repository on the first build. A separate `xbase-core` checkout is unnecessary. Run these examples from the repository root.
 
 ```sh
 cargo run --locked -- run examples/scalars.prg
@@ -46,6 +46,21 @@ cargo run --locked -- form serve /path/to/form.scx --init Choice
 - **Forms** read a single SCX/SCT layout and render supported controls in a standalone HTML preview. Supply external class libraries with `--library`. A loopback session connects supported browser actions to the Rust runtime. See the [form profile](forms.md).
 
 Data writes, data memo and index interpretation, broader form events and binding, project editing and building, and compiled application execution remain pending. The public checks use independently authored inputs. See [Testing](TESTING.md) for the initial profile and evidence scope.
+
+## Source layout
+
+| Directory | Responsibility |
+| --- | --- |
+| `src/formats/vfp/` | Visual FoxPro DBF, project, form and class library file profiles and their memo blocks |
+| `src/runtime/prg/` | PRG syntax, evaluation, and work area commands |
+| `src/sql/` | FoxPro SELECT syntax and execution |
+| `src/form_engine/` | Form state, event dispatch, and inherited navigation methods |
+| `src/application/` | File access, project program hosting, query loading, form loading and designer saves |
+| `src/adapters/` | CLI, loopback HTTP, and output formats |
+| `ui/web/` | Project Manager, Form Designer, menu catalog, and browser form interactions |
+| `tools/macos/` | Desktop application bundle and native shell |
+
+The VFP table reader uses `xbase-core` to validate and iterate physical record slices. The FoxPro profile owns table markers, field descriptors, deletion and null semantics, backlink and EOF rules, and sidecar conventions.
 
 This project is independent of the original vendors. Product names identify historical compatibility targets.
 

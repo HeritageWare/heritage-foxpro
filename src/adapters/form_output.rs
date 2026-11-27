@@ -1,7 +1,17 @@
 use std::io::{self, Write};
 
-use crate::form_runtime::{List, Lists};
+use crate::form_engine::runtime::{List, Lists};
 use heritage_foxpro::forms::Object;
+
+pub(crate) fn preview(
+    source: crate::application::forms::FormSource,
+    output: &mut impl Write,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let prepared = crate::application::forms::load(source, false)?;
+    let controls: Vec<_> = prepared.controls.iter().collect();
+    html(&prepared.form, &controls, output)?;
+    Ok(())
+}
 
 const HEAD: &str = r#"<!doctype html>
 <html lang="en">

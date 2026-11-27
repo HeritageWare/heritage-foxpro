@@ -4,11 +4,10 @@
 //! topics “Table File Structure”, “Visual FoxPro System Capacities” and “Code
 //! Pages Supported by Visual FoxPro”. Row order and raw field bytes are
 //! preserved. Index, database, and memo sidecars are never opened.
-//! Autoincrement, variable-length fields, and Blob storage are outside this
-//! profile.
+//! Variable-length fields and Blob storage are outside this profile.
 
 use std::fmt;
-use std::slice::ChunksExact;
+use xbase_core::records::RecordArea;
 
 const HEADER_SIZE: usize = 32;
 const DESCRIPTOR_SIZE: usize = 32;
@@ -119,7 +118,7 @@ pub struct Table<'a> {
     pub fields: Vec<Field>,
     last_update: [u8; 3],
     backlink: &'a [u8],
-    rows: ChunksExact<'a, u8>,
+    rows: RecordArea<'a>,
     bitmap_offset: Option<usize>,
 }
 
@@ -286,8 +285,9 @@ impl<'a> Table<'a> {
             return Err(Error::InvalidHeader("field widths do not fill the record"));
         }
 
-        let rows = bytes[data_offset..record_end].chunks_exact(record_width);
-        for (index, row) in rows.clone().enumerate() {
+        let rows = RecordArea::new(&bytes[data_offset..record_end], record_width, record_count)
+            .map_err(|_| Error::InvalidHeader("truncated declared record area"))?;
+        for (index, row) in rows.iter().enumerate() {
             if !matches!(row[0], b' ' | b'*') {
                 return Err(Error::InvalidDeletionFlag {
                     index,
@@ -354,7 +354,7 @@ impl<'a> Table<'a> {
 
     /// Iterate all physical records in file order.
     pub fn records(&self) -> impl Iterator<Item = Record<'_>> {
-        self.rows.clone().map(move |bytes| Record {
+        self.rows.iter().map(move |bytes| Record {
             deleted: bytes[0] == b'*',
             bytes,
             fields: &self.fields,

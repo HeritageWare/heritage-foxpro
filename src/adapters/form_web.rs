@@ -9,13 +9,34 @@ use std::time::Duration;
 use heritage_foxpro::forms::Object;
 use tiny_http::{Header, Method, Request, Response, Server};
 
-use crate::form_output::{Live, html_closed, html_live};
-use crate::form_runtime::{Action, Move, Session};
+use super::form_output::{Live, html_closed, html_live};
+use crate::form_engine::runtime::{Action, Move, Session};
 
 const MAX_ACTION_BYTES: usize = 256;
-const BROWSER_JS: &str = include_str!("form_browser.js");
+const BROWSER_JS: &str = include_str!("../../ui/web/form_browser.js");
 
-pub fn serve(
+pub(crate) fn serve_form(
+    source: crate::application::forms::FormSource,
+    port: u16,
+    output: &mut impl Write,
+    stop: Option<&AtomicBool>,
+) -> Result<(), Box<dyn Error>> {
+    let mut prepared = crate::application::forms::load(source, true)?;
+    let table = prepared
+        .binding
+        .as_ref()
+        .map(|binding| binding.table())
+        .transpose()?;
+    let input = prepared
+        .binding
+        .as_ref()
+        .zip(table.as_ref())
+        .map(|(binding, table)| (binding.alias.as_str(), table));
+    let session = Session::open(&mut prepared.controls, input, &prepared.initializers)?;
+    serve(port, &prepared.form, session, output, stop)
+}
+
+fn serve(
     port: u16,
     form: &Object,
     mut session: Session<'_, '_>,
@@ -138,10 +159,11 @@ fn parse_action(text: &str) -> Option<Action> {
         return Move::parse(direction).map(Action::Move);
     }
     if let Some(control) = text.strip_prefix("click:") {
-        return crate::form_cli::control_path(control).then(|| Action::Click(control.to_owned()));
+        return crate::application::forms::control_path(control)
+            .then(|| Action::Click(control.to_owned()));
     }
     let (name, index) = text.strip_prefix("select:")?.split_once(':')?;
-    if !crate::form_cli::identifier(name)
+    if !crate::application::forms::identifier(name)
         || index.is_empty()
         || !index.bytes().all(|byte| byte.is_ascii_digit())
     {

@@ -19,6 +19,7 @@ name = "heritage-foxpro"
 version = "0.1.0"
 dependencies = [
  "tiny_http",
+ "xbase-core",
 ]
 
 [[package]]
@@ -44,3 +45,8 @@ dependencies = [
  "httpdate",
  "log",
 ]
+
+[[package]]
+name = "xbase-core"
+version = "0.1.0"
+source = "git+https://github.com/HeritageWare/xbase-core.git?rev=30a3de5a4c33ca25e747fd6502453954f843b859#30a3de5a4c33ca25e747fd6502453954f843b859"

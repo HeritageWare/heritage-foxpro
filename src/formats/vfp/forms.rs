@@ -13,7 +13,7 @@ use std::fmt;
 use crate::dbf::{self, Field, Record, Table, Value};
 use crate::text::{decode_windows_1252, encode_windows_1252};
 
-const MEMO_HEADER_SIZE: usize = 512;
+use super::memo::{BlockError, Blocks};
 const MAX_OBJECTS: usize = 65_536;
 const MAX_MEMO_TEXT_BYTES: usize = 1024 * 1024;
 const MAX_TOTAL_TEXT_BYTES: usize = 32 * MAX_MEMO_TEXT_BYTES;
@@ -172,23 +172,14 @@ fn field<'a>(table: &'a Table<'_>, name: &'static str, kind: u8) -> Result<&'a F
 }
 
 struct Memos<'a> {
-    bytes: &'a [u8],
-    block_size: usize,
+    blocks: Blocks<'a>,
     text_bytes_left: usize,
 }
 
 impl<'a> Memos<'a> {
     fn new(bytes: &'a [u8]) -> Result<Self, Error> {
-        let header = bytes
-            .get(..MEMO_HEADER_SIZE)
-            .ok_or(Error::InvalidMemoHeader("truncated file header"))?;
-        let block_size = usize::from(u16::from_be_bytes([header[6], header[7]]));
-        if block_size == 0 {
-            return Err(Error::InvalidMemoHeader("zero block size"));
-        }
         Ok(Self {
-            bytes,
-            block_size,
+            blocks: Blocks::new(bytes).map_err(Error::InvalidMemoHeader)?,
             text_bytes_left: MAX_TOTAL_TEXT_BYTES,
         })
     }
@@ -211,30 +202,12 @@ impl<'a> Memos<'a> {
     }
 
     fn payload(&self, block: u32) -> Result<&'a [u8], Error> {
-        let invalid = |reason| Error::InvalidMemo { block, reason };
-        let offset = usize::try_from(block)
-            .ok()
-            .and_then(|block| block.checked_mul(self.block_size))
-            .filter(|&offset| offset >= MEMO_HEADER_SIZE)
-            .ok_or_else(|| invalid("offset outside the memo record area"))?;
-        let tail = self
-            .bytes
-            .get(offset..)
-            .ok_or_else(|| invalid("offset outside the file"))?;
-        let [kind, length, ..] = tail.as_chunks::<4>().0 else {
-            return Err(invalid("truncated block header"));
-        };
-        if u32::from_be_bytes(*kind) != 1 {
-            return Err(invalid("expected a text block"));
-        }
-        let length = usize::try_from(u32::from_be_bytes(*length))
-            .map_err(|_| Error::LimitExceeded("memo text size"))?;
-        if length > MAX_MEMO_TEXT_BYTES {
-            return Err(Error::LimitExceeded("memo text size"));
-        }
-        tail[8..]
-            .get(..length)
-            .ok_or_else(|| invalid("truncated block text"))
+        self.blocks
+            .text(block, MAX_MEMO_TEXT_BYTES)
+            .map_err(|error| match error {
+                BlockError::Invalid(reason) => Error::InvalidMemo { block, reason },
+                BlockError::TextLimit => Error::LimitExceeded("memo text size"),
+            })
     }
 }
 
@@ -296,8 +269,9 @@ pub fn update_properties(
         if updated == raw {
             continue;
         }
-        let offset = sct.len().div_ceil(memos.block_size) * memos.block_size;
-        let capacity = (offset + 8 + updated.len()).div_ceil(memos.block_size) * memos.block_size;
+        let offset = sct.len().div_ceil(memos.blocks.block_size) * memos.blocks.block_size;
+        let capacity = (offset + 8 + updated.len()).div_ceil(memos.blocks.block_size)
+            * memos.blocks.block_size;
         if capacity > MAX_PAIR_FILE || updated.len() > MAX_MEMO_TEXT_BYTES {
             return Err("Edited form exceeds the memo size limit.".into());
         }
@@ -306,9 +280,10 @@ pub fn update_properties(
         sct.extend_from_slice(&(updated.len() as u32).to_be_bytes());
         sct.extend_from_slice(&updated);
         sct.resize(capacity, 0);
-        sct[..4].copy_from_slice(&((capacity / memos.block_size) as u32).to_be_bytes());
+        sct[..4].copy_from_slice(&((capacity / memos.blocks.block_size) as u32).to_be_bytes());
         let slot = pointer.as_ptr().addr() - table.as_ptr().addr();
-        scx[slot..slot + 4].copy_from_slice(&((offset / memos.block_size) as u32).to_le_bytes());
+        scx[slot..slot + 4]
+            .copy_from_slice(&((offset / memos.blocks.block_size) as u32).to_le_bytes());
     }
     if changes.keys().any(|&row| row >= layout.record_count) {
         return Err("Unknown form object record.".into());

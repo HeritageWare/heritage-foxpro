@@ -15,3 +15,4 @@ unsafe_code = "forbid"
 
 [dependencies]
 tiny_http = "0.12.0"
+xbase-core = { git = "https://github.com/HeritageWare/xbase-core.git", rev = "30a3de5a4c33ca25e747fd6502453954f843b859" }

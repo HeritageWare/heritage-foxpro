@@ -1,6 +1,6 @@
 # Visual FoxPro 9.0 SP2 menu coverage
 
-Choose **Help → Menu Coverage** in Heritage FoxPro to see every inventoried command, search by name or system ID, and filter by status. The app renders its menus and this inventory from the same [catalog](src/menu-catalog.json).
+Choose **Help → Menu Coverage** in Heritage FoxPro to see every inventoried command, search by name or system ID, and filter by status. The app renders its menus and this inventory from the same [catalog](ui/web/menu-catalog.json).
 
 | Status | Meaning |
 | --- | --- |

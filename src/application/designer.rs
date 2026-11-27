@@ -1,7 +1,6 @@
 //! Editor snapshots and publication of original SCX/SCT pairs.
 
 use std::error::Error;
-use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -9,13 +8,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use heritage_foxpro::forms::{self, PropertyEdits};
 
-use crate::{
-    ide::{json, sidecar},
-    read_input, scoped_path,
-};
+use super::paths::{read_input, scoped_path, sidecar};
 
 const MAX_FILE: usize = 32 * 1024 * 1024;
-const GEOMETRY: [&str; 4] = ["left", "top", "width", "height"];
 
 pub(crate) struct Designer {
     id: u64,
@@ -45,64 +40,24 @@ impl Designer {
         })
     }
 
-    pub(crate) fn describe(&self) -> Result<String, Box<dyn Error>> {
-        let objects = editable_objects(&self.scx, &self.sct)?;
-        let mut out = format!(r#"{{"id":"{}","objects":["#, self.id);
-        for (index, (row, object)) in objects.iter().enumerate() {
-            if index > 0 {
-                out.push(',');
-            }
-            write!(
-                out,
-                r#"{{"row":{row},"name":{},"class":{},"properties":{{"#,
-                json(&object.name),
-                json(&object.base_class)
-            )?;
-            for (i, key) in GEOMETRY.into_iter().chain(["caption"]).enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                let value = object.properties.get(key).map_or("", String::as_str);
-                write!(out, r#""{key}":{}"#, json(value))?;
-            }
-            out.push_str("}}");
-        }
-        out.push_str("]}");
-        Ok(out)
+    pub(crate) fn id(&self) -> u64 {
+        self.id
     }
 
-    pub(crate) fn save(&mut self, root: &Path, body: &str) -> Result<(), Box<dyn Error>> {
-        let (id, lines) = body
-            .split_once('\n')
-            .ok_or("Expected designer ID and property changes.")?;
-        if id.parse::<u64>().ok() != Some(self.id) {
-            return Err("The designer is out of date. Reopen the form.".into());
-        }
-        let mut changes = PropertyEdits::new();
-        for (index, line) in lines.split('\n').enumerate() {
-            if index == 256 {
-                return Err("Too many property changes in one save.".into());
-            }
-            let mut fields = line.splitn(3, '\t');
-            let [Some(row), Some(key), Some(value)] = [fields.next(), fields.next(), fields.next()]
-            else {
-                return Err("Expected an object, property, and value.".into());
-            };
-            let row = row.parse()?;
-            if !self.rows.contains(&row) {
-                return Err("The object is outside the editable form layout.".into());
-            }
-            if changes
-                .entry(row)
-                .or_default()
-                .insert(key.to_owned(), value.to_owned())
-                .is_some()
-            {
-                return Err("Duplicate property change.".into());
-            }
-        }
+    pub(crate) fn objects(&self) -> Result<Vec<(usize, forms::Object)>, Box<dyn Error>> {
+        editable_objects(&self.scx, &self.sct)
+    }
 
-        let (scx, sct) = forms::update_properties(&self.scx, &self.sct, &changes)?;
+    pub(crate) fn contains_row(&self, row: usize) -> bool {
+        self.rows.contains(&row)
+    }
+
+    pub(crate) fn save(
+        &mut self,
+        root: &Path,
+        changes: &PropertyEdits,
+    ) -> Result<(), Box<dyn Error>> {
+        let (scx, sct) = forms::update_properties(&self.scx, &self.sct, changes)?;
         if scoped_path(&self.path, Some(root))? != self.path
             || scoped_path(&self.memo, Some(root))? != self.memo
         {
@@ -147,7 +102,7 @@ fn editable_objects(scx: &[u8], sct: &[u8]) -> Result<Vec<(usize, forms::Object)
     }
     objects.retain(|(_, object)| {
         object.parent.eq_ignore_ascii_case(&form.1.name)
-            && crate::form_cli::visual_class(&object.base_class)
+            && super::forms::visual_class(&object.base_class)
     });
     if objects.len() > 512 {
         return Err("Form exceeds the designer control limit.".into());

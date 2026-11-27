@@ -7,9 +7,9 @@ use heritage_foxpro::dbf::{Table, Value};
 use heritage_foxpro::forms::Object;
 use heritage_foxpro::text::decode_windows_1252;
 
-use crate::form_events::{Instruction, body, handler};
-use crate::form_nav::{Condition, Statement, compile};
-use crate::write_escaped;
+use super::events::{Instruction, body, handler};
+use super::navigation::{Condition, Statement, compile};
+use crate::output::write_escaped;
 
 const MAX_LIST_ITEMS: usize = 512;
 const MAX_CONTROLS: usize = 256;
