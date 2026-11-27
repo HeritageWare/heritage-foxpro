@@ -217,7 +217,89 @@ fn form_render_resolves_explicit_class_properties_and_escapes_labels() {
     assert_eq!(fs::read(&path.0).unwrap(), table);
 }
 
+#[test]
+fn form_run_dispatches_stored_change_and_refreshes_read_only_binding() {
+    let (table, memo) = object_pair_with_methods(&[
+        [
+            "form",
+            "",
+            "form",
+            "Demo",
+            "",
+            "Width = 200\r\nHeight = 120",
+            "",
+        ],
+        [
+            "combobox",
+            "",
+            "combobox",
+            "Choices",
+            "Demo",
+            "Width = 100\r\nHeight = 20",
+            "PROCEDURE Init\r\nTHIS.AddItem(\".F.\")\r\nTHIS.AddItem(\".T.\")\r\nTHIS.ListIndex = 1\r\nENDPROC\r\nPROCEDURE InteractiveChange\r\nTHISFORM.Flag.Value = EVAL(THIS.Value)\r\nENDPROC",
+        ],
+        [
+            "checkbox",
+            "",
+            "checkbox",
+            "Flag",
+            "Demo",
+            "Top = 24\r\nWidth = 100\r\nHeight = 20\r\nValue = .F.",
+            "",
+        ],
+        [
+            "textbox",
+            "",
+            "textbox",
+            "Item",
+            "Demo",
+            "Top = 48\r\nWidth = 100\r\nHeight = 20\r\nControlSource = \"items.name\"",
+            "",
+        ],
+    ]);
+    let form = Fixture::new("demo.scx", &table);
+    let folder = form.0.parent().unwrap();
+    fs::write(folder.join("demo.sct"), memo).unwrap();
+    let data = synthetic_table();
+    let file = folder.join("items.dbf");
+    fs::write(&file, &data).unwrap();
+    let option = format!("items={}", file.display());
+    let args = [
+        "--table",
+        &option,
+        "--init",
+        "Choices",
+        "--select",
+        "Choices:2",
+        "--move",
+        "next",
+    ];
+    let trace = form.invoke(
+        &["form", "run"],
+        &[args.as_slice(), &["--format", "trace"]].concat(),
+    );
+    assert!(trace.status.success(), "{trace:?}");
+    let text = String::from_utf8(trace.stdout).unwrap();
+    assert!(text.contains("open\t1\tChoices\tcombobox\t.F.\t2\n"));
+    assert!(text.contains("select:Choices:2\t1\tFlag\tcheckbox\t.T.\t0\n"));
+    assert!(text.contains("next\t2\tItem\ttextbox\t\\xc3\\xa9  \t0\n"));
+    let html = form.invoke(&["form", "run"], &args);
+    assert!(html.status.success(), "{html:?}");
+    let text = String::from_utf8(html.stdout).unwrap();
+    assert!(text.contains("<option>.F.</option><option selected>.T.</option>"));
+    assert!(text.contains("value=\"é  \""));
+    assert_eq!(fs::read(file).unwrap(), data);
+}
+
 fn object_pair(rows: &[[&str; 6]]) -> (Vec<u8>, Vec<u8>) {
+    let rows: Vec<_> = rows
+        .iter()
+        .map(|&[a, b, c, d, e, f]| [a, b, c, d, e, f, ""])
+        .collect();
+    object_pair_with_methods(&rows)
+}
+
+fn object_pair_with_methods(rows: &[[&str; 7]]) -> (Vec<u8>, Vec<u8>) {
     let columns = [
         "CLASS",
         "CLASSLOC",
@@ -225,6 +307,7 @@ fn object_pair(rows: &[[&str; 6]]) -> (Vec<u8>, Vec<u8>) {
         "OBJNAME",
         "PARENT",
         "PROPERTIES",
+        "METHODS",
     ];
     let header = 32 + (columns.len() + 1) * 32 + 1 + 263;
     let width = 9 + columns.len() * 4;

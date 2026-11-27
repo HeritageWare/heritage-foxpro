@@ -27,6 +27,7 @@ pub struct Object {
     pub name: String,
     pub parent: String,
     pub properties: BTreeMap<String, String>,
+    pub methods: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +74,15 @@ impl From<dbf::Error> for Error {
 /// Property assignments are line-oriented, with the last value for a key
 /// winning. The decoder preserves expression text as well as empty values.
 pub fn parse(table: &[u8], memo: &[u8]) -> Result<Vec<Object>, Error> {
+    parse_objects(table, memo, false)
+}
+
+/// Decode stored method source along with the saved properties.
+pub fn parse_with_methods(table: &[u8], memo: &[u8]) -> Result<Vec<Object>, Error> {
+    parse_objects(table, memo, true)
+}
+
+fn parse_objects(table: &[u8], memo: &[u8], include_methods: bool) -> Result<Vec<Object>, Error> {
     let table = Table::parse(table)?;
     let platform = field(&table, "PLATFORM", b'C')?;
     let class = field(&table, "CLASS", b'M')?;
@@ -81,6 +91,16 @@ pub fn parse(table: &[u8], memo: &[u8]) -> Result<Vec<Object>, Error> {
     let name = field(&table, "OBJNAME", b'M')?;
     let parent = field(&table, "PARENT", b'M')?;
     let properties = field(&table, "PROPERTIES", b'M')?;
+    let methods = if include_methods
+        && table
+            .fields
+            .iter()
+            .any(|field| field.name.eq_ignore_ascii_case("METHODS"))
+    {
+        Some(field(&table, "METHODS", b'M')?)
+    } else {
+        None
+    };
     let mut memos = Memos::new(memo)?;
     let mut objects = Vec::new();
     let mut assignments_left = MAX_ASSIGNMENTS;
@@ -112,6 +132,10 @@ pub fn parse(table: &[u8], memo: &[u8]) -> Result<Vec<Object>, Error> {
             name: object_name.to_owned(),
             parent: memos.read(&record, parent)?.trim().to_owned(),
             properties: property_map(&memos.read(&record, properties)?, &mut assignments_left)?,
+            methods: methods
+                .map(|field| memos.read(&record, field))
+                .transpose()?
+                .unwrap_or_default(),
         });
     }
     Ok(objects)
@@ -322,6 +346,7 @@ mod tests {
                 base_class: "form".into(),
                 name: "Café".into(),
                 parent: String::new(),
+                methods: String::new(),
                 properties: BTreeMap::from([
                     ("caption".into(), "\"A=€\"".into()),
                     ("box.width".into(), "someFunction()".into()),

@@ -26,7 +26,7 @@ cargo run --locked -- form render /path/to/form.scx > form.html
 - **SQL** executes a bounded read-only `SELECT` subset over fixed-width DBFs. Export the full result as TSV or open a standalone HTML table. See the [SQL profile](sql.md).
 - **Forms** read a single SCX/SCT layout and render supported controls in a standalone HTML preview. Supply external class libraries with `--library`. See the [form preview profile](forms.md).
 
-Write operations, data memo and index interpretation, form events and binding, the IDE, and compiled application execution remain pending. The public checks use independently authored inputs. See [Testing](TESTING.md) for the initial profile and evidence scope.
+Write operations, data memo and index interpretation, broader form events and binding, the IDE, and compiled application execution remain pending. The public checks use independently authored inputs. See [Testing](TESTING.md) for the initial profile and evidence scope.
 
 This project is independent of the original vendors. Product names identify historical compatibility targets.
 

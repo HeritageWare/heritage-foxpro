@@ -1,5 +1,6 @@
 use std::io::{self, Write};
 
+use crate::form_runtime::{List, Lists};
 use heritage_foxpro::forms::Object;
 
 const HEAD: &str = r#"<!doctype html>
@@ -18,6 +19,7 @@ body { margin: 8px; color: #161616; }
 .label, .checkbox, .commandbutton { white-space: pre-wrap; overflow: hidden; }
 .checkbox { display: flex; align-items: center; gap: 4px; }
 .checkbox input { margin: 0; flex: none; }
+.checkbox input[aria-checked="mixed"]:not(:checked) { appearance: none; width: 13px; height: 13px; border: 1px solid #767676; border-radius: 2px; background: linear-gradient(#315c85,#315c85) center / 7px 2px no-repeat, white; }
 .checkbox[data-push] { display: grid; place-items: center; border: 1px solid #b8b8b8; border-radius: 4px; background: #fff; }
 .checkbox[data-push]:has(input:checked) { background: #e5f1fb; border-color: #507caa; }
 .checkbox[data-push] input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; }
@@ -32,6 +34,15 @@ body { margin: 8px; color: #161616; }
 <title>"#;
 
 pub fn html(form: &Object, controls: &[&Object], output: &mut impl Write) -> io::Result<()> {
+    html_with_lists(form, controls, &Lists::new(), output)
+}
+
+pub fn html_with_lists(
+    form: &Object,
+    controls: &[&Object],
+    lists: &Lists,
+    output: &mut impl Write,
+) -> io::Result<()> {
     let caption = Caption::new(property(form, "caption").map_or(&form.name, literal));
     let title = caption.plain();
     let title = if title.is_empty() { "Form" } else { &title };
@@ -77,6 +88,7 @@ pub fn html(form: &Object, controls: &[&Object], output: &mut impl Write) -> io:
                 form_enabled,
                 label_target,
                 associated_label && target == Some(control.index),
+                lists.get(&control.object.name),
                 output,
             )?;
         }
@@ -137,6 +149,7 @@ impl<'a> Control<'a> {
         form_enabled: bool,
         label_target: Option<usize>,
         associated_label: bool,
+        list: Option<&List>,
         output: &mut impl Write,
     ) -> io::Result<()> {
         let object = self.object;
@@ -204,7 +217,17 @@ impl<'a> Control<'a> {
                     write!(output, " size=\"{size}\"")?;
                 }
                 write!(output, ">")?;
-                if !value.is_empty() {
+                if let Some(list) = list {
+                    for (index, item) in list.items.iter().enumerate() {
+                        if Some(index) == list.selected {
+                            write!(output, "<option selected>")?;
+                        } else {
+                            write!(output, "<option>")?;
+                        }
+                        escape(item, output)?;
+                        write!(output, "</option>")?;
+                    }
+                } else if !value.is_empty() {
                     write!(output, "<option selected>")?;
                     escape(value, output)?;
                     write!(output, "</option>")?;
@@ -216,6 +239,8 @@ impl<'a> Control<'a> {
                 self.input_attributes(disabled, associated_label, output)?;
                 if is_true(object, "value") {
                     write!(output, " checked")?;
+                } else if matches!(value, ".NULL." | "2") {
+                    write!(output, " aria-checked=\"mixed\"")?;
                 }
                 write!(output, "><span>")?;
                 caption.write(output)?;
@@ -465,6 +490,7 @@ mod tests {
             class: class.into(),
             class_location: String::new(),
             parent: String::new(),
+            methods: String::new(),
             properties: [("width", "100"), ("height", "20")]
                 .into_iter()
                 .chain(properties.iter().copied())

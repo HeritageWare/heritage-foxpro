@@ -9,6 +9,19 @@ cargo run --locked -- form render /path/to/dialog.scx --library /path/to/control
 
 The initial profile covers a single top-level Form with supported direct children. It renders labels, shapes, text boxes, edit boxes, list boxes, check boxes, combo boxes, command buttons and the outer bounds of containers. It maps saved pixel positions and dimensions to the browser canvas and applies supported literal captions, access keys, values, colors and fonts. For explicitly supplied classes, declared properties inherit from the base class and form instances override them. TSV records the applied metadata for inspection.
 
-This preview uses browser inputs for basic editing and toggling. The underlying Visual FoxPro methods, events, data bindings, dynamic list contents, images, nested container children and form sets remain outside the profile. Host fonts and window controls can change visual appearance. Open the HTML file locally. It has no script or external resources.
+This preview uses browser inputs for basic editing and toggling. The layout-only command uses saved properties. The form session described below adds a limited method and binding profile. Images, nested container children and form sets remain pending. Host fonts and window controls can change visual appearance. Open the HTML file locally. It has no script or external resources.
 
 The tests use independently authored records and memo blocks. They check bounds, class-property resolution, geometry, control state and HTML escaping. Visual FoxPro 9.0 SP2 remains the project compatibility target.
+
+## Read-only form sessions
+
+`form run` opens a stored form, supplies a DBF work area explicitly, and dispatches selected events. Set `--table alias=/path/to/table.dbf` to resolve direct `alias.field` ControlSource references. The initial binding profile supports Character fields in TextBox or EditBox controls and Logical fields in CheckBox controls. Input uses Windows-1252 or unmarked tables. The session starts on the first physical row and includes deleted rows, corresponding to SET DELETED OFF.
+
+```sh
+cargo run --locked -- form run /path/to/dialog.scx --table inventory=/path/to/items.dbf \
+  --init Choice --select Choice:2 --move next --format trace
+```
+
+For a supported ComboBox, `--init name` dispatches its stored Init handler. It supports literal `AddItem` calls and a one-based `ListIndex`. After initialization, `--select name:index` changes the list selection and dispatches its stored InteractiveChange handler. The supported transfer to an unbound CheckBox accepts logical values, NULL and the integers 0, 1 and 2. The runtime recognizes this operation from the stored method source and converts a restricted literal. General EVAL expressions, arbitrary methods, and inherited event dispatch are outside this profile.
+
+Execute `--move first|previous|next|last` to refresh bound controls. These are host actions over the DBF. They clamp at the ends of the table. The actions run in command-line order after initialization. `--format trace` records the resulting control values and physical record number at every step. The default HTML output shows the final state. Bound values are read-only in the preview. The HTML exports do not connect browser events back to the Rust session.

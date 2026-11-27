@@ -8,12 +8,15 @@ use std::process::ExitCode;
 use heritage_foxpro::{dbf, prg, sql};
 
 mod form_cli;
+mod form_events;
 mod form_output;
+mod form_runtime;
 mod sql_output;
 
 const HELP: &str = "Usage:
   heritage-foxpro run <file.prg> [--table <file.dbf>]
   heritage-foxpro form render <file.scx> [--library <file.vcx>]... [--format html|tsv]
+  heritage-foxpro form run <file.scx> [--library <file.vcx>]... [--table alias=file.dbf] [--init control]... [--select control:index | --move first|previous|next|last]... [--format html|trace]
   heritage-foxpro dbf inspect <file.dbf>
   heritage-foxpro dbf rows <file.dbf> [--deleted on|off]
   heritage-foxpro sql query <file.qpr> --data-dir <dir> [--database <name>] [--format tsv|html]
@@ -58,9 +61,9 @@ fn parse_args(args: &[OsString]) -> Option<Command> {
     let keyword = |index: usize| args.get(index).and_then(|arg| arg.to_str());
     match args {
         [_, _, path, options @ ..]
-            if keyword(0) == Some("form") && keyword(1) == Some("render") =>
+            if keyword(0) == Some("form") && matches!(keyword(1), Some("render" | "run")) =>
         {
-            form_cli::Args::parse(path, options).map(Command::Form)
+            form_cli::Args::parse(path, options, keyword(1) == Some("run")).map(Command::Form)
         }
         [_, _, path, options @ ..] if keyword(0) == Some("sql") && keyword(1) == Some("query") => {
             query_args(path, options).map(Command::Query)

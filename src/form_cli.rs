@@ -4,9 +4,16 @@ use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use heritage_foxpro::forms::{self, Object};
+use heritage_foxpro::{
+    dbf,
+    forms::{self, Object},
+};
 
-use crate::{form_output, read_input, write_escaped};
+use crate::{
+    form_output,
+    form_runtime::{self, Action, Move},
+    read_input, write_escaped,
+};
 
 const MAX_LIBRARY_COUNT: usize = 16;
 const MAX_FORM_BYTES: usize = 32 * 1024 * 1024;
@@ -16,25 +23,57 @@ pub struct Args {
     source: PathBuf,
     libraries: Vec<PathBuf>,
     html: bool,
+    run: bool,
+    table: Option<(String, PathBuf)>,
+    initializers: Vec<String>,
+    actions: Vec<Action>,
 }
 
 impl Args {
-    pub fn parse(path: &OsStr, options: &[OsString]) -> Option<Self> {
+    pub fn parse(path: &OsStr, options: &[OsString], run: bool) -> Option<Self> {
         let mut libraries = Vec::new();
         let mut html = None;
+        let mut table = None;
+        let mut initializers = Vec::new();
+        let mut actions = Vec::new();
         let (pairs, remainder) = options.as_chunks::<2>();
         if !remainder.is_empty() {
             return None;
         }
         for [option, value] in pairs {
             match option.to_str()? {
+                "--table" if run && table.is_none() => {
+                    let (alias, path) = value.to_str()?.split_once('=')?;
+                    if !identifier(alias) || path.is_empty() {
+                        return None;
+                    }
+                    table = Some((alias.to_owned(), PathBuf::from(path)));
+                }
+                "--init" if run && initializers.len() < 16 => {
+                    let name = value.to_str()?;
+                    if !identifier(name) {
+                        return None;
+                    }
+                    initializers.push(name.to_owned());
+                }
+                "--select" if run && actions.len() < 128 => {
+                    let (control, index) = value.to_str()?.split_once(':')?;
+                    if !identifier(control) {
+                        return None;
+                    }
+                    actions.push(Action::Select(control.to_owned(), index.parse().ok()?));
+                }
+                "--move" if run && actions.len() < 128 => {
+                    actions.push(Action::Move(Move::parse(value.to_str()?)?))
+                }
                 "--library" if libraries.len() < MAX_LIBRARY_COUNT => {
                     libraries.push(PathBuf::from(value))
                 }
                 "--format" if html.is_none() => {
                     html = Some(match value.to_str()? {
                         "html" => true,
-                        "tsv" => false,
+                        "tsv" if !run => false,
+                        "trace" if run => false,
                         _ => return None,
                     })
                 }
@@ -45,14 +84,26 @@ impl Args {
             source: PathBuf::from(path),
             libraries,
             html: html.unwrap_or(true),
+            run,
+            table,
+            initializers,
+            actions,
         })
     }
+}
+
+fn identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
 pub fn execute(args: Args, output: &mut impl Write) -> Result<(), Box<dyn Error>> {
     let mut libraries = HashMap::new();
     for path in &args.libraries {
-        let library = load_pair(path, "vcx", "vct")?;
+        let library = load_pair(path, "vcx", "vct", false)?;
         let name = library_key(
             path.file_name()
                 .and_then(OsStr::to_str)
@@ -62,7 +113,7 @@ pub fn execute(args: Args, output: &mut impl Write) -> Result<(), Box<dyn Error>
             return Err(format!("duplicate class library {name}").into());
         }
     }
-    let mut objects = load_pair(&args.source, "scx", "sct")?;
+    let mut objects = load_pair(&args.source, "scx", "sct", args.run)?;
     let mut roots = objects.iter().enumerate().filter(|(_, object)| {
         object.parent.is_empty() && object.base_class.eq_ignore_ascii_case("form")
     });
@@ -73,21 +124,59 @@ pub fn execute(args: Args, output: &mut impl Write) -> Result<(), Box<dyn Error>
     let mut form = objects.remove(index);
     inherit(&mut form, &libraries, 0)?;
     let mut controls = Vec::new();
-    for object in &mut objects {
+    for mut object in objects {
         if object.parent.eq_ignore_ascii_case(&form.name) && visual_class(&object.base_class) {
-            inherit(object, &libraries, 0)?;
-            controls.push(&*object);
+            inherit(&mut object, &libraries, 0)?;
+            controls.push(object);
         }
     }
-    if args.html {
-        form_output::html(&form, &controls, output)?;
+    if args.run {
+        let bytes = args
+            .table
+            .as_ref()
+            .map(|(_, path)| read_input(path, MAX_FORM_BYTES))
+            .transpose()?;
+        let bound = bytes.as_deref().map(dbf::Table::parse).transpose()?;
+        if let Some(table) = &bound
+            && table.code_page_mark != 0
+            && table.code_page() != Some(1252)
+        {
+            return Err("form binding requires Windows-1252 or an unmarked table".into());
+        }
+        let table = args
+            .table
+            .as_ref()
+            .zip(bound.as_ref())
+            .map(|((alias, _), table)| (alias.as_str(), table));
+        let trace = (!args.html).then_some(output as &mut dyn Write);
+        let lists = form_runtime::run(
+            &mut controls,
+            table,
+            &args.initializers,
+            &args.actions,
+            trace,
+        )?;
+        if args.html {
+            let controls: Vec<_> = controls.iter().collect();
+            form_output::html_with_lists(&form, &controls, &lists, output)?;
+        }
     } else {
-        tsv(&form, &controls, output)?;
+        let controls: Vec<_> = controls.iter().collect();
+        if args.html {
+            form_output::html(&form, &controls, output)?;
+        } else {
+            tsv(&form, &controls, output)?;
+        }
     }
     Ok(())
 }
 
-fn load_pair(path: &Path, primary: &str, extension: &str) -> Result<Vec<Object>, Box<dyn Error>> {
+fn load_pair(
+    path: &Path,
+    primary: &str,
+    extension: &str,
+    methods: bool,
+) -> Result<Vec<Object>, Box<dyn Error>> {
     if !path
         .extension()
         .and_then(OsStr::to_str)
@@ -101,7 +190,12 @@ fn load_pair(path: &Path, primary: &str, extension: &str) -> Result<Vec<Object>,
     }
     let table = read_input(path, MAX_FORM_BYTES)?;
     let memo = read_input(&sidecar, MAX_FORM_BYTES)?;
-    forms::parse(&table, &memo).map_err(|error| format!("{}: {error}", path.display()).into())
+    let result = if methods {
+        forms::parse_with_methods(&table, &memo)
+    } else {
+        forms::parse(&table, &memo)
+    };
+    result.map_err(|error| format!("{}: {error}", path.display()).into())
 }
 
 fn library_key(path: &str) -> String {
