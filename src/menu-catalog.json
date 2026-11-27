@@ -92,7 +92,8 @@
       {"label": "Open File", "status": "pending"},
       {"label": "Close File", "status": "pending"},
       null,
-      {"label": "Run File", "status": "partial", "note": "Runs the supported PRG, QPR or SCX member.", "action": "run"},
+      {"label": "Run File", "status": "partial", "note": "Runs a PRG, QPR or SCX in the supported workspace runtime, including bounded project startup commands.", "action": "run"},
+      {"label": "Run Project", "status": "partial", "note": "Dispatches the unique Main member. PRG startup supports scoped DO, DO FORM and terminal READ EVENTS.", "action": "run-project", "extension": true},
       {"label": "Preview File", "status": "pending"},
       {"label": "Remove File", "status": "pending"},
       {"label": "Build…", "status": "pending"}

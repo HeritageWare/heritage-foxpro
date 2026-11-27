@@ -23,6 +23,10 @@
       const updated = new DOMParser().parseFromString(content, "text/html").querySelector("main");
       if (!updated) throw new Error("The form response did not include its updated state.");
       current.replaceWith(updated);
+      if (updated.hasAttribute("data-form-closed")) {
+        window.webkit?.messageHandlers?.formClosed?.postMessage("closed");
+        return;
+      }
       const replacement = Array.from(updated.querySelectorAll("[data-form-select], [data-move], [data-form-click]"))
         .find((element) => source.dataset.move
           ? element.dataset.move === source.dataset.move

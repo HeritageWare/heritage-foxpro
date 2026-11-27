@@ -53,6 +53,7 @@
       case "do": return state.project && state.hasPrograms && !state.designer;
       case "project": return !state.designer;
       case "modify": return state.modifiable && !state.designer;
+      case "run-project": return state.runnableProject && !state.designer;
       case "run": return state.runnable && !state.designer;
       case "run-form": return state.runnable && state.designer && !state.dirty;
       case "browse": return state.table && !state.designer;

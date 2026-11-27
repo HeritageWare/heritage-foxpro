@@ -31,6 +31,7 @@
   const assetText = document.getElementById("asset-text");
   const preview = document.getElementById("form-preview");
   const modifyButton = document.getElementById("modify-member");
+  const runProjectButton = document.getElementById("run-project");
   const runButton = document.getElementById("run-member");
   const outputStatus = document.getElementById("output-status");
   const outputText = document.getElementById("output-text");
@@ -187,6 +188,8 @@
   function updateRunButton() {
     runButton.hidden = !canRun(member);
     runButton.disabled = running;
+    runProjectButton.hidden = tabs.hidden;
+    runProjectButton.disabled = running || !canRun(mainMember());
     const modifiable = member?.available === true && member.view === "form";
     modifyButton.hidden = !modifiable;
     const location = document.getElementById("workspace-location");
@@ -339,9 +342,22 @@
     return url.href;
   }
 
-  async function runMember() {
-    if (running || !canRun(member)) return;
-    const name = member.name;
+  function mainMember() {
+    const mains = entries.filter((entry) => entry.main);
+    return mains.length === 1 ? mains[0] : null;
+  }
+
+  function runMember() {
+    if (canRun(member)) run("/api/run", `${project}:${member.id}`, member.name, false);
+  }
+
+  function runProject() {
+    const entry = mainMember();
+    if (canRun(entry)) run("/api/project/run", String(project), entry.name, true);
+  }
+
+  async function run(endpoint, body, name, launchForm) {
+    if (running) return;
     running = true;
     updateRunButton();
     outputLink.hidden = true;
@@ -350,14 +366,18 @@
     outputText.textContent = "";
     status(outputStatus, `Running ${name}…`);
     try {
-      const result = await requestJson("/api/run", {
+      const result = await requestJson(endpoint, {
         method: "POST",
         headers: { "Content-Type": "text/plain", "X-HeritageWare-Event": "1" },
-        body: `${project}:${member.id}`,
+        body,
       });
       if (result.kind === "url") {
-        outputLink.href = formUrl(result.output);
+        const address = formUrl(result.output);
+        outputLink.href = address;
         outputLink.hidden = false;
+        outputText.textContent = result.programOutput ?? "";
+        outputText.hidden = !outputText.textContent;
+        if (launchForm && openForm) openForm.postMessage(address);
         status(outputStatus, `${name} is ready.`);
       } else {
         outputText.textContent = result.output;
@@ -386,6 +406,11 @@
       if (button) windowControl.postMessage(button.dataset.window);
     });
   }
+  window.projectFormClosed = () => {
+    outputLink.hidden = true;
+    outputLink.removeAttribute("href");
+    status(outputStatus, "Form closed.");
+  };
   const openForm = window.webkit?.messageHandlers?.openForm;
   if (openForm) {
     outputLink.textContent = "Open interactive form";
@@ -408,6 +433,7 @@
     if (entry && entry !== member) selectMember(entry);
   });
   runButton.addEventListener("click", runMember);
+  runProjectButton.addEventListener("click", runProject);
   modifyButton.addEventListener("click", modifyMember);
   tabs.addEventListener("click", (event) => {
     const button = event.target.closest("button[data-category]");
@@ -536,7 +562,7 @@
     exit() { native?.windowControl?.postMessage("quit"); },
     toolbars() { document.body.classList.toggle("compact-toolbar"); },
     do: showDo, command: showCommand, project: showProject, modify: modifyMember,
-    run: runMember, browse: () => showBrowse(),
+    run: runMember, "run-project": runProject, browse: () => showBrowse(),
     "run-form"() { window.formDesigner.close(); if (!window.formDesigner.open) runMember(); },
     properties() { window.formDesigner.properties(); },
   };
@@ -550,6 +576,7 @@
         dirty: window.formDesigner.dirty,
         table: member?.available === true && member.view === "table",
         browse: browseWindow.open,
+        runnableProject: canRun(mainMember()) === true && !running,
         runnable: canRun(member) === true && !running,
         modifiable: !modifyButton.hidden,
         busy: running,

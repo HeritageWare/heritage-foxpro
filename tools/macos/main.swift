@@ -377,6 +377,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
     }
 
     private func closeForm() {
+        formBrowser?.configuration.userContentController.removeScriptMessageHandler(forName: "formClosed")
         formBrowser?.stopLoading()
         formWindow?.close()
         formWindow = nil
@@ -391,6 +392,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
         formPort = port
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
+        config.userContentController.add(self, name: "formClosed")
         let browser = WKWebView(frame: .zero, configuration: config)
         browser.navigationDelegate = self
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 720, height: 520),
@@ -449,6 +451,16 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
     func userContentController(_ userContentController: WKUserContentController,
                                didReceive message: WKScriptMessage) {
         let origin = message.frameInfo.securityOrigin
+        if message.name == "formClosed" {
+            guard message.webView === formBrowser, message.frameInfo.isMainFrame,
+                  allowsForm(message.frameInfo.request.url), origin.protocol == "http",
+                  origin.host == "127.0.0.1", origin.port == formPort,
+                  message.body as? String == "closed" else { return }
+            closeForm()
+            window.makeKeyAndOrderFront(nil)
+            webView?.evaluateJavaScript("window.projectFormClosed?.()")
+            return
+        }
         guard let webView, message.webView === webView,
               message.frameInfo.isMainFrame, allows(message.frameInfo.request.url),
               origin.protocol == "http", origin.host == "127.0.0.1",

@@ -211,6 +211,13 @@ impl Workspace {
                 Ok(source) => self.command(&source),
                 Err(reply) => return reply,
             },
+            (&Method::Post, "/api/project/run") => match action_body(request, origin, 24) {
+                Ok(body) => match body.parse() {
+                    Ok(id) => self.run_main(id),
+                    Err(_) => return Reply::error(400, "Invalid project ID."),
+                },
+                Err(reply) => return reply,
+            },
             (&Method::Post, "/api/run") => match run_ids(request, origin) {
                 Ok((project, asset)) => self.run_member(project, asset),
                 Err(reply) => return reply,
@@ -404,34 +411,141 @@ impl Workspace {
         ))
     }
 
+    fn run_main(&mut self, id: usize) -> Result<Reply, Box<dyn Error>> {
+        self.load(id)?;
+        let project = &self.loaded.as_ref().ok_or("No open project.")?.1;
+        let mut mains = project
+            .members
+            .iter()
+            .enumerate()
+            .filter(|(_, member)| member.entry.main);
+        let (asset, _) = mains.next().ok_or("The project has no Main member.")?;
+        if mains.next().is_some() {
+            return Err("The project has multiple Main members.".into());
+        }
+        self.run_member(id, asset)
+    }
+
     fn run_member(&mut self, id: usize, asset: usize) -> Result<Reply, Box<dyn Error>> {
         self.load(id)?;
-        let loaded = &self.loaded.as_ref().unwrap().1;
+        let loaded = &self.loaded.as_ref().ok_or("No open project.")?.1;
         let path = loaded.member(asset)?.path(&self.root)?;
-        let (kind, output) = if has_extension(&path, "scx") {
+        let mut output = BoundedOutput::default();
+        let form = if has_extension(&path, "scx") {
+            Some(path)
+        } else if has_extension(&path, "prg") {
+            let mut program = ProjectProgram {
+                root: &self.root,
+                directory: &loaded.directory,
+                stack: Vec::new(),
+                invocations_left: 64,
+                source_bytes_left: 4 * MAX_PRG_BYTES,
+                form: None,
+            };
+            program.run(path, &mut output)?;
+            program.form
+        } else if has_extension(&path, "qpr") {
+            execute_query(loaded.query_args(path), &mut output, Some(&self.root))?;
+            None
+        } else {
+            return Err("No runtime entry point for this member type.".into());
+        };
+        let text = output.string()?;
+        let (kind, result, program_output) = if let Some(path) = form {
             let args = loaded.form_args(&self.root, &path, true)?;
-            self.session = None;
             let (session, address) = FormSession::start(args)?;
             self.session = Some(session);
-            ("url", address)
+            ("url", address, text)
         } else {
-            let mut output = BoundedOutput::default();
-            if has_extension(&path, "prg") {
-                prg::run(
-                    &decode_windows_1252(&read_input(&path, MAX_PRG_BYTES)?),
-                    &mut output,
-                )?;
-            } else if has_extension(&path, "qpr") {
-                execute_query(loaded.query_args(path), &mut output, Some(&self.root))?;
-            } else {
-                return Err("No runtime entry point for this member type.".into());
-            }
-            ("text", output.string()?)
+            ("text", text, String::new())
         };
         Ok(Reply::new(
             "application/json",
-            format!(r#"{{"kind":"{kind}","output":{}}}"#, json(&output)),
+            format!(
+                r#"{{"kind":"{kind}","output":{},"programOutput":{}}}"#,
+                json(&result),
+                json(&program_output)
+            ),
         ))
+    }
+}
+
+struct ProjectProgram<'a> {
+    root: &'a Path,
+    directory: &'a Path,
+    stack: Vec<PathBuf>,
+    invocations_left: usize,
+    source_bytes_left: usize,
+    form: Option<PathBuf>,
+}
+
+impl ProjectProgram<'_> {
+    fn run(&mut self, path: PathBuf, output: &mut dyn Write) -> Result<(), String> {
+        if self.stack.len() == 8 || self.stack.contains(&path) {
+            return Err("Recursive project program or call depth limit reached.".into());
+        }
+        self.invocations_left = self
+            .invocations_left
+            .checked_sub(1)
+            .ok_or("Project program invocation limit reached.")?;
+        let source = read_input(&path, self.source_bytes_left.min(MAX_PRG_BYTES))
+            .map_err(|error| error.to_string())?;
+        self.source_bytes_left -= source.len();
+        self.stack.push(path);
+        let result = prg::run_in_project(&decode_windows_1252(&source), self, output)
+            .map_err(|error| error.to_string());
+        self.stack.pop();
+        result
+    }
+
+    fn resolve(&self, operand: &str, extension: &str) -> Result<PathBuf, String> {
+        let name = operand.rsplit(['\\', '/']).next().unwrap_or("");
+        if name.is_empty() || matches!(name, "." | "..") || operand.len() > 1024 {
+            return Err("Invalid project file name.".into());
+        }
+        let mut file = operand.to_owned();
+        if Path::new(name).extension().is_none() {
+            file.push('.');
+            file.push_str(extension);
+        } else if !has_extension(Path::new(name), extension) {
+            return Err(format!("Expected a .{extension} project file."));
+        }
+        let caller = self
+            .stack
+            .last()
+            .and_then(|path| path.parent())
+            .unwrap_or(self.directory);
+        [self.directory, caller]
+            .into_iter()
+            .find_map(|directory| {
+                resolve(self.root, directory, &file).filter(|path| path.is_file())
+            })
+            .ok_or_else(|| format!("Project file {file} was not found inside the selected folder."))
+    }
+}
+
+impl prg::ProjectHost for ProjectProgram<'_> {
+    fn execute(
+        &mut self,
+        command: prg::ProjectCommand<'_>,
+        output: &mut dyn Write,
+    ) -> Result<(), String> {
+        match command {
+            prg::ProjectCommand::Do(target) => self.run(self.resolve(target, "prg")?, output),
+            prg::ProjectCommand::DoForm(target) => {
+                if self.form.is_some() {
+                    return Err("Project startup supports one form.".into());
+                }
+                self.form = Some(self.resolve(target, "scx")?);
+                Ok(())
+            }
+            prg::ProjectCommand::ReadEvents if self.stack.len() == 1 && self.form.is_some() => {
+                Ok(())
+            }
+            prg::ProjectCommand::ReadEvents => {
+                Err("READ EVENTS requires a form launched by the entry program.".into())
+            }
+        }
     }
 }
 

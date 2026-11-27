@@ -9,7 +9,8 @@
 //! from the [VFP 9 SP2 Help] and the [Hacker's Guide to Visual FoxPro], with
 //! synthetic tests.
 //!
-//! Opening tables from PRG code, SQL, files, the shell, macros, preprocessing,
+//! A project host may provide bounded DO, DO FORM, and terminal READ EVENTS.
+//! Opening tables from PRG code, SQL, the shell, macros, preprocessing,
 //! procedures, objects, arrays, dates, currency, and display options are
 //! outside this subset.
 //!
@@ -88,7 +89,33 @@ pub fn run_with_table(
     table: &Table<'_>,
     output: &mut impl Write,
 ) -> Result<(), Error> {
-    CommandSession::default().run_program(source, Some(table), output)
+    CommandSession::default().run_program(source, Some(table), None, output)
+}
+
+/// Operations that require a project workspace rather than a standalone PRG.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ProjectCommand<'a> {
+    Do(&'a str),
+    DoForm(&'a str),
+    ReadEvents,
+}
+
+/// The host resolves project-relative paths and supplies the form event loop.
+pub trait ProjectHost {
+    fn execute(
+        &mut self,
+        command: ProjectCommand<'_>,
+        output: &mut dyn Write,
+    ) -> Result<(), String>;
+}
+
+/// Run a program with project commands enabled and a fresh memory scope.
+pub fn run_in_project(
+    source: &str,
+    host: &mut dyn ProjectHost,
+    output: &mut dyn Write,
+) -> Result<(), Error> {
+    CommandSession::default().run_program(source, None, Some(host), output)
 }
 
 /// A bounded Command Window data session. Memory variables and SET EXACT
@@ -111,14 +138,15 @@ impl Default for CommandSession {
 
 impl CommandSession {
     pub fn execute(&mut self, source: &str, output: &mut impl Write) -> Result<(), Error> {
-        self.run_program(source, None, output)
+        self.run_program(source, None, None, output)
     }
 
-    fn run_program(
+    fn run_program<'run>(
         &mut self,
         source: &str,
         table: Option<&Table<'_>>,
-        output: &mut impl Write,
+        host: Option<&'run mut dyn ProjectHost>,
+        output: &'run mut dyn Write,
     ) -> Result<(), Error> {
         let lines = lex(source)?;
         let program = Parser {
@@ -128,6 +156,7 @@ impl CommandSession {
         .block(0, false)?;
         let mut runtime = Runtime {
             output,
+            host,
             variables: std::mem::take(&mut self.variables),
             work_area: table.map(|table| WorkArea {
                 table,
@@ -205,6 +234,7 @@ enum Token<'a> {
     Value(Value),
     Symbol(Op),
     Text(&'a str),
+    Path(&'a str),
     Print(bool),
     LeftParen,
     RightParen,
@@ -268,7 +298,10 @@ fn lex(source: &str) -> Result<Vec<Line<'_>>, Error> {
             if tokens.len() == MAX_LINE_TOKENS {
                 return Err(Error::new(line, "statement token limit exceeded"));
             }
-            let (token, width) = lex_token(rest, line)?;
+            let (token, width) = match command_path(&tokens, rest) {
+                Some(path) => (Token::Path(path), path.len()),
+                None => lex_token(rest, line)?,
+            };
             tokens.push(Located { line, value: token });
             rest = rest[width..].trim_ascii_start();
         }
@@ -283,6 +316,26 @@ fn lex(source: &str) -> Result<Vec<Line<'_>>, Error> {
         return Err(Error::new(line, "unfinished line continuation"));
     }
     Ok(lines)
+}
+
+fn command_path<'a>(tokens: &[Located<Token<'_>>], rest: &'a str) -> Option<&'a str> {
+    let operand = rest
+        .split(|c: char| c.is_ascii_whitespace() || c == ';' || c == '&')
+        .next()?;
+    let keyword = |token: &Located<Token<'_>>, expected: &str| matches!(&token.value, Token::Word(word) if word == expected);
+    let expecting_path = match tokens {
+        [verb] if keyword(verb, "DO") => {
+            !operand.eq_ignore_ascii_case("FORM") && !operand.eq_ignore_ascii_case("WHILE")
+        }
+        [verb, form] => keyword(verb, "DO") && keyword(form, "FORM"),
+        _ => false,
+    };
+    (expecting_path
+        && !operand.is_empty()
+        && operand
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_./\\-".contains(&byte)))
+    .then_some(operand)
 }
 
 fn lex_token(rest: &str, line: usize) -> Result<(Token<'_>, usize), Error> {
@@ -479,6 +532,8 @@ enum Command {
     Count(String),
     GoTop,
     Skip,
+    Launch { form: bool, path: Expr },
+    ReadEvents,
 }
 
 struct Parser<'a> {
@@ -501,14 +556,45 @@ impl Parser<'_> {
             let line = cursor.line();
             self.next += 1;
             let command = match keyword {
+                Some("DO")
+                    if !matches!(tokens.get(1).map(|token| &token.value),
+                    Some(Token::Word(word)) if word == "WHILE") =>
+                {
+                    cursor.next += 1;
+                    let form = cursor.take_word("FORM");
+                    let path = match cursor.peek() {
+                        Some(Token::Path(path) | Token::Text(path)) => {
+                            let value = Value::Character(Rc::from(*path));
+                            cursor.next += 1;
+                            Expr {
+                                line,
+                                kind: ExprKind::Literal(value),
+                            }
+                        }
+                        Some(Token::LeftParen) => cursor.expression(0)?,
+                        _ => return Err(cursor.error(
+                            "expected a project file name or a parenthesized character expression",
+                        )),
+                    };
+                    Command::Launch { form, path }
+                }
+                Some("READ") if !cursor.starts_assignment() => {
+                    cursor.next += 1;
+                    if !cursor.take_word("EVENTS") || depth != 0 || self.next != self.lines.len() {
+                        return Err(
+                            cursor.error("only terminal, top-level READ EVENTS is supported")
+                        );
+                    }
+                    Command::ReadEvents
+                }
                 Some("IF" | "DO") => {
                     if depth == MAX_NESTING {
                         return Err(cursor.error("block nesting limit exceeded"));
                     }
                     cursor.next += 1;
                     let is_loop = keyword == Some("DO");
-                    if is_loop && !cursor.take_word("WHILE") {
-                        return Err(cursor.error("only DO WHILE is supported"));
+                    if is_loop {
+                        cursor.take_word("WHILE");
                     }
                     let condition = cursor.expression(0)?;
                     if !is_loop {
@@ -895,8 +981,9 @@ impl WorkArea<'_> {
     }
 }
 
-struct Runtime<'a, 'table, W> {
-    output: &'a mut W,
+struct Runtime<'a, 'table> {
+    output: &'a mut dyn Write,
+    host: Option<&'a mut dyn ProjectHost>,
     variables: HashMap<String, Variable>,
     work_area: Option<WorkArea<'table>>,
     exact: bool,
@@ -912,7 +999,7 @@ enum Flow {
     Return,
 }
 
-impl<'table, W: Write> Runtime<'_, 'table, W> {
+impl<'table> Runtime<'_, 'table> {
     fn work_area(&mut self, line: usize, operation: &str) -> Result<&mut WorkArea<'table>, Error> {
         self.work_area.as_mut().ok_or_else(|| {
             Error::new(
@@ -1030,6 +1117,18 @@ impl<'table, W: Write> Runtime<'_, 'table, W> {
                     }
                     return Ok(Flow::Return);
                 }
+                Command::Launch { form, path } => {
+                    let Value::Character(path) = self.eval(path)? else {
+                        return Err(Error::new(line, "project file name must be character data"));
+                    };
+                    let command = if *form {
+                        ProjectCommand::DoForm(&path)
+                    } else {
+                        ProjectCommand::Do(&path)
+                    };
+                    self.project_command(command, line)?;
+                }
+                Command::ReadEvents => self.project_command(ProjectCommand::ReadEvents, line)?,
                 Command::Exact(on) => self.exact = *on,
                 Command::Deleted(on) => {
                     self.work_area(line, "SET DELETED")?.hide_deleted = *on;
@@ -1049,6 +1148,14 @@ impl<'table, W: Write> Runtime<'_, 'table, W> {
             }
         }
         Ok(Flow::Next)
+    }
+
+    fn project_command(&mut self, command: ProjectCommand<'_>, line: usize) -> Result<(), Error> {
+        self.host
+            .as_deref_mut()
+            .ok_or_else(|| Error::new(line, "command requires a project workspace"))?
+            .execute(command, self.output)
+            .map_err(|message| Error::new(line, message))
     }
 
     fn eval(&mut self, expr: &Expr) -> Result<Value, Error> {
@@ -1275,6 +1382,59 @@ fn comparison(op: Op, order: Ordering, line: usize) -> Result<Value, Error> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn project_commands_follow_control_flow_and_require_terminal_read_events() {
+        #[derive(Default)]
+        struct Host(Vec<String>);
+        impl ProjectHost for Host {
+            fn execute(
+                &mut self,
+                command: ProjectCommand<'_>,
+                _: &mut dyn Write,
+            ) -> Result<(), String> {
+                self.0.push(format!("{command:?}"));
+                Ok(())
+            }
+        }
+
+        let mut host = Host::default();
+        let mut output = Vec::new();
+        let program = r#"DO support\prepare.prg && a comment
+IF .F.
+  DO other
+ENDIF
+target = "forms\sample form.scx"
+DO FORM (target)
+READ EVENTS
+"#;
+        run_in_project(program, &mut host, &mut output).unwrap();
+        assert_eq!(
+            host.0,
+            [
+                format!("{:?}", ProjectCommand::Do(r"support\prepare.prg")),
+                format!("{:?}", ProjectCommand::DoForm(r"forms\sample form.scx")),
+                "ReadEvents".to_owned(),
+            ]
+        );
+        host.0.clear();
+        let error = run_in_project(
+            "DO helper
+READ EVENTS
+? 1",
+            &mut host,
+            &mut output,
+        )
+        .unwrap_err();
+        assert_eq!(error.line(), 2);
+        assert!(host.0.is_empty());
+        assert!(
+            run("DO helper", &mut output)
+                .unwrap_err()
+                .to_string()
+                .contains("project workspace")
+        );
+    }
+
     use super::*;
 
     fn output(source: &str) -> String {
