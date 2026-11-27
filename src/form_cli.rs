@@ -72,6 +72,13 @@ impl Args {
                     }
                     actions.push(Action::Select(control.to_owned(), index.parse().ok()?));
                 }
+                "--click" if mode == "run" && actions.len() < 128 => {
+                    let control = value.to_str()?;
+                    if !control_path(control) {
+                        return None;
+                    }
+                    actions.push(Action::Click(control.to_owned()));
+                }
                 "--move" if mode == "run" && actions.len() < 128 => {
                     actions.push(Action::Move(Move::parse(value.to_str()?)?))
                 }
@@ -110,10 +117,14 @@ pub fn identifier(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
+pub fn control_path(value: &str) -> bool {
+    value.len() <= 128 && value.split('.').all(identifier)
+}
+
 pub fn execute(args: Args, output: &mut impl Write) -> Result<(), Box<dyn Error>> {
     let mut libraries = HashMap::new();
     for path in &args.libraries {
-        let library = load_pair(path, "vcx", "vct", false)?;
+        let library = load_pair(path, "vcx", "vct", args.run)?;
         let name = library_key(
             path.file_name()
                 .and_then(OsStr::to_str)
@@ -136,8 +147,18 @@ pub fn execute(args: Args, output: &mut impl Write) -> Result<(), Box<dyn Error>
     let mut controls = Vec::new();
     for mut object in objects {
         if object.parent.eq_ignore_ascii_case(&form.name) && visual_class(&object.base_class) {
+            let children = if args.run && object.base_class.eq_ignore_ascii_case("container") {
+                inherited_buttons(&object, &libraries)?
+            } else {
+                Vec::new()
+            };
             inherit(&mut object, &libraries, 0)?;
+            let mut children = children;
+            for child in &mut children {
+                place_child(&object, child)?;
+            }
             controls.push(object);
+            controls.extend(children);
         }
     }
     if args.run {
@@ -163,7 +184,7 @@ pub fn execute(args: Args, output: &mut impl Write) -> Result<(), Box<dyn Error>
             return crate::form_web::serve(port, &form, session, output);
         }
         let trace = (!args.html).then_some(output as &mut dyn Write);
-        let lists = form_runtime::run(
+        let result = form_runtime::run(
             &mut controls,
             table,
             &args.initializers,
@@ -171,8 +192,12 @@ pub fn execute(args: Args, output: &mut impl Write) -> Result<(), Box<dyn Error>
             trace,
         )?;
         if args.html {
-            let controls: Vec<_> = controls.iter().collect();
-            form_output::html_with_lists(&form, &controls, &lists, output)?;
+            if result.closed {
+                form_output::html_closed(0, output)?;
+            } else {
+                let controls: Vec<_> = controls.iter().collect();
+                form_output::html_with_lists(&form, &controls, &result.lists, output)?;
+            }
         }
     } else {
         let controls: Vec<_> = controls.iter().collect();
@@ -255,8 +280,54 @@ fn inherit(
         ));
     }
     inherit(&mut definition, libraries, depth + 1)?;
+    if !definition.methods.is_empty() {
+        object.inherited_methods.push(definition.methods);
+    }
+    object
+        .inherited_methods
+        .extend(definition.inherited_methods);
     definition.properties.append(&mut object.properties);
     object.properties = definition.properties;
+    Ok(())
+}
+
+fn inherited_buttons(
+    container: &Object,
+    libraries: &HashMap<String, Vec<Object>>,
+) -> Result<Vec<Object>, String> {
+    let library = library_key(&container.class_location);
+    let Some(definitions) = libraries.get(&library) else {
+        return Ok(Vec::new());
+    };
+    let mut buttons = Vec::new();
+    for child in definitions.iter().filter(|object| {
+        object.parent.eq_ignore_ascii_case(&container.class)
+            && object.base_class.eq_ignore_ascii_case("commandbutton")
+    }) {
+        let mut child = child.clone();
+        inherit(&mut child, libraries, 0)?;
+        buttons.push(child);
+    }
+    Ok(buttons)
+}
+
+fn place_child(container: &Object, child: &mut Object) -> Result<(), String> {
+    for key in ["left", "top"] {
+        let read = |object: &Object| {
+            object
+                .properties
+                .get(key)
+                .map_or("0", String::as_str)
+                .parse::<i32>()
+                .map_err(|_| format!("unsupported {key} coordinate for {}", object.name))
+        };
+        let position = read(container)?
+            .checked_add(read(child)?)
+            .ok_or("control coordinate overflow")?;
+        child.properties.insert(key.into(), position.to_string());
+    }
+    child.name = format!("{}.{}", container.name, child.name);
+    child.parent = container.name.clone();
     Ok(())
 }
 

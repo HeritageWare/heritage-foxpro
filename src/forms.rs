@@ -28,6 +28,7 @@ pub struct Object {
     pub parent: String,
     pub properties: BTreeMap<String, String>,
     pub methods: String,
+    pub inherited_methods: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,6 +133,7 @@ fn parse_objects(table: &[u8], memo: &[u8], include_methods: bool) -> Result<Vec
             name: object_name.to_owned(),
             parent: memos.read(&record, parent)?.trim().to_owned(),
             properties: property_map(&memos.read(&record, properties)?, &mut assignments_left)?,
+            inherited_methods: Vec::new(),
             methods: methods
                 .map(|field| memos.read(&record, field))
                 .transpose()?
@@ -347,6 +349,7 @@ mod tests {
                 name: "Café".into(),
                 parent: String::new(),
                 methods: String::new(),
+                inherited_methods: Vec::new(),
                 properties: BTreeMap::from([
                     ("caption".into(), "\"A=€\"".into()),
                     ("box.width".into(), "someFunction()".into()),

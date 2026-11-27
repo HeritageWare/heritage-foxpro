@@ -20,6 +20,19 @@ pub enum Instruction {
 /// Other procedure bodies are skipped. An empty handler returns an empty
 /// instruction list, and a missing handler returns `None`.
 pub fn handler(source: &str, event: &str) -> Result<Option<Vec<Instruction>>, String> {
+    body(source, event)?
+        .map(|lines| {
+            lines
+                .into_iter()
+                .map(|(number, line)| {
+                    statement(line).map_err(|error| format!("METHODS line {number}: {error}"))
+                })
+                .collect()
+        })
+        .transpose()
+}
+
+pub fn body<'a>(source: &'a str, event: &str) -> Result<Option<Vec<(usize, &'a str)>>, String> {
     if source.len() > MAX_SOURCE_BYTES {
         return Err(format!("METHODS exceeds the {MAX_SOURCE_BYTES}-byte limit"));
     }
@@ -76,7 +89,7 @@ pub fn handler(source: &str, event: &str) -> Result<Option<Vec<Instruction>>, St
                 if instructions.len() == MAX_INSTRUCTIONS {
                     return Err(error("event handler exceeds the instruction limit"));
                 }
-                instructions.push(statement(line).map_err(error)?);
+                instructions.push((line_number, line));
             }
         } else {
             return Err(error("expected a PROCEDURE declaration"));

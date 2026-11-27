@@ -361,6 +361,95 @@ fn form_server_dispatches_same_origin_actions_and_preserves_state_on_error() {
     assert_eq!(fs::read(file).unwrap(), data);
 }
 
+#[test]
+fn form_click_uses_the_nearest_method_across_class_layers() {
+    let (table, memo) = object_pair_with_methods(&[
+        [
+            "form",
+            "",
+            "form",
+            "Window",
+            "",
+            "Width = 240\nHeight = 100",
+            "",
+        ],
+        [
+            "derived",
+            "actions.vcx",
+            "commandbutton",
+            "Inherited",
+            "Window",
+            "",
+            "",
+        ],
+        [
+            "derived",
+            "actions.vcx",
+            "commandbutton",
+            "Override",
+            "Window",
+            "",
+            "PROCEDURE Click\nGO TOP\n_VFP.ActiveForm.Refresh\nENDPROC",
+        ],
+        [
+            "textbox",
+            "",
+            "textbox",
+            "Shown",
+            "Window",
+            "ControlSource = items.name",
+            "",
+        ],
+    ]);
+    let (library, class_memo) = object_pair_with_methods(&[
+        [
+            "commandbutton",
+            "",
+            "commandbutton",
+            "base",
+            "",
+            "Width = 72\nHeight = 22",
+            "PROCEDURE Click\nGO BOTTOM\n_VFP.ActiveForm.Refresh\nENDPROC",
+        ],
+        [
+            "base",
+            "actions.vcx",
+            "commandbutton",
+            "derived",
+            "",
+            "",
+            "PROCEDURE Init\nENDPROC",
+        ],
+    ]);
+    let fixture = Fixture::new("window.scx", &table);
+    let directory = fixture.0.parent().unwrap();
+    fs::write(directory.join("window.sct"), memo).unwrap();
+    let vcx = directory.join("actions.vcx");
+    fs::write(&vcx, library).unwrap();
+    fs::write(directory.join("actions.vct"), class_memo).unwrap();
+    let dbf = directory.join("items.dbf");
+    fs::write(&dbf, synthetic_table()).unwrap();
+    let output = fixture.invoke(
+        &["form", "run"],
+        &[
+            "--library",
+            vcx.to_str().unwrap(),
+            "--table",
+            &format!("items={}", dbf.display()),
+            "--click",
+            "Inherited",
+            "--click",
+            "Override",
+            "--format",
+            "trace",
+        ],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let trace = String::from_utf8(output.stdout).unwrap();
+    assert!(trace.contains("click:Inherited\t2\tShown\ttextbox\t\\xc3\\xa9  \t0\n"));
+    assert!(trace.contains("click:Override\t1\tShown\ttextbox\tA  \t0\n"));
+}
+
 struct FormServer(Child);
 
 impl Drop for FormServer {

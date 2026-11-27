@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Execute supported inherited form methods and connect saved command buttons to the browser session.
+
 - Serve a read-only form session on loopback with browser selection and record navigation.
 
 - Dispatch a bounded subset of stored form events and refresh read-only DBF controls.

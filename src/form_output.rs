@@ -50,16 +50,25 @@ pub fn html_with_lists(
     render(form, controls, lists, None, output)
 }
 
-pub struct Live {
+pub struct Live<'a> {
     pub record: Option<(usize, usize)>,
     pub revision: u64,
+    pub click_targets: Vec<&'a str>,
+    pub has_record_buttons: bool,
+}
+
+pub fn html_closed(revision: u64, output: &mut impl Write) -> io::Result<()> {
+    writeln!(
+        output,
+        "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Form closed</title><main data-revision=\"{revision}\" data-form-closed><p>Form closed</p></main></html>"
+    )
 }
 
 pub fn html_live(
     form: &Object,
     controls: &[&Object],
     lists: &Lists,
-    live: Live,
+    live: Live<'_>,
     output: &mut impl Write,
 ) -> io::Result<()> {
     render(form, controls, lists, Some(live), output)
@@ -69,7 +78,7 @@ fn render(
     form: &Object,
     controls: &[&Object],
     lists: &Lists,
-    live: Option<Live>,
+    live: Option<Live<'_>>,
     output: &mut impl Write,
 ) -> io::Result<()> {
     let caption = Caption::new(property(form, "caption").map_or(&form.name, literal));
@@ -143,7 +152,7 @@ fn render(
                     .find_map(|&(label, target)| (label == control.index).then_some(target)),
                 labels.iter().any(|&(_, target)| target == control.index),
                 lists.get(&control.object.name),
-                true,
+                live.as_ref(),
                 output,
             )?;
         }
@@ -166,7 +175,7 @@ fn render(
                     label_target,
                     associated_label && target == Some(control.index),
                     lists.get(&control.object.name),
-                    false,
+                    None,
                     output,
                 )?;
             }
@@ -184,7 +193,10 @@ fn render(
                 ("previous", "Previous", position > 1),
                 ("next", "Next", position > 0 && position < total),
                 ("last", "Last", position > 0 && position < total),
-            ] {
+            ]
+            .into_iter()
+            .filter(|_| !live.has_record_buttons)
+            {
                 let disabled = if enabled { "" } else { " disabled" };
                 write!(
                     output,
@@ -255,17 +267,20 @@ impl<'a> Control<'a> {
         label_target: Option<usize>,
         associated_label: bool,
         list: Option<&List>,
-        live: bool,
+        live: Option<&Live<'_>>,
         output: &mut impl Write,
     ) -> io::Result<()> {
         let object = self.object;
         let class = self.class;
         let caption = &self.caption;
         let value = property(object, "value").map_or("", literal);
-        let dispatchable = class == "combobox" && list.is_some();
+        let select = class == "combobox" && list.is_some();
+        let click =
+            live.is_some_and(|session| session.click_targets.contains(&object.name.as_str()));
+        let dispatchable = select || click;
         let disabled = !form_enabled
             || is_false(object, "enabled")
-            || (live && self.focusable() && !dispatchable);
+            || (live.is_some() && self.focusable() && !dispatchable);
         let tag = match class {
             "label" if label_target.is_some() => "label",
             "label" => "span",
@@ -291,10 +306,13 @@ impl<'a> Control<'a> {
         appearance(object, class, output)?;
         write!(output, "\"")?;
         attribute("data-vfp-name", &object.name, output)?;
-        if live && dispatchable {
+        if live.is_some() && select {
             write!(output, " data-form-select")?;
         }
-        if live && class == "checkbox" {
+        if click {
+            write!(output, " data-form-click")?;
+        }
+        if live.is_some() && class == "checkbox" {
             attribute("data-vfp-value", value, output)?;
         }
         if let Some(tooltip) = property(object, "tooltiptext").map(literal) {
@@ -606,6 +624,7 @@ mod tests {
             class_location: String::new(),
             parent: String::new(),
             methods: String::new(),
+            inherited_methods: Vec::new(),
             properties: [("width", "100"), ("height", "20")]
                 .into_iter()
                 .chain(properties.iter().copied())

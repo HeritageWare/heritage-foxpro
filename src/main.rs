@@ -9,6 +9,7 @@ use heritage_foxpro::{dbf, prg, sql};
 
 mod form_cli;
 mod form_events;
+mod form_nav;
 mod form_output;
 mod form_runtime;
 mod form_web;
@@ -17,7 +18,7 @@ mod sql_output;
 const HELP: &str = "Usage:
   heritage-foxpro run <file.prg> [--table <file.dbf>]
   heritage-foxpro form render <file.scx> [--library <file.vcx>]... [--format html|tsv]
-  heritage-foxpro form run <file.scx> [--library <file.vcx>]... [--table alias=file.dbf] [--init control]... [--select control:index | --move first|previous|next|last]... [--format html|trace]
+  heritage-foxpro form run <file.scx> [--library <file.vcx>]... [--table alias=file.dbf] [--init control]... [--select control:index | --click control | --move first|previous|next|last]... [--format html|trace]
   heritage-foxpro form serve <file.scx> [--library <file.vcx>]... [--table alias=file.dbf] [--init control]... [--port number]
   heritage-foxpro dbf inspect <file.dbf>
   heritage-foxpro dbf rows <file.dbf> [--deleted on|off]

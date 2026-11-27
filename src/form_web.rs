@@ -7,7 +7,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use heritage_foxpro::forms::Object;
 use tiny_http::{Header, Method, Request, Response, Server};
 
-use crate::form_output::{Live, html_live};
+use crate::form_output::{Live, html_closed, html_live};
 use crate::form_runtime::{Action, Move, Session};
 
 const MAX_ACTION_BYTES: usize = 256;
@@ -58,6 +58,14 @@ pub fn serve(
 
 fn page(form: &Object, session: &Session<'_, '_>, revision: u64) -> io::Result<Reply> {
     let mut body = Vec::new();
+    if session.closed() {
+        html_closed(revision, &mut body)?;
+        return Ok(Reply {
+            status: 200,
+            kind: "text/html",
+            body,
+        });
+    }
     let controls: Vec<_> = session.controls().iter().collect();
     html_live(
         form,
@@ -66,6 +74,8 @@ fn page(form: &Object, session: &Session<'_, '_>, revision: u64) -> io::Result<R
         Live {
             record: session.record(),
             revision,
+            click_targets: session.click_targets(),
+            has_record_buttons: session.has_record_buttons(),
         },
         &mut body,
     )?;
@@ -120,6 +130,9 @@ fn read_action(request: &mut Request, origin: &str) -> Result<Action, Reply> {
 fn parse_action(text: &str) -> Option<Action> {
     if let Some(direction) = text.strip_prefix("move:") {
         return Move::parse(direction).map(Action::Move);
+    }
+    if let Some(control) = text.strip_prefix("click:") {
+        return crate::form_cli::control_path(control).then(|| Action::Click(control.to_owned()));
     }
     let (name, index) = text.strip_prefix("select:")?.split_once(':')?;
     if !crate::form_cli::identifier(name)
