@@ -4,11 +4,11 @@ Independent Visual FoxPro 9.0 SP2 runtime, data engine, and tooling.
 
 Visual FoxPro 9.0 SP2 is the Foundation's flagship. Scope includes original PRG source, SQL, DBF and related data formats, object model, GUI and events, and original project and form assets. Execution of original compiled binaries is tracked separately.
 
-**Status:** Foundation setup. No implementation or conformance results have been published.
+**Status:** Reference research. Implementation and conformance runs are future milestones.
 
 ## First milestone
 
-Record the exact SP2 build and lawful reference access. Specify a small PRG execution case and bounded read-only VFP DBF inspection with synthetic input and documented reference behavior.
+Start with the [Visual FoxPro 9.0 SP2 reference inventory](research/visual-foxpro-9-sp2.md) and the [read-only DBF research profile](research/vfp-dbf-profile.md). Record exact build and lawful reference access before publishing reference results for PRG execution or DBF inspection.
 
 See the [Foundation roadmap](https://github.com/heritageware/foundation/blob/main/ROADMAP.md), [compatibility policy](https://github.com/heritageware/foundation/blob/main/COMPATIBILITY.md), and [conformance plan](https://github.com/heritageware/foundation/blob/main/CONFORMANCE.md).
 
