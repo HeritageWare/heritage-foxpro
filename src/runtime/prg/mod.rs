@@ -2,7 +2,7 @@
 //!
 //! Supports scalar memory variables, expression output, IF, DO WHILE, and a
 //! small set of scalar functions. A caller can supply one read-only work area
-//! for metadata, record counts, and forward navigation. Character expressions
+//! for metadata, record counts, and relative navigation. Character expressions
 //! and identifiers are ASCII. Numeric expressions use finite f64 values and
 //! the writer receives Rust's decimal rendering, without Visual FoxPro's
 //! display-width and decimal settings. Language behavior is specification-derived
@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io::Write;
 
-use crate::dbf::Table;
+use crate::dbf::{Record, Table};
 
 mod syntax;
 
@@ -32,6 +32,7 @@ use syntax::{
 
 const MAX_STEPS: usize = 100_000;
 const MAX_STRING_WORK_BYTES: usize = 8 * 1024 * 1024;
+const MIN_SKIP_SCAN_BUDGET: usize = 8 * 1024 * 1024;
 
 /// A syntax, execution, limit, or output error on a physical source line.
 #[derive(Debug)]
@@ -80,11 +81,14 @@ pub fn run(source: &str, output: &mut impl Write) -> Result<(), Error> {
 ///
 /// Navigation starts at the first physical record. `GO TOP` and `GO BOTTOM`
 /// select the first and last visible records in physical order. `SKIP`
-/// advances to the next visible record. Changing `SET DELETED` leaves the
-/// current position alone.
+/// accepts a numeric expression for a signed relative offset in visible
+/// records, defaulting to one. Fractional offsets truncate toward zero.
+/// Both a zero offset and changing `SET DELETED` preserve the cursor state.
 /// If no visible record is found, `EOF()` is true, `RECNO()` is one past the
 /// physical record count (1 for an empty table), and `DELETED()` is false.
-/// `SKIP` with the pointer already at EOF reports an execution error.
+/// `BOF()` is true for a physically empty table, after moving backward past
+/// the first visible record, or after `GO BOTTOM` finds no visible record.
+/// Positive offsets at EOF and negative offsets at BOF report execution errors.
 pub fn run_with_table(
     source: &str,
     table: &Table<'_>,
@@ -161,6 +165,8 @@ impl CommandSession {
                 first_undeleted: None,
                 last_undeleted: None,
                 position: 0,
+                before_first: table.record_count == 0,
+                skip_scan_left: MIN_SKIP_SCAN_BUDGET.max(table.record_count.saturating_mul(2)),
             }),
             exact: self.exact,
             steps_left: MAX_STEPS,
@@ -186,11 +192,14 @@ struct WorkArea<'a> {
     first_undeleted: Option<usize>,
     last_undeleted: Option<usize>,
     position: usize,
+    before_first: bool,
+    skip_scan_left: usize,
 }
 
 impl WorkArea<'_> {
     fn count(&mut self) -> usize {
         self.position = self.table.record_count;
+        self.before_first = self.table.record_count == 0;
         if !self.hide_deleted {
             return self.table.record_count;
         }
@@ -207,13 +216,14 @@ impl WorkArea<'_> {
     }
 
     fn go_top(&mut self) {
-        if !self.hide_deleted {
-            self.position = 0;
-            return;
-        }
-        let first = self.first_undeleted.unwrap_or_else(|| self.next_visible(0));
-        self.first_undeleted = Some(first);
-        self.position = first;
+        self.position = if self.hide_deleted {
+            let first = self.first_undeleted.unwrap_or_else(|| self.next_visible(0));
+            self.first_undeleted = Some(first);
+            first
+        } else {
+            0
+        };
+        self.before_first = self.table.record_count == 0;
     }
 
     fn go_bottom(&mut self) {
@@ -229,6 +239,73 @@ impl WorkArea<'_> {
         } else {
             count.saturating_sub(1)
         };
+        self.before_first = self.eof();
+    }
+
+    fn skip(&mut self, offset: i32) -> Result<(), &'static str> {
+        let count = self.table.record_count;
+        let distance = offset.unsigned_abs() as usize;
+        match offset.cmp(&0) {
+            Ordering::Equal => {}
+            Ordering::Greater if self.eof() => return Err("end of file encountered"),
+            Ordering::Less if self.before_first => return Err("beginning of file encountered"),
+            Ordering::Greater => {
+                let start = self.position + 1;
+                self.position = if self.hide_deleted {
+                    Self::visible_offset(
+                        self.table.records().skip(start),
+                        count - start,
+                        distance,
+                        &mut self.skip_scan_left,
+                    )?
+                    .map_or(count, |index| start + index)
+                } else {
+                    self.position.saturating_add(distance).min(count)
+                };
+                self.before_first = false;
+            }
+            Ordering::Less => {
+                let previous = if self.hide_deleted {
+                    Self::visible_offset(
+                        self.table.records().rev().skip(count - self.position),
+                        self.position,
+                        distance,
+                        &mut self.skip_scan_left,
+                    )?
+                    .map(|index| self.position - 1 - index)
+                } else {
+                    self.position.checked_sub(distance)
+                };
+                if let Some(position) = previous {
+                    self.position = position;
+                    self.before_first = false;
+                } else {
+                    self.go_top();
+                    self.before_first = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn visible_offset<'row>(
+        records: impl Iterator<Item = Record<'row>>,
+        available: usize,
+        distance: usize,
+        budget: &mut usize,
+    ) -> Result<Option<usize>, &'static str> {
+        let scan_limit = available.min(*budget);
+        let found = records
+            .take(scan_limit)
+            .enumerate()
+            .filter(|(_, record)| !record.deleted)
+            .nth(distance - 1)
+            .map(|(index, _)| index);
+        *budget -= found.map_or(scan_limit, |index| index + 1);
+        if found.is_none() && scan_limit < available {
+            return Err("record navigation work limit exceeded");
+        }
+        Ok(found)
     }
 
     fn next_visible(&self, start: usize) -> usize {
@@ -402,12 +479,25 @@ impl<'table> Runtime<'_, 'table> {
                 }
                 Command::GoTop => self.work_area(line, "GO TOP")?.go_top(),
                 Command::GoBottom => self.work_area(line, "GO BOTTOM")?.go_bottom(),
-                Command::Skip => {
-                    let area = self.work_area(line, "SKIP")?;
-                    if area.eof() {
-                        return Err(Error::new(line, "end of file encountered"));
-                    }
-                    area.position = area.next_visible(area.position + 1);
+                Command::Skip(offset) => {
+                    let offset = if let Some(expr) = offset {
+                        let Value::Number(value) = self.eval(expr)? else {
+                            return Err(Error::new(line, "SKIP offset must be numeric"));
+                        };
+                        let value = value.trunc();
+                        if !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&value) {
+                            return Err(Error::new(
+                                line,
+                                "SKIP offset is outside the signed 32-bit range",
+                            ));
+                        }
+                        value as i32
+                    } else {
+                        1
+                    };
+                    self.work_area(line, "SKIP")?
+                        .skip(offset)
+                        .map_err(|message| Error::new(line, message))?;
                 }
             }
         }
@@ -491,14 +581,15 @@ impl<'table> Runtime<'_, 'table> {
                 self.string_work(left.len() + right.len(), line)?;
                 let order = match op {
                     Op::Add | Op::Subtract => {
-                        let left = if op == Op::Subtract {
-                            left.trim_end_matches(' ')
+                        let split = if op == Op::Subtract {
+                            left.trim_end_matches(' ').len()
                         } else {
-                            &left
+                            left.len()
                         };
                         let mut text = String::with_capacity(left.len() + right.len());
-                        text.push_str(left);
+                        text.push_str(&left[..split]);
                         text.push_str(&right);
+                        text.push_str(&left[split..]);
                         return Ok(Value::Character(text.into()));
                     }
                     Op::Contains => return Ok(Value::Logical(right.contains(left.as_ref()))),
@@ -523,6 +614,7 @@ impl<'table> Runtime<'_, 'table> {
                 TableFunction::Recno => "RECNO()",
                 TableFunction::Deleted => "DELETED()",
                 TableFunction::Eof => "EOF()",
+                TableFunction::Bof => "BOF()",
             };
             let area = self.work_area(line, operation)?;
             let table = area.table;
@@ -538,6 +630,7 @@ impl<'table> Runtime<'_, 'table> {
                         .is_some_and(|record| record.deleted),
                 ),
                 TableFunction::Eof => Value::Logical(area.eof()),
+                TableFunction::Bof => Value::Logical(area.before_first),
             });
         }
         let first = self.eval(&args[0])?;
@@ -828,6 +921,96 @@ GO BOTTOM
     }
 
     #[test]
+    fn backward_navigation_retains_the_first_visible_record_at_bof() {
+        let flags = &[true, false, true, false, true];
+        let source = "
+SET DELETED ON
+GO TOP
+SKIP -1
+? RECNO(), BOF(), EOF()
+SKIP
+? RECNO(), BOF(), EOF()
+SKIP
+? RECNO(), BOF(), EOF()
+SKIP -1
+? RECNO(), BOF(), EOF()
+SKIP -1
+? RECNO(), BOF(), EOF()";
+        assert_eq!(
+            table_output(source, 0, flags),
+            "\r\n2 .T. .F.\r\n4 .F. .F.\r\n6 .F. .T.\r\n4 .F. .F.\r\n2 .F. .F."
+        );
+        let bytes = table_bytes(0, flags);
+        let table = Table::parse(&bytes).unwrap();
+        let error = run_with_table(
+            "SET DELETED ON\nGO TOP\nSKIP -1\nSKIP -1",
+            &table,
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "line 4: beginning of file encountered");
+    }
+
+    #[test]
+    fn skip_evaluates_signed_offsets_and_preserves_the_cursor_at_zero() {
+        let flags = &[true, false, true, false, true, false, true];
+        let source = "
+SET DELETED ON
+GO TOP
+n = 2
+SKIP n
+? RECNO()
+SKIP -n
+? RECNO()
+SKIP 8
+SKIP 0
+? RECNO(), BOF(), EOF()
+SKIP -n
+? RECNO()
+SKIP -8
+SKIP 0
+? RECNO(), BOF(), EOF()
+SET DELETED OFF
+GO TOP
+SKIP 2
+SET DELETED ON
+SKIP 0
+? RECNO(), DELETED()
+GO TOP
+SKIP 1.5
+? RECNO()
+GO BOTTOM
+SKIP -1.5
+? RECNO()
+GO TOP
+SKIP 0.5
+? RECNO()";
+        assert_eq!(
+            table_output(source, 0, flags),
+            "\r\n6\r\n2\r\n8 .F. .T.\r\n4\r\n2 .T. .F.\r\n3 .T.\r\n4\r\n4\r\n2"
+        );
+    }
+
+    #[test]
+    fn skip_scan_budget_bounds_filtered_work_without_moving_the_cursor() {
+        let bytes = table_bytes(0, &[false, true, true, false]);
+        let table = Table::parse(&bytes).unwrap();
+        let mut area = WorkArea {
+            table: &table,
+            hide_deleted: true,
+            undeleted_count: None,
+            first_undeleted: None,
+            last_undeleted: None,
+            position: 0,
+            before_first: false,
+            skip_scan_left: 2,
+        };
+        assert_eq!(area.skip(1), Err("record navigation work limit exceeded"));
+        assert_eq!(area.position, 0);
+        assert!(!area.before_first);
+    }
+
+    #[test]
     fn empty_and_fully_hidden_tables_report_eof_after_go_top() {
         let source = "
 SET DELETED ON
@@ -840,6 +1023,12 @@ COUNT TO visible
             table_output(source, 0, &[true, true]),
             "\r\n2 3 .T. .F.\r\n0 3 .T."
         );
+        let edges = "SET DELETED ON\nGO TOP\n? BOF(), EOF()\nGO BOTTOM\n? BOF(), EOF()";
+        assert_eq!(table_output(edges, 0, &[]), "\r\n.T. .T.\r\n.T. .T.");
+        assert_eq!(
+            table_output(edges, 0, &[true, true]),
+            "\r\n.F. .T.\r\n.T. .T."
+        );
     }
 
     #[test]
@@ -851,11 +1040,13 @@ COUNT TO visible
             ("? RECNO()", "RECNO()"),
             ("? DELETED()", "DELETED()"),
             ("? EOF()", "EOF()"),
+            ("? BOF()", "BOF()"),
             ("COUNT TO n", "COUNT"),
             ("SET DELETED OFF", "SET DELETED"),
             ("GO TOP", "GO TOP"),
             ("GO BOTTOM", "GO BOTTOM"),
             ("SKIP", "SKIP"),
+            ("SKIP -1", "SKIP"),
         ] {
             let error = run(&format!("* comment\n{source}"), &mut Vec::new()).unwrap_err();
             assert_eq!(
@@ -901,10 +1092,17 @@ SET EXACT ON
 ? 'ab' = 'ab ', 'ab' == 'ab ', 'ab' != 'ab '
 SET EXACT OFF
 ? 'ab' <= 'abc', 'ab' <> 'abc', 'ab' > 'aa', 'ab' $ 'cabc'
-? 'a ' + 'b', 'a ' - 'b'";
+? '[' + ('a ' + 'b') + ']', '[' + ('a ' - 'b') + ']'
+? '[' + ('a  ' - ' b ') + ']', '[' + ('  ' - 'b') + ']'
+? '[' + ('' - '  b ') + ']', '[' + ('a  ' - '') + ']', '[' + ('a' - 'b') + ']'
+? '[' + ('a \t' - 'b') + ']'";
         assert_eq!(
             output(source),
-            "\r\n.T. .F. .F. .F.\r\n.T. .F. .F.\r\n.T. .T. .T. .T.\r\na b ab"
+            concat!(
+                "\r\n.T. .F. .F. .F.\r\n.T. .F. .F.\r\n.T. .T. .T. .T.",
+                "\r\n[a b] [ab ]\r\n[a b   ] [b  ]",
+                "\r\n[  b ] [a  ] [ab]\r\n[a \tb]"
+            )
         );
     }
 

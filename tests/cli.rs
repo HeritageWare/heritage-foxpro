@@ -3,7 +3,7 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -478,6 +478,175 @@ fn ide_command_window_retains_session_state_and_rejects_cross_origin_commands() 
     assert!(submit("http://example.invalid", "answer = 1").starts_with("HTTP/1.1 403"));
     assert!(submit(origin, "answer =").contains(r#""error":"line 1:"#));
     assert!(submit(origin, "? answer + 1").contains(r#"{"output":"\r\n42","error":null}"#));
+}
+
+const DESIGNER_LOCK: &str = ".heritage-foxpro-designer.lock";
+
+fn designer_project_fixture() -> Fixture {
+    let fields = [
+        ("NAME", b'M', 4),
+        ("HOMEDIR", b'M', 4),
+        ("TYPE", b'C', 1),
+        ("MAINPROG", b'L', 1),
+        ("EXCLUDE", b'L', 1),
+    ];
+    let header = 32 + fields.len() * 32 + 1 + 263;
+    let mut pjx = vec![0; header];
+    pjx[0] = 0x30;
+    pjx[4..8].copy_from_slice(&2_u32.to_le_bytes());
+    pjx[8..10].copy_from_slice(&(header as u16).to_le_bytes());
+    pjx[10..12].copy_from_slice(&12_u16.to_le_bytes());
+    pjx[28] = 2;
+    let mut offset = 1_u32;
+    for (index, (name, kind, width)) in fields.into_iter().enumerate() {
+        let start = 32 + 32 * index;
+        pjx[start..start + name.len()].copy_from_slice(name.as_bytes());
+        pjx[start + 11] = kind;
+        pjx[start + 12..start + 16].copy_from_slice(&offset.to_le_bytes());
+        pjx[start + 16] = width;
+        offset += u32::from(width);
+    }
+    pjx[header - 264] = 0x0D;
+    pjx.extend_from_slice(b" \0\0\0\0\0\0\0\0HFF");
+    pjx.push(b' ');
+    pjx.extend_from_slice(&512_u32.to_le_bytes());
+    pjx.extend_from_slice(b"\0\0\0\0KFF");
+    let mut pjt = vec![0; 512];
+    pjt[7] = 1;
+    pjt.extend_from_slice(&1_u32.to_be_bytes());
+    pjt.extend_from_slice(&8_u32.to_be_bytes());
+    pjt.extend_from_slice(b"demo.scx");
+    let next_block = pjt.len() as u32;
+    pjt[..4].copy_from_slice(&next_block.to_be_bytes());
+
+    let (scx, sct) = object_pair(&[["form", "", "form", "Demo", "", "Caption = \"Before\""]]);
+    let form = Fixture::new("demo.scx", &scx);
+    fs::write(form.0.with_extension("sct"), sct).unwrap();
+    fs::write(form.0.with_extension("pjx"), pjx).unwrap();
+    fs::write(form.0.with_extension("pjt"), pjt).unwrap();
+    form
+}
+
+fn start_project_ide(root: &Path) -> (LocalServer, String) {
+    let cargo_binary = Path::new(env!("CARGO_BIN_EXE_heritage-foxpro"));
+    // A cross-compiled test can run beside the binary on the target host.
+    let binary = if cargo_binary.is_file() {
+        cargo_binary.to_owned()
+    } else {
+        std::env::current_exe()
+            .unwrap()
+            .with_file_name(cargo_binary.file_name().unwrap())
+    };
+    let child = Command::new(binary)
+        .args(["ide", "--root"])
+        .arg(root)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut server = LocalServer(child);
+    let mut address = String::new();
+    BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut address)
+        .unwrap();
+    (server, address.trim().trim_end_matches('/').to_owned())
+}
+
+fn designer_request(origin: &str, action: &str, body: &str) -> String {
+    let host = origin.strip_prefix("http://").unwrap();
+    http(
+        host,
+        &format!(
+            "POST /api/designer/{action} HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\nContent-Type: text/plain\r\nX-HeritageWare-Event: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+}
+
+fn form_caption(scx: &[u8], sct: &[u8]) -> String {
+    heritage_foxpro::forms::indexed_objects(scx, sct, false).unwrap()[0]
+        .1
+        .properties["caption"]
+        .clone()
+}
+
+#[test]
+fn ide_designer_saves_the_pair_and_rejects_competing_writers() {
+    let form = designer_project_fixture();
+    let memo = form.0.with_extension("sct");
+    let root = form.0.parent().unwrap();
+    let (_server, origin) = start_project_ide(root);
+    let (_peer, peer_origin) = start_project_ide(root);
+    for url in [&origin, &peer_origin] {
+        let opened = designer_request(url, "open", "0:0");
+        assert!(opened.starts_with("HTTP/1.1 200"), "{opened}");
+        assert!(opened.contains(r#""caption":"\"Before\"""#), "{opened}");
+    }
+
+    let scx_before = fs::read(&form.0).unwrap();
+    let sct_before = fs::read(&memo).unwrap();
+    let lock = fs::File::create_new(root.join(DESIGNER_LOCK)).unwrap();
+    lock.try_lock().unwrap();
+    let save = "1\n0\tcaption\tAfter";
+    let blocked = designer_request(&origin, "save", save);
+    assert!(blocked.starts_with("HTTP/1.1 422"), "{blocked}");
+    assert!(blocked.contains("Could not lock the form"), "{blocked}");
+    assert_eq!(fs::read(&form.0).unwrap(), scx_before);
+    assert_eq!(fs::read(&memo).unwrap(), sct_before);
+    drop(lock);
+
+    let saved = designer_request(&origin, "save", save);
+    assert!(saved.starts_with("HTTP/1.1 200"), "{saved}");
+    assert!(saved.contains(r#""caption":"\"After\"""#), "{saved}");
+    let scx_after = fs::read(&form.0).unwrap();
+    let sct_after = fs::read(&memo).unwrap();
+    assert_eq!(form_caption(&scx_before, &sct_after), "\"Before\"");
+    assert_eq!(form_caption(&scx_after, &sct_after), "\"After\"");
+
+    let stale = designer_request(&peer_origin, "save", "1\n0\tcaption\tStale");
+    assert!(stale.starts_with("HTTP/1.1 422"), "{stale}");
+    assert!(stale.contains("changed on disk"), "{stale}");
+    assert_eq!(fs::read(&form.0).unwrap(), scx_after);
+    assert_eq!(fs::read(&memo).unwrap(), sct_after);
+    assert!(root.join(DESIGNER_LOCK).is_file());
+    assert_eq!(fs::read_dir(root).unwrap().count(), 5);
+}
+
+#[cfg(windows)]
+#[test]
+fn ide_designer_retries_after_windows_sharing_failure() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let form = designer_project_fixture();
+    let memo = form.0.with_extension("sct");
+    let root = form.0.parent().unwrap();
+    let (_server, origin) = start_project_ide(root);
+    let opened = designer_request(&origin, "open", "0:0");
+    assert!(opened.starts_with("HTTP/1.1 200"), "{opened}");
+
+    let scx_before = fs::read(&form.0).unwrap();
+    let sct_before = fs::read(&memo).unwrap();
+    // A reader who withholds FILE_SHARE_DELETE blocks replacement of the SCX.
+    let reader = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0x01 | 0x02)
+        .open(&form.0)
+        .unwrap();
+    let save = "1\n0\tcaption\tAfter";
+    let blocked = designer_request(&origin, "save", save);
+    assert!(blocked.starts_with("HTTP/1.1 422"), "{blocked}");
+    let memo_only = fs::read(&memo).unwrap();
+    assert_ne!(memo_only, sct_before);
+    assert_eq!(fs::read(&form.0).unwrap(), scx_before);
+    assert_eq!(form_caption(&scx_before, &memo_only), "\"Before\"");
+
+    drop(reader);
+    let saved = designer_request(&origin, "save", save);
+    assert!(saved.starts_with("HTTP/1.1 200"), "{saved}");
+    assert_eq!(
+        form_caption(&fs::read(&form.0).unwrap(), &fs::read(&memo).unwrap()),
+        "\"After\""
+    );
+    assert_eq!(fs::read_dir(root).unwrap().count(), 5);
 }
 
 struct LocalServer(Child);

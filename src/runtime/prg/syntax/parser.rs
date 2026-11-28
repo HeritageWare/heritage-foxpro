@@ -174,7 +174,12 @@ impl Parser<'_> {
                 }
                 Some("SKIP") if !cursor.starts_assignment() => {
                     cursor.next += 1;
-                    Command::Skip
+                    let offset = if cursor.peek().is_some() {
+                        Some(cursor.expression(0)?)
+                    } else {
+                        None
+                    };
+                    Command::Skip(offset)
                 }
                 _ => match cursor.peek() {
                     Some(Token::Print(newline)) => {

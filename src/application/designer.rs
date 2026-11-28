@@ -11,6 +11,7 @@ use heritage_foxpro::forms::{self, PropertyEdits};
 use super::paths::{read_input, scoped_path, sidecar};
 
 const MAX_FILE: usize = 32 * 1024 * 1024;
+const SAVE_LOCK: &str = ".heritage-foxpro-designer.lock";
 
 pub(crate) struct Designer {
     id: u64,
@@ -64,8 +65,8 @@ impl Designer {
             return Err("A form file was moved. Reopen the form.".into());
         }
 
-        let lock = OpenOptions::new().read(true).write(true).open(&self.path)?;
-        lock.try_lock()
+        let directory = self.path.parent().ok_or("Missing form folder.")?;
+        let _lock = lock_for_save(directory)
             .map_err(|error| format!("Could not lock the form before saving: {error}"))?;
         if read_input(&self.path, MAX_FILE)? != self.scx
             || read_input(&self.memo, MAX_FILE)? != self.sct
@@ -77,14 +78,38 @@ impl Designer {
             let staged_memo = StagedFile::write(&self.memo, &sct)?;
             // Existing SCX pointers remain valid if this sequence stops after the SCT rename.
             fs::rename(&staged_memo.0, &self.memo)?;
+            // Keep the opened snapshot valid even if SCX publication fails and is retried.
+            self.sct = sct;
             #[cfg(unix)]
-            fs::File::open(self.memo.parent().ok_or("Missing form folder.")?)?.sync_all()?;
+            fs::File::open(directory)?.sync_all()?;
             fs::rename(&staged_table.0, &self.path)?;
             self.scx = scx;
-            self.sct = sct;
+            #[cfg(unix)]
+            fs::File::open(directory)?.sync_all()?;
         }
         Ok(())
     }
+}
+
+fn lock_for_save(directory: &Path) -> io::Result<fs::File> {
+    // The lock stays at a stable path while the SCX and SCT files are replaced.
+    let path = directory.join(SAVE_LOCK);
+    match path.symlink_metadata() {
+        Ok(metadata) if !metadata.is_file() => {
+            return Err(io::Error::other("Expected a regular designer lock file."));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    lock.try_lock()?;
+    Ok(lock)
 }
 
 fn editable_objects(scx: &[u8], sct: &[u8]) -> Result<Vec<(usize, forms::Object)>, Box<dyn Error>> {

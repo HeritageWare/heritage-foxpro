@@ -106,6 +106,7 @@ pub(super) enum TableFunction {
     Recno,
     Deleted,
     Eof,
+    Bof,
 }
 
 impl Function {
@@ -129,6 +130,7 @@ impl Function {
             "RECNO" => (Self::Table(TableFunction::Recno), 0),
             "DELETED" => (Self::Table(TableFunction::Deleted), 0),
             "EOF" => (Self::Table(TableFunction::Eof), 0),
+            "BOF" => (Self::Table(TableFunction::Bof), 0),
             _ => return None,
         })
     }
@@ -150,7 +152,7 @@ pub(super) enum Command {
     Count(String),
     GoTop,
     GoBottom,
-    Skip,
+    Skip(Option<Expr>),
     Launch { form: bool, path: Expr },
     ReadEvents,
 }
