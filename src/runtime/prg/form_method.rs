@@ -34,6 +34,9 @@ impl FormValue {
             Value::Number(value) => Ok(Self::Number(value)),
             Value::Logical(value) => Ok(Self::Logical(value)),
             Value::Null => Ok(Self::Null),
+            Value::Date(value) => Ok(Self::Character(
+                String::from_utf8_lossy(&value).into_owned().into(),
+            )),
             Value::Object(_) | Value::FormObject(..) | Value::Exception(_) => {
                 Err(Error::new(line, "form properties require scalar values"))
             }

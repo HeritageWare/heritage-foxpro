@@ -1,4 +1,5 @@
 pub(crate) mod build_plan;
+pub(crate) mod bundle;
 pub(crate) mod completion;
 pub(crate) mod designer;
 pub(crate) mod forms;

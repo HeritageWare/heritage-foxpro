@@ -291,6 +291,28 @@ impl FileIo {
         Ok(id)
     }
 
+    pub(super) fn data_path(
+        &self,
+        name: &str,
+        extension: &str,
+        create: bool,
+    ) -> Result<PathBuf, String> {
+        let file = match Path::new(name).extension() {
+            None => format!("{name}.{extension}"),
+            Some(ext)
+                if ext
+                    .to_str()
+                    .is_some_and(|value| value.eq_ignore_ascii_case(extension)) =>
+            {
+                name.to_owned()
+            }
+            _ => return Err(format!("expected a .{extension} file")),
+        };
+        self.resolve(&file, create)
+            .map(|(path, _)| path)
+            .map_err(|_| "invalid or missing data file".into())
+    }
+
     fn resolve(&self, name: &str, create: bool) -> Result<(PathBuf, bool), FileError> {
         if name.is_empty()
             || name.len() > MAX_PATH_BYTES

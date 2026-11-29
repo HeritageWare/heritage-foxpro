@@ -33,6 +33,7 @@ try {
   const treeItem = (name, exact = true) => members.getByRole("treeitem", { name, exact });
   // A tree item's box includes its children; pointer actions target the item's own row.
   const row = (item) => item.locator(":scope > .tree-row .tree-label");
+  const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
   async function menu(group, item) {
     await menubar.getByRole("menuitem", { name: group, exact: true }).click();
@@ -281,6 +282,29 @@ try {
   await projectManager.getByRole("button", { name: "Expand Project Manager" }).click();
   await expect(members).toBeVisible();
 
+  // Collapsing docks the Project Manager as a compact tab strip under the toolbars; any tab expands it.
+  await projectManager.getByRole("button", { name: "Collapse Project Manager" }).click();
+  await expect(projectManager).toHaveClass(/is-docked-strip/);
+  await expect(members).toBeHidden();
+  await expect(projectManager.getByRole("heading", { name: /^Project Manager - / })).toBeHidden();
+  for (const tab of ["All", "Data", "Documents", "Classes", "Code", "Other"]) {
+    await expect(projectManager.getByRole("tab", { name: tab, exact: true })).toBeVisible();
+  }
+  const screenBox = await page.getByRole("main", { name: "_SCREEN" }).boundingBox();
+  const stripBox = await projectManager.boundingBox();
+  expect(Math.abs(stripBox.y - screenBox.y)).toBeLessThanOrEqual(3);
+  expect(stripBox.height).toBeLessThan(60);
+  expect(stripBox.width).toBeGreaterThan(screenBox.width - 8);
+  await projectManager.getByRole("tab", { name: "Code", exact: true }).click();
+  await expect(members).toBeVisible();
+  await expect(projectManager).not.toHaveClass(/is-docked-strip/);
+  await expect(projectManager.getByRole("tab", { name: "Code", exact: true })).toHaveAttribute("aria-selected", "true");
+  await expect(projectManager.getByRole("button", { name: "Collapse Project Manager" })).toBeVisible();
+  await projectManager.getByRole("button", { name: "Collapse Project Manager" }).click();
+  await projectManager.getByRole("button", { name: "Expand Project Manager" }).click();
+  await expect(projectManager).not.toHaveClass(/is-docked-strip/);
+  await expect(members).toBeVisible();
+
   await openForm();
   await expect(designer.getByRole("button", { name: /^(Save|Discard Changes)$/ })).toHaveCount(0);
   await expect(label).toHaveText("Before");
@@ -289,7 +313,7 @@ try {
   await expect(canvas.locator(".client")).toHaveCSS("background-size", "8px 8px");
   await expect(formTools.locator("button.tool")).toHaveCount(9);
   await expect(formTools.getByRole("button", { name: "Run Form" })).toHaveCount(0);
-  await expect(formControls.getByRole("button", { name: "Text Box", exact: true })).toBeDisabled();
+  await expect(formControls.getByRole("button", { name: "Text Box", exact: true })).toBeEnabled();
   await expect(propertyCategories.getByRole("tab", { name: "Methods" })).toBeEnabled();
   await expect(formTools.getByRole("button", { name: "Code Window" })).toBeEnabled();
   await expect(standard.getByRole("button", { name: "Properties Window" })).toHaveAttribute("aria-pressed", "true");
@@ -416,6 +440,127 @@ try {
   await menu("File", /^Close\s*(?:⌘|Ctrl\+)W$/);
   await expect(designer).toBeHidden();
 
+  // Form Controls toolbar adds controls, Layout aligns them, Set Tab Order reorders them, and Delete removes them.
+  await openForm();
+  await formTools.getByRole("button", { name: "Form Controls Toolbar" }).click();
+  await expect(formControls).toBeVisible();
+  const selectTool = formControls.getByRole("button", { name: "Select Objects" });
+  const buttonTool = formControls.getByRole("button", { name: "Command Button", exact: true });
+  for (const name of ["Label", "Text Box", "Edit Box", "Command Button", "Check Box", "Combo Box", "List Box", "Shape", "Container"]) {
+    await expect(formControls.getByRole("button", { name, exact: true })).toBeEnabled();
+  }
+  await expect(selectTool).toHaveAttribute("aria-pressed", "true");
+  await buttonTool.click();
+  await expect(buttonTool).toHaveAttribute("aria-pressed", "true");
+  await expect(selectTool).toHaveAttribute("aria-pressed", "false");
+  await expect(designer.locator(".designer-hit-area")).toHaveCSS("cursor", "crosshair");
+  const formClient = await canvas.locator(".client").boundingBox();
+  const clientX = Math.round(formClient.x);
+  const clientY = Math.round(formClient.y);
+  const addedControl = page.waitForResponse((response) => response.url().endsWith("/api/designer/control/add"));
+  await page.mouse.click(clientX + 160, clientY + 120);
+  const addRequest = (await addedControl).request().postData().split("\n");
+  expect(addRequest.slice(1, 2)).toEqual(["commandbutton"]);
+  expect(Math.abs(Number(addRequest[2]) - 160)).toBeLessThanOrEqual(1);
+  expect(Math.abs(Number(addRequest[3]) - 120)).toBeLessThanOrEqual(1);
+  await expect(selectTool).toHaveAttribute("aria-pressed", "true");
+  await expect(buttonTool).toHaveAttribute("aria-pressed", "false");
+  await expect(object.locator("option:checked")).toHaveText(/ \(commandbutton\)$/);
+  const newButtonLabel = (await object.locator("option:checked").textContent()).trim();
+  const newButtonName = newButtonLabel.replace(/ \(commandbutton\)$/, "");
+  const newButton = canvas.locator(`[data-vfp-name="${newButtonName}" i]`);
+  await expect(newButton).toBeVisible();
+
+  const layoutBar = page.getByRole("toolbar", { name: "Layout", exact: true });
+  const layoutToggle = formTools.getByRole("button", { name: "Layout Toolbar" });
+  await expect(layoutBar).toBeHidden();
+  await layoutToggle.click();
+  await expect(layoutBar).toBeVisible();
+  await expect(layoutToggle).toHaveAttribute("aria-pressed", "true");
+  await expect(layoutBar.locator("button.tool")).toHaveCount(8);
+  await expect(layoutBar.getByRole("button", { name: "Same Width" })).toBeDisabled();
+  await expect(layoutBar.getByRole("button", { name: "Center Horizontally" })).toBeEnabled();
+  const widthField = properties.getByLabel("Width", { exact: true });
+  const buttonWidth = Number(await widthField.inputValue()) || await newButton.evaluate((node) => node.offsetWidth);
+  await layoutBar.getByRole("button", { name: "Center Horizontally" }).click();
+  await expect(left).toHaveValue(String(Math.round((320 - buttonWidth) / 2)));
+  await expect(page.locator("#designer-status")).toHaveText("Center Horizontally applied.");
+  await expect(toolbarSave).toBeEnabled();
+  // Shift+Click extends the selection; Align Top Edges moves the button to the label's top edge.
+  const labelBounds = await label.boundingBox();
+  await page.keyboard.down("Shift");
+  await page.mouse.click(labelBounds.x + labelBounds.width / 2, labelBounds.y + labelBounds.height / 2);
+  await page.keyboard.up("Shift");
+  await expect(object.locator("option:checked")).toHaveText("SummaryLabel (label)");
+  await expect(layoutBar.getByRole("button", { name: "Same Width" })).toBeEnabled();
+  await layoutBar.getByRole("button", { name: "Align Top Edges" }).click();
+  await expect(top).toHaveValue("40");
+  await expect(left).toHaveValue("56");
+  await object.selectOption({ label: newButtonLabel });
+  await expect(top).toHaveValue("40");
+  await expect(left).toHaveValue(String(Math.round((320 - buttonWidth) / 2)));
+  await expect(newButton).toHaveCSS("top", "40px");
+  await menu("File", /^Save\s*(?:⌘|Ctrl\+)S$/);
+  await expect(page.locator("#designer-status")).toHaveText("Form saved.");
+  await expect(newButton).toHaveCSS("top", "40px");
+
+  // View → Tab Order (and the Form Designer toolbar) reorders controls by list and saves TabIndex.
+  await formTools.getByRole("button", { name: "Set Tab Order" }).click();
+  const tabOrder = page.getByRole("dialog", { name: "Tab Order", exact: true });
+  const tabOrderOptions = tabOrder.getByRole("listbox", { name: "Tab order:" }).getByRole("option");
+  await expect(tabOrderOptions).toHaveCount(2);
+  const initialOrder = (await tabOrderOptions.allTextContents()).map((text) => text.replace(/^\d+\s+/, "").trim());
+  expect(initialOrder.sort()).toEqual([newButtonLabel, "SummaryLabel (label)"].sort());
+  const originalOrder = (await tabOrderOptions.allTextContents()).map((text) => text.replace(/^\d+\s+/, "").trim());
+  await tabOrder.getByRole("listbox", { name: "Tab order:" }).selectOption({ index: 1 });
+  await tabOrder.getByRole("button", { name: "Move Up" }).click();
+  await expect(tabOrderOptions.first()).toHaveText(new RegExp(`^1\\s+${escapeRegExp(originalOrder[1])}$`));
+  await expect(tabOrder.getByRole("button", { name: "Move Up" })).toBeDisabled();
+  const orderedTabs = page.waitForResponse((response) => response.url().endsWith("/api/designer/tab-order"));
+  await tabOrder.getByRole("button", { name: "OK" }).click();
+  expect((await orderedTabs).ok()).toBe(true);
+  await expect(tabOrder).toBeHidden();
+  await expect(page.locator("#designer-status")).toHaveText("Tab order saved.");
+  await menu("View", "Tab Order");
+  await expect(tabOrderOptions.first()).toHaveText(new RegExp(`^1\\s+${escapeRegExp(originalOrder[1])}$`));
+  await expect(tabOrderOptions.last()).toHaveText(new RegExp(`^2\\s+${escapeRegExp(originalOrder[0])}$`));
+  await tabOrder.getByRole("button", { name: "Cancel" }).click();
+  await expect(tabOrder).toBeHidden();
+
+  // Document View follows the Form Designer: objects with stored methods; clicking an object selects it.
+  await menu("Tools", "Document View");
+  const formOutline = page.getByRole("dialog", { name: "Document View", exact: true }).getByRole("listbox", { name: "Document symbols" });
+  await expect(formOutline.getByRole("option", { name: "Click [User Procedure]", exact: true })).toBeVisible();
+  await formOutline.getByRole("option", { name: "SummaryLabel label", exact: true }).click();
+  await expect(object.locator("option:checked")).toHaveText("SummaryLabel (label)");
+  await page.getByRole("button", { name: "Close Document View" }).click();
+
+  // Delete removes the selected control while the designer is active; Edit → Delete does the same.
+  const buttonBounds = await newButton.boundingBox();
+  await page.mouse.click(buttonBounds.x + buttonBounds.width / 2, buttonBounds.y + buttonBounds.height / 2);
+  await expect(object.locator("option:checked")).toHaveText(newButtonLabel);
+  const deletedControl = page.waitForResponse((response) => response.url().endsWith("/api/designer/control/delete"));
+  await page.keyboard.press("Delete");
+  expect((await deletedControl).ok()).toBe(true);
+  await expect(object.locator("option", { hasText: newButtonLabel })).toHaveCount(0);
+  await expect(newButton).toHaveCount(0);
+  await expect(object.locator("option:checked")).toHaveText(/ \(form\)$/);
+  await formControls.getByRole("button", { name: "Label", exact: true }).click();
+  await page.mouse.click(clientX + 40, clientY + 180);
+  await expect(selectTool).toHaveAttribute("aria-pressed", "true");
+  await expect(object.locator("option:checked")).toHaveText(/ \(label\)$/);
+  const extraLabel = (await object.locator("option:checked").textContent()).trim();
+  expect(extraLabel).not.toBe("SummaryLabel (label)");
+  await menu("Edit", "Delete");
+  await expect(object.locator("option", { hasText: extraLabel })).toHaveCount(0);
+  await expect(object.locator("option")).toHaveCount(2);
+  await expect(toolbarSave).toBeDisabled();
+  await layoutToggle.click();
+  await expect(layoutBar).toBeHidden();
+  await menu("File", /^Close\s*(?:⌘|Ctrl\+)W$/);
+  await expect(designer).toBeHidden();
+  await expect(layoutBar).toBeHidden();
+
   await menu("File", /^New\s*(?:⌘|Ctrl\+)N$/);
   const newFile = page.getByRole("dialog", { name: "New", exact: true });
   await expect(newFile.getByRole("radio", { name: "Project" })).toBeChecked();
@@ -460,6 +605,66 @@ try {
     await action.getByRole("button", { name: "Confirm" }).click();
     await expect(action).toBeHidden();
   }
+
+  // Project Manager New… infers the file type from the selected category node and selects the new member.
+  await row(treeItem("Programs")).click();
+  const newMemberButton = projectActions.getByRole("button", { name: "New…" });
+  await expect(newMemberButton).toBeEnabled();
+  await newMemberButton.click();
+  const newMemberDialog = page.getByRole("dialog", { name: "New File", exact: true });
+  await expect(newMemberDialog.getByLabel("File type")).toHaveValue("P");
+  const newMemberPath = newMemberDialog.getByLabel("Relative file path");
+  await expect(newMemberPath).toHaveValue(/^program\d+\.prg$/);
+  await newMemberPath.fill("outline");
+  const createdMember = page.waitForResponse((response) => response.url().endsWith("/api/project/new-file"));
+  await newMemberDialog.getByRole("button", { name: "Create" }).click();
+  expect((await createdMember).request().postData()).toMatch(/^\d+\nP\noutline\.prg$/);
+  await expect(newMemberDialog).toBeHidden();
+  const outlineMember = treeItem("outline.prg");
+  await expect(outlineMember).toBeVisible();
+  await expect(outlineMember).toHaveAttribute("aria-selected", "true");
+  await expect(projectActions.getByRole("button", { name: "Modify" })).toBeEnabled();
+  await expect(page.locator("#member-path")).toHaveText(/outline\.prg$/);
+
+  // Tools → Document View lists the program's procedures, updates live, and jumps to a line on click.
+  await projectActions.getByRole("button", { name: "Modify" }).click();
+  const outlineEditor = page.getByRole("dialog", { name: "outline.prg", exact: true });
+  const outlineCode = outlineEditor.getByRole("textbox", { name: "Source code" });
+  await expect(outlineCode).toBeVisible();
+  const outlineSource = "* Document View fixture\nPROCEDURE Alpha\nRETURN\nENDPROC\n\nFUNCTION Beta\nRETURN 1\nENDFUNC\n\n" +
+    "DEFINE CLASS Gamma AS Custom\n  PROCEDURE Init\n  ENDPROC\nENDDEFINE";
+  await outlineCode.fill(outlineSource);
+  await menu("Tools", "Document View");
+  const documentView = page.getByRole("dialog", { name: "Document View", exact: true });
+  const documentSymbols = documentView.getByRole("listbox", { name: "Document symbols" });
+  await expect(documentView).toBeVisible();
+  await expect(page.locator("dialog[open]:modal")).toHaveCount(0);
+  await expect(documentSymbols.getByRole("option")).toHaveCount(4);
+  await expect(documentSymbols.getByRole("option", { name: "Alpha Line 2", exact: true })).toBeVisible();
+  await expect(documentSymbols.getByRole("option", { name: "Gamma AS Custom · Line 10", exact: true })).toBeVisible();
+  await expect(documentSymbols.getByRole("option", { name: "Init Line 11", exact: true })).toBeVisible();
+  await documentSymbols.getByRole("option", { name: "Beta Line 6", exact: true }).click();
+  await expect(page.getByText("Line 6, Column 1")).toBeVisible();
+  await expect(outlineCode).toBeFocused();
+  await outlineCode.fill(`${outlineSource}\n\nPROCEDURE Delta\nENDPROC`);
+  await expect(documentSymbols.getByRole("option")).toHaveCount(5);
+  await documentSymbols.getByRole("option", { name: "Delta Line 15", exact: true }).click();
+  await expect(page.getByText("Line 15, Column 1")).toBeVisible();
+  await menubar.getByRole("menuitem", { name: "Window", exact: true }).click();
+  await expect(menubar.getByRole("menu", { name: "Window" })
+    .getByRole("menuitem", { name: /^\d+ Document View$/ })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await outlineCode.press("Control+s");
+  await expect(page.locator("#code-status")).toHaveText("Source saved.");
+  await outlineEditor.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(outlineEditor).toBeHidden();
+  await expect(documentSymbols.getByRole("option")).toHaveCount(0);
+  await expect(documentView.getByRole("status")).toHaveText(/^Open a program or form/);
+  await documentView.getByRole("button", { name: "Close Document View" }).click();
+  await expect(documentView).toBeHidden();
+  await outlineMember.click();
+  await memberAction("Remove File");
+  await expect(treeItem(/outline\.prg/, false)).toHaveCount(0);
 
   await addMember("launch.prg");
   await addMember("notes.txt");

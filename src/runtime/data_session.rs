@@ -1,4 +1,4 @@
-//! Shared read-only work areas and session-scoped record visibility.
+//! Shared DBF work areas, result cursors and session-scoped SQL settings.
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -7,12 +7,16 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use super::prg::{BEGINNING_OF_FILE, END_OF_FILE, Error, RECORD_OUT_OF_RANGE};
 use crate::dbf::Table;
 
+pub(super) mod index;
+pub(super) mod storage;
+use storage::DiskTable;
+
 const MIN_SKIP_SCAN_BUDGET: usize = 8 * 1024 * 1024;
 const MAX_OPEN_AREAS: usize = 32;
 pub(super) const MAX_TABLE_INPUT_BYTES: usize = 128 * 1024 * 1024;
 const MAX_LOADED_RECORDS: usize = 8 * 1024 * 1024;
 
-/// Handles cloned from one session share work areas and SET DELETED.
+/// Handles cloned from one session share work areas and data settings.
 #[derive(Clone, Debug, Default)]
 pub struct DataSession(Arc<Mutex<State>>);
 
@@ -21,6 +25,7 @@ pub(super) struct State {
     pub(super) areas: HashMap<u16, WorkArea>,
     pub(super) active: u16,
     pub(super) deleted: bool,
+    pub(super) engine_behavior: EngineBehavior,
 }
 
 impl Default for State {
@@ -29,8 +34,17 @@ impl Default for State {
             areas: HashMap::new(),
             active: 1,
             deleted: false,
+            engine_behavior: EngineBehavior::V90,
         }
     }
+}
+
+/// SQL semantics selected by SET ENGINEBEHAVIOR.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EngineBehavior {
+    V70,
+    V80,
+    V90,
 }
 
 /// One open work area as seen by the Command Window.
@@ -87,6 +101,19 @@ impl DataSession {
     /// Change visibility without moving any record pointer.
     pub fn set_deleted(&self, deleted: bool) {
         self.lock().deleted = deleted;
+    }
+
+    pub fn engine_behavior(&self) -> EngineBehavior {
+        self.lock().engine_behavior
+    }
+
+    pub fn set_engine_behavior(&self, behavior: EngineBehavior) {
+        self.lock().engine_behavior = behavior;
+    }
+
+    pub(crate) fn sql_settings(&self) -> (bool, EngineBehavior) {
+        let state = self.lock();
+        (state.deleted, state.engine_behavior)
     }
 
     pub fn open_work_areas(&self) -> Vec<WorkAreaInfo> {
@@ -297,10 +324,23 @@ impl State {
         table: Table<'_>,
         path: Option<String>,
     ) -> Result<&WorkArea, String> {
+        self.validate_insert(number, alias.as_deref(), &table)?;
+        let mut area = WorkArea::new(alias, table.into_owned(), self.deleted);
+        area.path = path;
+        self.areas.insert(number, area);
+        Ok(&self.areas[&number])
+    }
+
+    pub(super) fn validate_insert(
+        &self,
+        number: u16,
+        alias: Option<&str>,
+        table: &Table<'_>,
+    ) -> Result<(), String> {
         if self.areas.len() == MAX_OPEN_AREAS && !self.areas.contains_key(&number) {
             return Err("open work area limit exceeded".into());
         }
-        if let Some(alias) = &alias {
+        if let Some(alias) = alias {
             let mut letters = alias.bytes();
             if alias.len() > 128
                 || !letters
@@ -331,18 +371,95 @@ impl State {
         if bytes > MAX_TABLE_INPUT_BYTES {
             return Err("open table byte limit exceeded".into());
         }
-        let mut area = WorkArea::new(alias, table.into_owned(), self.deleted);
-        area.path = path;
-        self.areas.insert(number, area);
-        Ok(&self.areas[&number])
+        Ok(())
+    }
+
+    pub(super) fn update_disk(
+        &mut self,
+        number: u16,
+        expected: &DiskTable,
+        change: TableUpdate,
+    ) -> Result<(), String> {
+        let TableUpdate {
+            bytes,
+            memo,
+            position,
+            packed,
+            indexes,
+        } = change;
+        let table = Table::parse(&bytes)
+            .map_err(|error| error.to_string())?
+            .into_owned();
+        let disk = self
+            .areas
+            .get(&number)
+            .and_then(|area| area.disk.as_ref())
+            .ok_or("table was closed during editing")?;
+        if !Arc::ptr_eq(&disk.bytes, &expected.bytes) {
+            return Err("table changed during editing".into());
+        }
+        let mut records = 0;
+        let mut size = 0;
+        for area in self.areas.values() {
+            let same = area
+                .disk
+                .as_ref()
+                .is_some_and(|disk| disk.path == expected.path);
+            let current = if same { &table } else { &area.table };
+            records += current.record_count;
+            size += current.storage_bytes();
+        }
+        if records > MAX_LOADED_RECORDS || size > MAX_TABLE_INPUT_BYTES {
+            return Err("open table storage limit exceeded".into());
+        }
+        let published = expected.publish(bytes, memo, &indexes)?;
+        let table = Arc::new(table);
+        for (&other, area) in &mut self.areas {
+            if let Some(disk) = &mut area.disk
+                && disk.path == expected.path
+            {
+                let writable = disk.writable;
+                *disk = published.clone();
+                disk.writable = writable;
+                area.table = Arc::clone(&table);
+                area.indexes = Arc::clone(&indexes);
+                area.undeleted_count = None;
+                area.first_undeleted = None;
+                area.last_undeleted = None;
+                area.found = false;
+                area.position = if other == number {
+                    position
+                } else {
+                    area.position
+                };
+                area.position = area.position.min(table.record_count);
+                area.before_first = table.record_count == 0;
+                if packed {
+                    area.go_top(self.deleted);
+                }
+            }
+        }
+        Ok(())
     }
 }
 
-#[derive(Debug)]
+pub(super) struct TableUpdate {
+    pub(super) bytes: Vec<u8>,
+    pub(super) memo: Option<Arc<[u8]>>,
+    pub(super) position: usize,
+    pub(super) packed: bool,
+    pub(super) indexes: Arc<[index::Index]>,
+}
+
+#[derive(Clone, Debug)]
 pub(super) struct WorkArea {
     pub(super) alias: Option<String>,
     pub(super) path: Option<String>,
     pub(super) table: Arc<Table<'static>>,
+    pub(super) disk: Option<DiskTable>,
+    pub(super) found: bool,
+    pub(super) indexes: Arc<[index::Index]>,
+    pub(super) order: Option<String>,
     undeleted_count: Option<usize>,
     first_undeleted: Option<usize>,
     last_undeleted: Option<usize>,
@@ -358,6 +475,10 @@ impl WorkArea {
             alias,
             path: None,
             table: Arc::new(table),
+            disk: None,
+            found: false,
+            indexes: Arc::default(),
+            order: None,
             undeleted_count: None,
             first_undeleted: None,
             last_undeleted: None,
@@ -373,8 +494,9 @@ impl WorkArea {
         self.table.deleted_at(self.position)
     }
 
-    pub(super) fn current_record(&self) -> Option<crate::dbf::Record<'_>> {
-        self.table.record(self.position)
+    pub(super) fn active_index(&self) -> Option<&index::Index> {
+        let name = self.order.as_deref()?;
+        self.indexes.iter().find(|index| index.name == name)
     }
 
     pub(super) fn go(&mut self, record: usize, line: usize) -> Result<(), Error> {
@@ -404,6 +526,16 @@ impl WorkArea {
     }
 
     pub(super) fn go_top(&mut self, hide_deleted: bool) {
+        if let Some(index) = self.active_index() {
+            self.position = index
+                .entries
+                .iter()
+                .map(|entry| entry.1)
+                .find(|&row| !hide_deleted || !self.table.deleted_at(row))
+                .unwrap_or(self.table.record_count);
+            self.before_first = self.table.record_count == 0;
+            return;
+        }
         self.position = if hide_deleted {
             *self.first_undeleted.get_or_insert_with(|| {
                 (0..self.table.record_count)
@@ -418,6 +550,17 @@ impl WorkArea {
 
     pub(super) fn go_bottom(&mut self, hide_deleted: bool) {
         let count = self.table.record_count;
+        if let Some(index) = self.active_index() {
+            self.position = index
+                .entries
+                .iter()
+                .rev()
+                .map(|entry| entry.1)
+                .find(|&row| !hide_deleted || !self.table.deleted_at(row))
+                .unwrap_or(count);
+            self.before_first = self.eof();
+            return;
+        }
         self.position = if hide_deleted {
             *self.last_undeleted.get_or_insert_with(|| {
                 (0..count)
@@ -439,6 +582,68 @@ impl WorkArea {
     ) -> Result<(), Error> {
         let count = self.table.record_count;
         let distance = offset.unsigned_abs() as usize;
+        if offset != 0
+            && let Some(index) = self.active_index()
+        {
+            if offset > 0 && self.eof() {
+                return Err(Error::vfp(line, END_OF_FILE, "end of file encountered"));
+            }
+            if offset < 0 && self.before_first {
+                return Err(Error::vfp(
+                    line,
+                    BEGINNING_OF_FILE,
+                    "beginning of file encountered",
+                ));
+            }
+            let entries = &index.entries;
+            let current = index
+                .ranks
+                .get(self.position)
+                .copied()
+                .unwrap_or(entries.len());
+            let start = (current + 1).min(entries.len());
+            let remaining = if offset > 0 {
+                entries.len() - start
+            } else {
+                current
+            };
+            let scan_limit = remaining.min(self.skip_scan_left);
+            let visible = |(_, entry): &(usize, &(Vec<u8>, usize))| {
+                !hide_deleted || !self.table.deleted_at(entry.1)
+            };
+            let target = if offset > 0 {
+                entries[start..]
+                    .iter()
+                    .take(scan_limit)
+                    .enumerate()
+                    .filter(visible)
+                    .nth(distance - 1)
+            } else {
+                entries[..current]
+                    .iter()
+                    .rev()
+                    .take(scan_limit)
+                    .enumerate()
+                    .filter(visible)
+                    .nth(distance - 1)
+            };
+            let position = target.map(|(_, entry)| entry.1);
+            self.skip_scan_left -= target.map_or(scan_limit, |(steps, _)| steps + 1);
+            if position.is_none() && scan_limit < remaining {
+                return Err(Error::new(line, "record navigation work limit exceeded"));
+            }
+            if let Some(position) = position {
+                self.position = position;
+                self.before_first = false;
+            } else if offset > 0 {
+                self.position = count;
+                self.before_first = false;
+            } else {
+                self.go_top(hide_deleted);
+                self.before_first = true;
+            }
+            return Ok(());
+        }
         match offset.cmp(&0) {
             Ordering::Equal => {}
             Ordering::Greater if self.eof() => {

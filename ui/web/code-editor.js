@@ -416,6 +416,34 @@
     if (routines.some((option) => option.value === current)) outline.value = current;
   }
 
+  // Tools → Document View: PROCEDURE, FUNCTION and DEFINE CLASS declarations with their physical lines.
+  function outlineSymbols() {
+    if (!state?.code || input.value.length >= 131072) return [];
+    const symbols = [];
+    let inClass = false;
+    for (const [index, text] of input.value.split("\n").entries()) {
+      const definition = /^\s*DEFINE\s+CLASS\s+([a-z_]\w*)(?:\s+AS\s+([a-z_]\w*))?/i.exec(text);
+      if (definition) {
+        symbols.push({ kind: "class", name: definition[1], base: definition[2] ?? "", line: index + 1, depth: 0 });
+        inClass = true;
+      } else if (/^\s*ENDDEFINE\b/i.test(text)) {
+        inClass = false;
+      } else {
+        const routine = /^\s*(?:(?:PROTECTED|HIDDEN)\s+)?(PROCEDURE|PROC|FUNCTION|FUNC)\s+([a-z_][\w.]*)/i.exec(text);
+        if (routine) {
+          symbols.push({
+            kind: /^PROC/i.test(routine[1]) ? "procedure" : "function", name: routine[2], line: index + 1, depth: inClass ? 1 : 0,
+          });
+        }
+      }
+    }
+    return symbols;
+  }
+
+  function announce() {
+    document.dispatchEvent(new CustomEvent("heritage-document-change", { detail: { source: "code" } }));
+  }
+
   function syncScroll() {
     paint.scrollTop = lines.scrollTop = input.scrollTop;
     paint.scrollLeft = input.scrollLeft;
@@ -661,6 +689,7 @@
     note(dirty() ? "Unsaved changes." : "");
     sync();
     position();
+    announce();
   }
 
   async function refreshWorkAreas(manual = false) {
@@ -833,6 +862,7 @@
     previous.focus?.focus();
     previous.notify();
     if (previous.saved) previous.refresh();
+    announce();
   }
 
   function find() {
@@ -980,6 +1010,14 @@
     if (dirty()) { event.preventDefault(); event.returnValue = ""; }
   });
   window.codeEditor = { open, openMethod, close, save, revert, preview, focusFind, bookmark,
+    outline: outlineSymbols,
+    get title() { return state ? title.textContent : ""; },
+    jumpToLine(number) {
+      if (!state) return;
+      window.workspaceWindows?.activate(dialog);
+      hideBars();
+      goToLine(number);
+    },
     get method() { return state?.method ? { ...state.method } : null; },
     focusLine() { showBar(lineBar, goto); }, members() { input.focus(); complete(true); refreshWorkAreas(true); },
     quickInfo() { input.focus(); hideSuggestions(); }, get active() { return Boolean(state); }, get dirty() { return dirty(); },

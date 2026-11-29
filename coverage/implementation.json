@@ -23,7 +23,7 @@
     {
       "status": "partial",
       "evidence": "Synthetic",
-      "note": "The shared read-only data session supports named work areas, physical navigation and SET DELETED. Optional work-area function arguments and private data sessions remain open.",
+      "note": "The shared data session supports named work areas, physical and indexed navigation, SET DELETED and SQL engine behavior. Optional work-area function arguments and private data sessions remain open.",
       "topics": [
         "_5wn12pdp7",
         "_5wn12pfrb",
@@ -57,7 +57,7 @@
     {
       "status": "partial",
       "evidence": "Synthetic",
-      "note": "Read-only SELECT over DBFs uses session SET DELETED and a limited projection, join, grouping and ordering profile.",
+      "note": "SELECT uses session deletion visibility and engine behavior. PRGs can materialize results as live cursors.",
       "topics": [
         "_5wn12penw",
         "_5wn12pepw",
@@ -69,7 +69,7 @@
     {
       "status": "partial",
       "evidence": "Synthetic",
-      "note": "Reader support varies by asset type. SCX/SCT property updates support a bounded write profile.",
+      "note": "Free DBF/FPT tables and SCX/SCT assets have bounded read and staged write profiles.",
       "topics": [
         "_5wn12pc0n",
         "_5wn12pc0x"
@@ -78,7 +78,7 @@
     {
       "status": "partial",
       "evidence": "Synthetic browser workflow",
-      "note": "Creates and opens PJX/PJT projects, adds and removes supported members, sets Main and inclusion flags, and displays a Build Plan. Docking, tear-off, full hooks and artifact builds remain pending.",
+      "note": "Creates and opens PJX/PJT projects, adds and removes supported members, sets Main and inclusion flags, and displays a Build Plan. The opt-in Heritage Native Build CLI consumes the explicit member plan. Native VFP build options, docking, tear-off and full hooks remain pending.",
       "topics": [
         "_5wn12q0q4"
       ]
@@ -86,7 +86,7 @@
     {
       "status": "partial",
       "evidence": "Synthetic browser workflow",
-      "note": "Open and save supported properties and stored methods of an existing SCX/SCT pair, and run supported form events. Broader designer and runtime behavior remain pending.",
+      "note": "Open and save supported properties and stored methods, run supported events, and use the designer backend to append controls, mark them deleted and save tab order.",
       "topics": [
         "_5wn12py3r",
         "_5wn12p47a",
@@ -103,9 +103,9 @@
       ]
     },
     {
-      "status": "pending",
-      "evidence": "Code audit",
-      "note": "No VFP compiler or build pipeline, linker, package writer, or application distribution workflow.",
+      "status": "partial",
+      "evidence": "Synthetic CLI and Rust tests",
+      "note": "The opt-in Heritage Native Build lowers supported PRGs to versioned Heritage IR and launches packaged assets. VFP artifact compatibility remains pending.",
       "topics": [
         "_5wn12pctr",
         "_5wn12pcu2",
@@ -118,9 +118,9 @@
       ]
     },
     {
-      "status": "pending",
-      "evidence": "Code audit",
-      "note": "Index formats and navigation, cursor creation and SQL writes remain pending.",
+      "status": "partial",
+      "evidence": "Synthetic CLI and Rust tests",
+      "note": "Ascending IDX and CDX tag creation, indexed navigation and live SQL result cursors are available. SQL DML remains pending.",
       "topics": [
         "_5wn12pdrt",
         "_5wn12penl",
@@ -150,7 +150,7 @@
     {
       "status": "partial",
       "evidence": "Synthetic",
-      "note": "Named, read-only table work areas support opening, switching and closing in scoped PRG runs. Broader USE options and data-session semantics remain pending.",
+      "note": "Named table work areas support opening, switching, closing and scoped writes in PRG runs. Broader USE options and data-session semantics remain pending.",
       "topics": [
         "_5wn12pfut",
         "_5wn12pesg"
@@ -257,7 +257,7 @@
         "PJX-01"
       ],
       "acceptance": "Add, remove, set Main and toggle exclusion. Reopen the pair in both runtimes and compare member identity, flags, order and file retention.",
-      "baseline": "The Project Manager adds supported files by relative path, removes membership while retaining source files, sets Main and changes inclusion flags. The updated pair reopens in Heritage. Original interop is tracked separately."
+      "baseline": "The Project Manager adds supported files by relative path, removes membership while retaining source files, sets Main and changes inclusion flags. The starter-file endpoint creates five member types and the updated pair reopens in Heritage."
     },
     {
       "id": "PJX-03",
@@ -348,7 +348,7 @@
       "id": "DATA-02",
       "area": "Data engine",
       "title": "DBF/FPT writes and memo round trips",
-      "status": "pending",
+      "status": "partial",
       "topics": [
         "_5wn12pc0x",
         "_5wn12pc0n",
@@ -360,13 +360,14 @@
       "depends": [
         "DATA-01"
       ],
-      "acceptance": "Append, replace, mark and restore rows with memo fields. Reopen the files in both implementations and exercise retry and interrupted publication."
+      "acceptance": "Append, replace, mark and restore rows with memo fields. Reopen the files in both implementations and exercise retry and interrupted publication.",
+      "baseline": "Scoped PRGs create free VFP 0x30 tables with optional FPT and stage append, replace, delete, recall and pack operations. Synthetic tests reopen the output and exercise a failed replacement."
     },
     {
       "id": "DATA-03",
       "area": "Data engine",
       "title": "CDX/IDX traversal and indexed access",
-      "status": "pending",
+      "status": "partial",
       "topics": [
         "_5wn12pdrt",
         "_5wn12penl",
@@ -375,7 +376,8 @@
       "depends": [
         "DATA-01"
       ],
-      "acceptance": "Read tags and seek across duplicates, deleted rows, ascending and descending orders, and boundaries against the original."
+      "acceptance": "Read tags and seek across duplicates, deleted rows, ascending and descending orders, and boundaries against the original.",
+      "baseline": "Synthetic tests cover ascending IDX and structural CDX writes, tag selection, SEEK and indexed navigation after editing, packing and reopening. Original-runtime round trips remain pending."
     },
     {
       "id": "DATA-04",
@@ -405,13 +407,13 @@
       ],
       "depends": [],
       "acceptance": "Verify predicates, NULL and comparisons, aggregate metadata, HAVING and UNION. Compare ordered rows or multisets with documented test conditions.",
-      "baseline": "Read-only SELECT supports WHERE and HAVING, including grouped fields, SUM and explicit aliases. It uses session deletion visibility. Broader operands and SQL clauses remain pending."
+      "baseline": "Read-only SELECT supports WHERE and HAVING, including grouped fields, SUM, COUNT and explicit aliases. It uses session deletion visibility. Broader operands and SQL clauses remain pending."
     },
     {
       "id": "SQL-02",
       "area": "SQL",
       "title": "Result cursors and SQL mutation",
-      "status": "pending",
+      "status": "partial",
       "topics": [
         "_5wn12pd29",
         "_5wn12peru",
@@ -424,7 +426,8 @@
         "DATA-02",
         "SQL-01"
       ],
-      "acceptance": "Create a named cursor, select into it, update/delete data, and verify row counts, nullability and transaction behavior."
+      "acceptance": "Create a named cursor, select into it, update/delete data, and verify row counts, nullability and transaction behavior.",
+      "baseline": "PRG SELECT materializes a read-only result cursor in the shared data session. Synthetic tests cover physical navigation, nulls and query chaining. SQL DML remains pending."
     },
     {
       "id": "OBJ-01",
@@ -459,7 +462,7 @@
         "OBJ-01"
       ],
       "acceptance": "Create a form, add controls, edit properties and tab order, save SCX/SCT, and open the output in VFP.",
-      "baseline": "Existing SCX/SCT pairs open and supported geometry, captions and stored method bodies can be edited and saved. Synthetic round-trips cover preservation of old memo pointers and stale-write rejection."
+      "baseline": "The backend creates starter SCX/SCT files, edits geometry, captions and stored methods, appends and deletes direct controls, and persists tab order. Synthetic HTTP tests reopen the result."
     },
     {
       "id": "IDE-02",
@@ -569,13 +572,13 @@
         "PJX-02"
       ],
       "acceptance": "Generate a deterministic dependency plan with Main, explicit exclusions, unresolved references and diagnostics. Drive it from the IDE and command entry. Test incremental versus full rebuild, build events, failure return and .ERR diagnostics. Cover source versus object timestamps and .ERR creation, persistence on interruption and cleanup on success.",
-      "baseline": "Project > Build opens a plan of explicit PJX members in record order, with included, excluded and missing states and Main diagnostics. Dependencies, freshness checks and compilation remain pending."
+      "baseline": "Project > Build opens a plan of explicit PJX members in record order, with included, excluded and missing states and Main diagnostics. Heritage Native Build consumes the plan. Implicit dependency discovery and freshness checks remain pending."
     },
     {
       "id": "BUILD-02",
       "area": "Projects and build",
       "title": "COMPILE front end and portable intermediate representation",
-      "status": "pending",
+      "status": "partial",
       "topics": [
         "_5wn12pcx6"
       ],
@@ -583,13 +586,14 @@
         "PRG-02",
         "PRG-03"
       ],
-      "acceptance": "Compile supported sources with stable source locations and diagnostics, then compare compiler and interpreter results for the same source. Define the Heritage artifact format explicitly."
+      "acceptance": "Compile supported sources with stable source locations and diagnostics, then compare compiler and interpreter results for the same source. Define the Heritage artifact format explicitly.",
+      "baseline": "Supported PRGs lower to deterministic versioned Heritage IR with diagnostic text. Rust tests compare compiled and interpreted output."
     },
     {
       "id": "BUILD-03",
       "area": "Projects and build",
       "title": "Build and run a Heritage application bundle",
-      "status": "pending",
+      "status": "partial",
       "topics": [
         "_5wn12pctr",
         "_5wn12p8i9"
@@ -598,7 +602,8 @@
         "BUILD-01",
         "BUILD-02"
       ],
-      "acceptance": "Package resources and compiled modules with stable ordering, run from a clean directory and verify Main, errors, assets and retained external data."
+      "acceptance": "Package resources and compiled modules with stable ordering, run from a clean directory and verify Main, errors, assets and retained external data.",
+      "baseline": "The opt-in Heritage Native Build and run-bundle commands package included resources and compile PRGs. Synthetic DBF and SCX projects run after source removal."
     },
     {
       "id": "BUILD-04",
@@ -860,7 +865,7 @@
       "id": "PRG-04",
       "area": "Language",
       "title": "Macro substitution, dynamic expressions and preprocessing",
-      "status": "pending",
+      "status": "partial",
       "topics": [
         "_5wn12pbvo",
         "_5wn12pbvf",
@@ -874,7 +879,8 @@
         "PRG-01",
         "PRG-02"
       ],
-      "acceptance": "Verify ampersand substitution and parenthesized name expressions in command and field positions. Compare EVALUATE() and EXECSCRIPT() scope and diagnostics. Verify #DEFINE, #INCLUDE and #IF expansion, nesting, include resolution and source locations."
+      "acceptance": "Verify ampersand substitution and parenthesized name expressions in command and field positions. Compare EVALUATE() and EXECSCRIPT() scope and diagnostics. Verify #DEFINE, #INCLUDE and #IF expansion, nesting, include resolution and source locations.",
+      "baseline": "A bounded preprocessor handles definitions, scoped includes and IFDEF/IFNDEF branches. EVALUATE and ampersand substitution use the current runtime scope."
     },
     {
       "id": "DATA-05",
@@ -925,7 +931,7 @@
       "id": "SQL-03",
       "area": "SQL",
       "title": "Engine behavior modes, subqueries and full SQL DML and DDL",
-      "status": "pending",
+      "status": "partial",
       "topics": [
         "_5wn12pf3i",
         "_5wn12penw",
@@ -940,7 +946,8 @@
         "SQL-02",
         "DATA-04"
       ],
-      "acceptance": "Compare modes 70, 80 and 90 for grouping, TOP, NULL and errors. Verify correlated and uncorrelated subqueries, INSERT from SELECT, UPDATE and DELETE with FROM, and ALTER TABLE schema and data effects."
+      "acceptance": "Compare modes 70, 80 and 90 for grouping, TOP, NULL and errors. Verify correlated and uncorrelated subqueries, INSERT from SELECT, UPDATE and DELETE with FROM, and ALTER TABLE schema and data effects.",
+      "baseline": "Synthetic tests cover session engine modes for grouping rules, TOP ties and empty ungrouped aggregates. Subqueries and broader SQL DML and DDL remain pending."
     },
     {
       "id": "IDE-12",

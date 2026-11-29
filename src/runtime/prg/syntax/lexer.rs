@@ -1,6 +1,6 @@
 //! Lex physical PRG lines and bounded continuations.
 
-use super::super::{Error, finite};
+use super::super::{Error, finite, preprocessor};
 use super::{Located, Op, Value};
 
 pub(in crate::runtime::prg) const MAX_SOURCE_BYTES: usize = 1024 * 1024;
@@ -21,11 +21,26 @@ pub(super) enum Token<'a> {
     Comma,
     Dot,
     MemoryPrefix,
+    Macro(&'a str),
+    Dynamic(String),
+    Sql(String),
 }
 
 pub(super) type Line<'a> = Vec<Located<Token<'a>>>;
 
 pub(super) fn lex(source: &str, form_method: bool) -> Result<Vec<Line<'_>>, Error> {
+    lex_with_commands(source, form_method, true)
+}
+
+pub(super) fn lex_expression(source: &str) -> Result<Vec<Line<'_>>, Error> {
+    lex_with_commands(source, true, false)
+}
+
+fn lex_with_commands(
+    source: &str,
+    form_method: bool,
+    commands: bool,
+) -> Result<Vec<Line<'_>>, Error> {
     if source.len() > MAX_SOURCE_BYTES {
         return Err(Error::new(1, "source size limit exceeded"));
     }
@@ -34,6 +49,7 @@ pub(super) fn lex(source: &str, form_method: bool) -> Result<Vec<Line<'_>>, Erro
     let mut tokens = Vec::new();
     let mut continuation = None;
     let mut note_continues = false;
+    let mut raw: Option<(usize, String, bool)> = None;
     let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     let physical_lines = source
         .split('\n')
@@ -55,6 +71,48 @@ pub(super) fn lex(source: &str, form_method: bool) -> Result<Vec<Line<'_>>, Erro
             note_continues = rest.trim_ascii_end().ends_with(';');
             continue;
         }
+        let code = rest[..preprocessor::code_end(rest)].trim_ascii_end();
+        if commands && raw.is_none() && tokens.is_empty() {
+            let keyword = first_word.unwrap_or_default().to_ascii_uppercase();
+            let tail = code.get(keyword.len()..).unwrap_or("").trim_ascii_start();
+            let select = keyword == "SELECT"
+                && !tail.starts_with(['(', '='])
+                && (tail.ends_with(';') || tail.split_ascii_whitespace().count() > 1);
+            let dynamic = !matches!(
+                keyword.as_str(),
+                "IF" | "ELSEIF" | "CASE" | "FOR" | "CATCH" | "FUNCTION" | "PROCEDURE" | "DEFINE"
+            ) && !(keyword == "DO"
+                && tail.to_ascii_uppercase().starts_with("WHILE "))
+                && preprocessor::macro_position(code).is_some();
+            if select || dynamic {
+                raw = Some((line, String::new(), dynamic));
+            }
+        }
+        if let Some((first, text, dynamic)) = &mut raw {
+            if let Some(part) = code.strip_suffix(';') {
+                text.push_str(part);
+                text.push(' ');
+                continuation = Some(line);
+            } else {
+                text.push_str(code);
+                let source = std::mem::take(text);
+                let value = if *dynamic {
+                    Token::Dynamic(source)
+                } else {
+                    Token::Sql(source)
+                };
+                if lines.len() == MAX_STATEMENTS {
+                    return Err(Error::new(line, "statement limit exceeded"));
+                }
+                lines.push(vec![Located {
+                    line: *first,
+                    value,
+                }]);
+                raw = None;
+                continuation = None;
+            }
+            continue;
+        }
         continuation = None;
         while !rest.is_empty() && !rest.starts_with("&&") {
             if let Some(after) = rest.strip_prefix(';') {
@@ -74,7 +132,7 @@ pub(super) fn lex(source: &str, form_method: bool) -> Result<Vec<Line<'_>>, Erro
             if tokens.len() == MAX_LINE_TOKENS {
                 return Err(Error::new(line, "statement token limit exceeded"));
             }
-            let (token, width) = match command_path(&tokens, rest) {
+            let (token, width) = match commands.then(|| command_path(&tokens, rest)).flatten() {
                 Some(path) => (Token::Path(path), path.len()),
                 None => lex_token(rest, line, form_method)?,
             };
@@ -96,7 +154,7 @@ pub(super) fn lex(source: &str, form_method: bool) -> Result<Vec<Line<'_>>, Erro
 
 fn command_path<'a>(tokens: &[Located<Token<'_>>], rest: &'a str) -> Option<&'a str> {
     let operand = rest
-        .split(|c: char| c.is_ascii_whitespace() || c == ';' || c == '&')
+        .split(|c: char| c.is_ascii_whitespace() || matches!(c, ';' | '&' | '('))
         .next()?;
     let keyword = |token: &Located<Token<'_>>, expected: &str| matches!(&token.value, Token::Word(word) if word == expected);
     let tokens = match tokens {
@@ -115,6 +173,18 @@ fn command_path<'a>(tokens: &[Located<Token<'_>>], rest: &'a str) -> Option<&'a 
         [verb] if keyword(verb, "DO") => !["CASE", "FORM", "WHILE"]
             .iter()
             .any(|word| operand.eq_ignore_ascii_case(word)),
+        [verb, table] if keyword(verb, "CREATE") && keyword(table, "TABLE") => true,
+        [verb, .., to] if keyword(verb, "INDEX") && keyword(to, "TO") => true,
+        [verb, order, to]
+            if keyword(verb, "SET")
+                && keyword(order, "ORDER")
+                && keyword(to, "TO")
+                && operand
+                    .bytes()
+                    .any(|byte| byte == b'.' || byte == b'/' || byte == b'\\') =>
+        {
+            true
+        }
         [verb] if keyword(verb, "USE") => !["IN", "ALIAS", "NOUPDATE"]
             .iter()
             .any(|word| operand.eq_ignore_ascii_case(word)),
@@ -132,6 +202,17 @@ fn command_path<'a>(tokens: &[Located<Token<'_>>], rest: &'a str) -> Option<&'a 
 fn lex_token(rest: &str, line: usize, form_method: bool) -> Result<(Token<'_>, usize), Error> {
     let bytes = rest.as_bytes();
     let first = bytes[0];
+    if let Some((name, width)) = preprocessor::macro_name(rest) {
+        return Ok((Token::Macro(name), width));
+    }
+    if let Some(date) = rest.strip_prefix("{^") {
+        let end = date
+            .find('}')
+            .ok_or_else(|| Error::new(line, "unterminated date literal"))?;
+        let value = super::super::date_literal(&date[..end])
+            .ok_or_else(|| Error::new(line, "expected a date in YYYY-MM-DD format"))?;
+        return Ok((Token::Value(Value::Date(value)), end + 3));
+    }
     if matches!(first, b'\'' | b'"' | b'[') {
         let delimiter = if first == b'[' { b']' } else { first };
         let end = bytes[1..]
@@ -244,4 +325,65 @@ pub(in crate::runtime::prg) fn numeric_prefix(bytes: &[u8]) -> usize {
         }
     }
     end
+}
+
+impl Token<'_> {
+    pub(super) fn spelling(&self) -> String {
+        let text = match self {
+            Self::Word(word) => {
+                return match word.as_str() {
+                    "NOT" | "AND" | "OR" => format!(" {word} "),
+                    _ => word.clone(),
+                };
+            }
+            Self::Text(text) => {
+                return ['"', '\'', '[']
+                    .into_iter()
+                    .find_map(|start| {
+                        let end = if start == '[' { ']' } else { start };
+                        (!text.contains(end)).then(|| format!("{start}{text}{end}"))
+                    })
+                    .expect("one string delimiter was used in the source");
+            }
+            Self::Value(Value::Number(number)) => return number.to_string(),
+            Self::Value(Value::Logical(true)) => ".T.",
+            Self::Value(Value::Logical(false)) => ".F.",
+            Self::Value(Value::Null) => ".NULL.",
+            Self::Value(Value::Date(date)) => {
+                return format!(
+                    "{{^{}-{}-{}}}",
+                    String::from_utf8_lossy(&date[..4]),
+                    String::from_utf8_lossy(&date[4..6]),
+                    String::from_utf8_lossy(&date[6..])
+                );
+            }
+            Self::Symbol(operator) => match operator {
+                Op::Add => "+",
+                Op::Subtract => "-",
+                Op::Multiply => "*",
+                Op::Divide => "/",
+                Op::Modulo => "%",
+                Op::Power => "^",
+                Op::Contains => "$",
+                Op::Equal => "=",
+                Op::ExactEqual => "==",
+                Op::NotEqual => "<>",
+                Op::Less => "<",
+                Op::LessEqual => "<=",
+                Op::Greater => ">",
+                Op::GreaterEqual => ">=",
+                Op::Not => "!",
+                Op::And => ".AND.",
+                Op::Or => ".OR.",
+            },
+            Self::LeftParen => "(",
+            Self::RightParen => ")",
+            Self::Comma => ",",
+            Self::Dot => ".",
+            Self::MemoryPrefix => "M.",
+            Self::Macro(name) => return format!("&{name}."),
+            _ => unreachable!("only expression tokens are rendered"),
+        };
+        text.to_owned()
+    }
 }

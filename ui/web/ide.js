@@ -66,6 +66,14 @@
   const openTablePath = $("data-session-table");
   const openTableChoices = $("data-session-tables");
   const openTableStatus = $("data-session-open-status");
+  const newMember = $("project-new-member");
+  const newMemberKind = $("project-new-kind");
+  const newMemberPath = $("project-new-path");
+  const newMemberStatus = $("project-new-status");
+  const documentView = $("document-view");
+  const documentList = $("document-view-list");
+  const documentSource = $("document-view-source");
+  const documentStatus = $("document-view-status");
 
   // Visual FoxPro 9 Project Manager hierarchy (FoxPro.h project categories).
   const TREE = [
@@ -87,6 +95,8 @@
   let canCreate = false;
   let creating = false;
   let editingMember = false;
+  let creatingMember = false;
+  let suggestedPath = "";
   let memberEdit;
   let project = null;
   let projectInfo = null;
@@ -535,6 +545,7 @@
 
   async function selectProject(id) {
     projectRequest?.abort();
+    setProjectCollapsed(false);
     project = id;
     entries = [];
     projectInfo = null;
@@ -582,6 +593,8 @@
   tabs.addEventListener("click", (event) => {
     const tab = event.target.closest("[role='tab'][data-category]");
     if (!tab) return;
+    // A tab of the collapsed (docked) Project Manager expands it back, like VFP 9.
+    if (projectWindow.classList.contains("is-collapsed")) setProjectCollapsed(false);
     selectCategory(tab.dataset.category);
     renderTree();
   });
@@ -650,12 +663,19 @@
     else if (entry.available && entry.view === "table") openBrowse(entry);
   }
 
-  collapseButton.addEventListener("click", () => {
-    const folded = mdi().toggleCollapsed(projectWindow);
+  function setProjectCollapsed(folded) {
+    if (projectWindow.open) mdi().setCollapsed(projectWindow, folded);
+    else projectWindow.classList.remove("is-collapsed", "is-docked-strip");
     collapseButton.setAttribute("aria-expanded", String(!folded));
     collapseButton.setAttribute("aria-label", folded ? "Expand Project Manager" : "Collapse Project Manager");
     collapseButton.title = folded ? "Expand" : "Collapse";
     collapseButton.querySelector("use").setAttribute("href", folded ? "#icon-expand-down" : "#icon-collapse-up");
+  }
+
+  collapseButton.addEventListener("click", () => {
+    const folded = !projectWindow.classList.contains("is-collapsed");
+    setProjectCollapsed(folded);
+    if (!folded) applySelection(true);
   });
   $("close-project").addEventListener("click", closeProject);
   modifyButton.addEventListener("click", () => modifyMember());
@@ -810,6 +830,83 @@
     } finally {
       editingMember = false;
       for (const control of controls) control.disabled = false;
+    }
+  });
+
+  // Project → New File / Project Manager New…: creates a starter member and selects it in the tree.
+  const NEW_KIND = { Programs: "P", Forms: "K", "Free Tables": "D", Queries: "Q", "Text Files": "T" };
+  const NEW_STEM = { P: "program", K: "form", D: "table", Q: "query", T: "text" };
+
+  function inferNewKind() {
+    if (selectedKey?.startsWith("kind:")) return NEW_KIND[selectedKey.slice(5)] ?? null;
+    const entry = selectedEntry();
+    return entry ? NEW_KIND[kindOf(entry)] ?? null : null;
+  }
+
+  function newMemberOption() {
+    return newMemberKind.selectedOptions[0] ?? newMemberKind.options[0];
+  }
+
+  function suggestMemberPath() {
+    const extension = newMemberOption().dataset.extension;
+    const stem = NEW_STEM[newMemberKind.value] ?? "file";
+    const taken = new Set(entries.map((entry) => baseName(entry.name).toLowerCase()));
+    let index = 1;
+    while (taken.has(`${stem}${index}.${extension}`)) index++;
+    return `${stem}${index}.${extension}`;
+  }
+
+  function showNewMember() {
+    if (project === null || creatingMember) return;
+    const inferred = inferNewKind();
+    if (inferred) newMemberKind.value = inferred;
+    suggestedPath = suggestMemberPath();
+    newMemberPath.value = suggestedPath;
+    status(newMemberStatus, inferred ? `Creates a new ${newMemberOption().dataset.kind.replace(/s$/, "").toLowerCase()} in the project directory.`
+      : "Choose a file type and enter a path relative to the project directory.");
+    newMember.showModal();
+    (inferred ? newMemberPath : newMemberKind).focus();
+    if (inferred) newMemberPath.select();
+  }
+
+  newMemberKind.addEventListener("change", () => {
+    if (newMemberPath.value === suggestedPath || !newMemberPath.value.trim()) {
+      suggestedPath = suggestMemberPath();
+      newMemberPath.value = suggestedPath;
+    }
+  });
+  newMember.addEventListener("cancel", (event) => {
+    if (creatingMember) event.preventDefault();
+  });
+  $("project-new-member-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (creatingMember || project === null) return;
+    const option = newMemberOption();
+    let path = newMemberPath.value.trim();
+    if (!path) return;
+    if (!/\.[^\\/.]+$/.test(path)) path += `.${option.dataset.extension}`;
+    creatingMember = true;
+    const id = project;
+    const controls = [...newMember.querySelectorAll("input, select, button")];
+    for (const control of controls) control.disabled = true;
+    try {
+      await post("/api/project/new-file", `${id}\n${option.value}\n${path}`);
+      newMember.close();
+      const previous = category;
+      await selectProject(id);
+      const wanted = path.replaceAll("/", "\\").toLowerCase();
+      const match = entries.find((item) => item.name.replaceAll("/", "\\").toLowerCase() === wanted);
+      const home = match ? KIND_CATEGORY.get(kindOf(match)) : null;
+      selectCategory(previous === "All" || previous === home || !home ? previous : home);
+      renderTree();
+      if (match) selectNode(`file:${match.id}`);
+      setStatus(`${path} added to the project.`);
+    } catch (error) {
+      status(newMemberStatus, error.message, true);
+    } finally {
+      creatingMember = false;
+      for (const control of controls) control.disabled = false;
+      if (newMember.open) newMemberPath.focus();
     }
   });
 
@@ -1222,6 +1319,141 @@
     }
   });
 
+  // Tools → Document View -----------------------------------------------------------------
+  // Lists the active document's procedures (Code Editor) or objects and stored methods (Form Designer).
+  const CONTROL_ICON = {
+    form: "form-scx", label: "ctl-label", textbox: "ctl-textbox", editbox: "ctl-editbox", commandbutton: "ctl-command",
+    checkbox: "ctl-checkbox", combobox: "ctl-combo", listbox: "ctl-list", shape: "ctl-shape", container: "ctl-container",
+  };
+  let documentFrame = 0;
+  let documentItems = [];
+  let documentSignature = "";
+  let documentCurrent = null;
+
+  function documentTarget() {
+    const doc = activeDocument();
+    const methodOfDesigner = window.codeEditor.method && window.formDesigner.open;
+    if (doc === "code" && !methodOfDesigner) return "code";
+    if (window.formDesigner.open) return "designer";
+    return window.codeEditor.active ? "code" : null;
+  }
+
+  function documentModel() {
+    const target = documentTarget();
+    if (target === "code") {
+      const items = window.codeEditor.outline().map((symbol) => ({
+        key: `code:${symbol.line}:${symbol.name}`, label: symbol.name, depth: symbol.depth,
+        icon: symbol.kind === "class" ? "classlib-vcx" : symbol.kind === "function" ? "event-bolt" : "method-box",
+        detail: symbol.kind === "class" ? `${symbol.base ? `AS ${symbol.base} · ` : ""}Line ${symbol.line}` : `Line ${symbol.line}`,
+        run: () => window.codeEditor.jumpToLine(symbol.line),
+      }));
+      return { source: window.codeEditor.title, items, empty: "No procedures, functions or classes." };
+    }
+    if (target === "designer") {
+      const items = [];
+      for (const [index, object] of window.formDesigner.objects().entries()) {
+        items.push({
+          key: `object:${object.row}`, label: object.name, detail: object.class, depth: index ? 1 : 0,
+          icon: CONTROL_ICON[object.class.toLowerCase()] ?? "other-file",
+          run: () => window.formDesigner.selectRow(object.row),
+        });
+        for (const method of [...object.methods].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }))) {
+          items.push({
+            key: `method:${object.row}:${method}`, label: method, detail: "[User Procedure]", depth: index ? 2 : 1,
+            icon: "method-box", run: () => window.formDesigner.openMethodAt(object.row, method),
+          });
+        }
+      }
+      return { source: window.formDesigner.member?.name ?? "Form", items, empty: "This form has no objects." };
+    }
+    return { source: "", items: [], empty: "Open a program or form to list its procedures and methods." };
+  }
+
+  function renderDocumentView() {
+    documentFrame = 0;
+    if (!documentView.open) return;
+    const model = documentModel();
+    const signature = JSON.stringify([model.source, model.items.map(({ key, label, detail, depth, icon }) => [key, label, detail, depth, icon])]);
+    documentSource.textContent = model.source;
+    documentSource.title = model.source;
+    status(documentStatus, model.items.length ? `${model.items.length} items` : model.empty);
+    if (signature === documentSignature) return;
+    documentSignature = signature;
+    documentItems = model.items;
+    // Replacing nodes only when the outline changes keeps a click target stable between pointerdown and click.
+    documentList.replaceChildren(...model.items.map((item, index) => {
+      const option = element("div", "", "dv-item");
+      option.id = `document-item-${index}`;
+      option.dataset.index = index;
+      option.dataset.key = item.key;
+      option.setAttribute("role", "option");
+      option.setAttribute("aria-selected", String(item.key === documentCurrent));
+      option.setAttribute("aria-label", `${item.label} ${item.detail}`);
+      option.style.setProperty("--depth", item.depth);
+      option.classList.toggle("dv-user", item.detail === "[User Procedure]");
+      option.append(icon(item.icon), element("span", item.label, "dv-name"), element("span", item.detail, "dv-detail"));
+      return option;
+    }));
+    markDocumentItem(documentCurrent, false);
+  }
+
+  function scheduleDocumentView() {
+    if (documentView.open && !documentFrame) documentFrame = requestAnimationFrame(renderDocumentView);
+  }
+
+  function markDocumentItem(key, scroll = true) {
+    documentCurrent = key;
+    let current = null;
+    for (const option of documentList.children) {
+      const on = option.dataset.key === key;
+      option.setAttribute("aria-selected", String(on));
+      if (on) current = option;
+    }
+    if (current) documentList.setAttribute("aria-activedescendant", current.id);
+    else documentList.removeAttribute("aria-activedescendant");
+    if (scroll) current?.scrollIntoView({ block: "nearest" });
+  }
+
+  function runDocumentItem(option) {
+    const item = documentItems[Number(option?.dataset.index)];
+    if (!item) return;
+    markDocumentItem(item.key);
+    item.run();
+  }
+
+  function showDocumentView() {
+    documentSignature = "";
+    mdi().open(documentView, false);
+    renderDocumentView();
+    documentList.focus({ preventScroll: true });
+  }
+
+  function hideDocumentView() {
+    documentView.close();
+  }
+
+  documentList.addEventListener("click", (event) => runDocumentItem(event.target.closest("[role='option']")));
+  documentList.addEventListener("keydown", (event) => {
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
+    const options = Array.from(documentList.children);
+    const index = options.findIndex((option) => option.dataset.key === documentCurrent);
+    const step = { ArrowDown: 1, ArrowUp: -1, PageDown: 8, PageUp: -8 }[event.key];
+    let next = null;
+    if (step) next = Math.max(0, Math.min(options.length - 1, index + step));
+    else if (event.key === "Home") next = 0;
+    else if (event.key === "End") next = options.length - 1;
+    else if (event.key === "Enter") {
+      event.preventDefault();
+      runDocumentItem(options[index]);
+      return;
+    } else return;
+    event.preventDefault();
+    if (options[next]) markDocumentItem(options[next].dataset.key);
+  });
+  $("document-view-close").addEventListener("click", hideDocumentView);
+  document.addEventListener("heritage-document-change", scheduleDocumentView);
+  document.addEventListener("mdi-activate", scheduleDocumentView);
+
   // Window and document commands -------------------------------------------------------
   function closeWindow(win) {
     switch (win?.id) {
@@ -1230,6 +1462,7 @@
       case "designer-properties": window.formDesigner.hideProperties(); break;
       case "command-window": hideCommand(); break;
       case "data-session": hideDataSession(); break;
+      case "document-view": hideDocumentView(); break;
       case "project-manager": closeProject(); break;
       default: win?.close();
     }
@@ -1288,6 +1521,13 @@
     "project-include"() { showMemberEditor("include"); },
     "project-exclude"() { showMemberEditor("exclude"); },
     "project-plan": showBuildPlan,
+    "project-new": showNewMember,
+    "document-view": showDocumentView,
+    "layout-toolbar"() { mdi().toggleToolbar("layout-tools"); },
+    "tab-order"() { window.formDesigner.tabOrder(); },
+    "designer-delete"() { window.formDesigner.deleteSelected(); },
+    ...Object.fromEntries(["align-left", "align-right", "align-top", "align-bottom", "center-horizontal",
+      "center-vertical", "same-width", "same-height"].map((action) => [action, () => window.formDesigner.layout(action)])),
     open: showOpen,
     close: closeActive,
     "close-all": closeAll,
@@ -1360,6 +1600,12 @@
         dataSessionOpen: dataSession.open,
         propertiesOpen: propertiesWindow.open,
         formControls: Boolean(mdi()?.toolbarVisible("form-controls")),
+        layoutToolbar: Boolean(mdi()?.toolbarVisible("layout-tools")),
+        documentViewOpen: documentView.open,
+        designerIdle: window.formDesigner.open && !window.formDesigner.busy,
+        designerControls: window.formDesigner.open && !window.formDesigner.busy && window.formDesigner.controlCount > 0,
+        designerSelection: window.formDesigner.open && !window.formDesigner.busy && window.formDesigner.selectionCount > 0,
+        designerMultiple: window.formDesigner.open && !window.formDesigner.busy && window.formDesigner.selectionCount > 1,
       };
     },
     activate(name) {

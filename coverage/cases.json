@@ -1,6 +1,137 @@
 {
   "cases": [
     {
+      "id": "heritage-ir-v1-round-trip",
+      "packet": "BUILD-02",
+      "title": "Lower PRG to versioned Heritage IR",
+      "status": "partial",
+      "evidence_class": "implemented-unverified",
+      "topics": [
+        "_5wn12pcx6"
+      ],
+      "expected": "Compile identical inputs to identical bytes. Load and execute the instructions with the shared runtime, and reject unknown versions and incomplete frames.",
+      "evidence": "Rust IR unit tests with independently authored routines, class methods and expressions."
+    },
+    {
+      "id": "heritage-native-bundle-isolated-startup",
+      "packet": "BUILD-03",
+      "title": "Run a Heritage Native Build from an isolated directory",
+      "status": "partial",
+      "evidence_class": "implemented-unverified",
+      "topics": [
+        "_5wn12pctr",
+        "_5wn12p8i9"
+      ],
+      "expected": "Build an included PRG Main with another PRG and DBF/FPT, and a PRG Main with an SCX/SCT. Run both with the source directories removed and compare output with source runs.",
+      "evidence": "CLI tests run the bundle command and the packaged Unix launcher using synthetic projects."
+    },
+    {
+      "id": "prg-dbf-fpt-write-and-pack",
+      "packet": "DATA-02",
+      "title": "Write and reopen a free DBF/FPT pair",
+      "status": "partial",
+      "evidence_class": "implemented-unverified",
+      "topics": [
+        "_5wn12pd5b",
+        "_5wn12pco4",
+        "_5wn12pei1",
+        "_5wn12pdc5",
+        "_5wn12pecn",
+        "_5wn12pe7r"
+      ],
+      "expected": "Create VFP Character, Numeric, Logical, Date and Memo fields, append and replace records, mark and recall deletions, and pack. Verify that a failed replacement leaves both files intact.",
+      "evidence": "CLI test with independently authored PRG and on-disk format checks."
+    },
+    {
+      "id": "prg-idx-and-cdx-order",
+      "packet": "DATA-03",
+      "title": "Build IDX and compound CDX indexes and seek",
+      "status": "partial",
+      "evidence_class": "implemented-unverified",
+      "topics": [
+        "_5wn12pdrt",
+        "_5wn12pfe3",
+        "_5wn12penl",
+        "_5wn12pqpm",
+        "_5wn12pc02",
+        "_5wn12pbyu"
+      ],
+      "expected": "Create a standalone index and multiple structural tags. Select an order, seek and skip, and preserve key order and physical record positions across replacement, deletion, pack and reopen.",
+      "evidence": "Rust page-layout tests and CLI integration with synthetic tables."
+    },
+    {
+      "id": "prg-select-materializes-live-cursor",
+      "packet": "SQL-02",
+      "title": "Select into a live work area",
+      "status": "partial",
+      "evidence_class": "implemented-unverified",
+      "topics": [
+        "_5wn12penw",
+        "_5wn12peru",
+        "_5wn12per7"
+      ],
+      "expected": "Run a query with filtering, grouping, HAVING and ordering. Select the result cursor, navigate it, read projected and null fields, and use it as the source of a subsequent query.",
+      "evidence": "CLI test with synthetic DBF data and named in-session cursors."
+    },
+    {
+      "id": "sql-engine-behavior-profile",
+      "packet": "SQL-03",
+      "title": "Apply session engine behavior to SELECT",
+      "status": "partial",
+      "evidence_class": "implemented-unverified",
+      "topics": [
+        "_5wn12pf3i",
+        "_5wn12peqj",
+        "_5wn12pep5"
+      ],
+      "expected": "Allow legacy ungrouped projections in mode 70, include cutoff ties in modes 70 and 80, and materialize empty ungrouped aggregates only in mode 90.",
+      "evidence": "CLI test with synthetic groups, ties and empty aggregates."
+    },
+    {
+      "id": "prg-preprocessor-and-dynamic-expression",
+      "packet": "PRG-04",
+      "title": "Expand active directives and resolve live macros",
+      "status": "partial",
+      "evidence_class": "implemented-unverified",
+      "topics": [
+        "_5wn12pbvo",
+        "_5wn12pqgk",
+        "_5wn12ptx3",
+        "_5wn12ptxr",
+        "_5wn12pty3"
+      ],
+      "expected": "Read a scoped include, expand case-insensitive definitions and conditionals, and evaluate command and expression macros in the current scope. Reject recursive expansion.",
+      "evidence": "CLI test with an independently authored PRG and header."
+    },
+    {
+      "id": "ide-designer-control-records-and-tab-order",
+      "packet": "IDE-01",
+      "title": "Add and delete direct controls and persist tab order",
+      "status": "partial",
+      "evidence_class": "implemented-unverified",
+      "topics": [
+        "_5wn12py3r",
+        "_5wn12p47a",
+        "_5wn12pm1l"
+      ],
+      "expected": "Append controls with distinct names and return the selected physical row. Save explicit TabIndex values, reject duplicate rows and top-level form deletion, and reopen the updated pair.",
+      "evidence": "Loopback HTTP test and SCX/SCT format assertions."
+    },
+    {
+      "id": "ide-starter-project-members",
+      "packet": "PJX-02",
+      "title": "Create starter files and register native PJX types",
+      "status": "partial",
+      "evidence_class": "implemented-unverified",
+      "topics": [
+        "_5wn12p3lp",
+        "_5wn12p8hy",
+        "_5wn12pgog"
+      ],
+      "expected": "Create PRG, SCX/SCT, DBF, QPR and text members, return the updated project, and reject unsafe or existing paths.",
+      "evidence": "Loopback HTTP test with synthetic starter assets and on-disk project assertions."
+    },
+    {
       "id": "prg-classes-and-vcx-instances",
       "packet": "OBJ-01",
       "title": "Create PRG and VCX objects with reference identity",

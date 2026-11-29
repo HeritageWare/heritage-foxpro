@@ -222,7 +222,7 @@
   });
   document.getElementById("reset-toolbars").addEventListener("click", () => {
     for (const choice of choices) {
-      choice.checked = true;
+      choice.checked = !choice.hasAttribute("data-default-hidden");
       dock(document.getElementById(choice.dataset.toolbarId), topDock);
     }
     sync();
@@ -242,6 +242,7 @@
     "code-editor": (s) => ({ x: 88, y: 32, w: Math.min(720, s.w - 112), h: Math.min(460, s.h - 48) }),
     "browse-window": (s) => ({ x: 120, y: 72, w: Math.min(620, s.w - 144), h: Math.min(320, s.h - 96) }),
     "data-session": (s) => ({ x: Math.max(8, s.w - 372), y: Math.max(8, Math.min(190, s.h - 268)), w: 360, h: 260 }),
+    "document-view": (s) => ({ x: Math.max(8, s.w - 268), y: 8, w: 260, h: Math.min(380, s.h - 16) }),
   };
 
   function defaultBounds(win) {
@@ -463,7 +464,7 @@
         place(win);
         activate(win);
       } else {
-        win.classList.remove("is-minimized");
+        win.classList.remove("is-minimized", "is-collapsed", "is-docked-strip");
         if (active === win) {
           const remaining = openWindows();
           markActive(remaining.at(-1) ?? null);
@@ -505,8 +506,9 @@
       }
     }
     const hiddenToolbars = choices.filter((choice) => !choice.checked).map((choice) => choice.dataset.toolbarId);
+    const shownToolbars = choices.filter((choice) => choice.checked).map((choice) => choice.dataset.toolbarId);
     const payload = JSON.stringify({
-      version: 1, panels, hiddenToolbars, propertiesHidden, windows: geometry,
+      version: 1, panels, hiddenToolbars, shownToolbars, propertiesHidden, windows: geometry,
       largeButtons: largeButtons.checked, tooltips: showTips.checked,
     });
     try {
@@ -531,7 +533,11 @@
     }
     if (saved?.version !== 1) return;
     for (const choice of choices) {
-      choice.checked = !Array.isArray(saved.hiddenToolbars) || !saved.hiddenToolbars.includes(choice.dataset.toolbarId);
+      const id = choice.dataset.toolbarId;
+      // Toolbars hidden by default (Layout) stay hidden unless a saved layout explicitly shows them.
+      choice.checked = choice.hasAttribute("data-default-hidden")
+        ? Array.isArray(saved.shownToolbars) && saved.shownToolbars.includes(id)
+        : !Array.isArray(saved.hiddenToolbars) || !saved.hiddenToolbars.includes(id);
     }
     propertiesHidden = saved.propertiesHidden === true;
     largeButtons.checked = saved.largeButtons === true;
@@ -581,10 +587,24 @@
     toolbarVisible(id) { return !document.getElementById(id)?.hidden; },
     get propertiesHidden() { return propertiesHidden; },
     set propertiesHidden(value) { propertiesHidden = Boolean(value); saveLayout(); },
+    // VFP 9 Project Manager collapse: the window folds to its tab strip, docked under the toolbars.
+    setCollapsed(win, folded) {
+      if (win.classList.contains("is-collapsed") === folded) return folded;
+      if (folded) {
+        if (win.classList.contains("is-minimized")) toggleMinimized(win);
+        win.classList.remove("is-maximized");
+        remember(win);
+        restoreBounds.set(win, geometry[win.id] ?? defaultBounds(win));
+        win.classList.add("is-collapsed", "is-docked-strip");
+      } else {
+        win.classList.remove("is-collapsed", "is-docked-strip");
+        applyBounds(win, restoreBounds.get(win) ?? geometry[win.id] ?? defaultBounds(win));
+      }
+      activate(win);
+      return folded;
+    },
     toggleCollapsed(win) {
-      win.classList.toggle("is-collapsed");
-      clampWindow(win);
-      return win.classList.contains("is-collapsed");
+      return this.setCollapsed(win, !win.classList.contains("is-collapsed"));
     },
   };
 })();

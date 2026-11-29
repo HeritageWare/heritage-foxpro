@@ -717,6 +717,67 @@ li[aria-selected="true"] > .tree-row .tree-label { background: var(--btn-face); 
 .props-methods [aria-selected="true"] .prop-name { background: var(--highlight); color: var(--highlight-text); }
 .props-methods:empty::after { display: block; padding: 2px 4px; color: var(--gray-text); content: "No methods"; }
 
+/* Project Manager collapsed: VFP 9 folds the window to its tab strip, docked under the toolbars. */
+.mdi-window.is-docked-strip {
+  top: 0 !important;
+  right: 0;
+  left: 0 !important;
+  width: auto !important;
+  min-width: 0;
+  padding: 0;
+  border-width: 0 0 1px;
+  border-color: var(--btn-dk-shadow);
+  box-shadow: inset 0 1px var(--btn-highlight);
+}
+.mdi-window.is-docked-strip > .mdi-titlebar { display: none; }
+.mdi-window.is-docked-strip .pm-body { margin: 0; padding: 2px 4px 0; }
+.mdi-window.is-docked-strip .pm-tabstrip { align-items: center; }
+.mdi-window.is-docked-strip .win-tabs { border-bottom: 0; }
+
+/* Form Designer: a Form Controls tool arms placement on the canvas. */
+.designer-surface.is-placing .designer-hit-area { cursor: crosshair; }
+
+/* Document View (Tools menu): outline of the active program or form. */
+.dv-body { gap: 3px; padding: 3px; }
+.dv-source {
+  flex: none;
+  min-height: 18px;
+  padding: 1px 4px;
+  overflow: hidden;
+  font-weight: bold;
+  line-height: 16px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  box-shadow: var(--thin-sunken);
+}
+.dv-source:empty { display: none; }
+.dv-list {
+  flex: 1;
+  min-height: 0;
+  padding: 2px;
+  overflow: auto;
+  background: var(--window);
+  box-shadow: var(--sunken);
+  outline: 0;
+}
+.dv-list:focus-visible { outline: 1px dotted #000; outline-offset: -3px; }
+.dv-item {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px;
+  height: 18px;
+  padding: 0 4px 0 calc(2px + var(--depth, 0) * 14px);
+  white-space: nowrap;
+  user-select: none;
+}
+.dv-name { overflow: hidden; text-overflow: ellipsis; }
+.dv-detail { color: var(--gray-text); font-variant-numeric: tabular-nums; }
+.dv-user .dv-name { font-weight: bold; }
+.dv-item[aria-selected="true"] { background: var(--highlight); color: var(--highlight-text); }
+.dv-item[aria-selected="true"] .dv-detail { color: inherit; }
+.dv-status { flex: none; padding: 0 2px; color: var(--gray-text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
 /* Data Session window */
 .ds-body { gap: 6px; padding: 6px 6px 4px; background: var(--btn-face); }
 .ds-session { display: flex; flex: none; align-items: center; gap: 6px; }
@@ -954,6 +1015,12 @@ li[aria-selected="true"] > .tree-row .tree-label { background: var(--btn-face); 
 .toolbar-settings-body { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; }
 .toolbar-options { grid-column: 1 / -1; display: flex; gap: 16px; }
 .about-body { flex-direction: row; align-items: center; gap: 12px; }
+.tab-order-body { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; }
+.tab-order-main { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.tab-order-main .win-list { width: 100%; min-height: 176px; font-variant-numeric: tabular-nums; }
+.tab-order-body .dialog-actions-column { padding-top: 17px; }
+.tab-order-body .dialog-actions-column > :nth-child(3) { margin-top: 12px; }
+.tab-order-note { grid-column: 1 / -1; }
 #open-project { width: 100%; }
 .error { color: var(--error-text); overflow-wrap: anywhere; white-space: pre-wrap; }
 
@@ -1550,6 +1617,50 @@ li[aria-selected="true"] > .tree-row .tree-label { background: var(--btn-face); 
 :root[data-theme="modern"] .ds-deleted input { accent-color: var(--accent); }
 :root[data-theme="modern"] .ds-details { gap: 4px; padding-top: 8px; box-shadow: inset 0 1px var(--hairline); }
 :root[data-theme="modern"] .ds-details .sunken-field:last-child { color: var(--text-2); }
+
+/* Project Manager collapsed into a docked tab strip */
+:root[data-theme="modern"] .mdi-window.is-docked-strip {
+  border-width: 0 0 1px;
+  border-color: var(--hairline);
+  border-radius: 0;
+  background: var(--chrome);
+  box-shadow: 0 4px 12px rgba(21, 36, 58, 0.08);
+}
+:root[data-theme="modern"] .mdi-window.is-docked-strip .pm-body { padding: 4px 10px; }
+
+/* Document View */
+:root[data-theme="modern"] .dv-body { gap: 6px; padding: 6px; }
+:root[data-theme="modern"] .dv-source {
+  padding: 0 2px;
+  color: var(--text-2);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  box-shadow: none;
+}
+:root[data-theme="modern"] .dv-list { padding: 4px; border-radius: 6px; box-shadow: var(--field-ring); }
+:root[data-theme="modern"] .dv-list:focus-visible { outline: 0; box-shadow: var(--field-ring), var(--focus-ring); }
+:root[data-theme="modern"] .dv-item {
+  gap: 6px;
+  height: 22px;
+  padding: 0 8px 0 calc(6px + var(--depth, 0) * 16px);
+  border-radius: 4px;
+  transition: background-color 0.08s;
+}
+:root[data-theme="modern"] .dv-item:hover { background: var(--hover); }
+:root[data-theme="modern"] .dv-detail { color: var(--text-3); font-size: 11px; }
+:root[data-theme="modern"] .dv-user .dv-name { font-weight: 600; }
+:root[data-theme="modern"] .dv-user .dv-detail { color: var(--accent-strong); }
+:root[data-theme="modern"] .dv-item[aria-selected="true"] { background: #e4e8ee; color: var(--text); }
+:root[data-theme="modern"] .dv-list:focus-within .dv-item[aria-selected="true"] { background: var(--accent); color: #ffffff; }
+:root[data-theme="modern"] .dv-list:focus-within .dv-item[aria-selected="true"] .dv-detail { color: rgba(255, 255, 255, 0.82); }
+:root[data-theme="modern"] .dv-status { color: var(--text-3); font-size: 11px; }
+
+/* Tab Order dialog */
+:root[data-theme="modern"] .tab-order-main .win-list { min-height: 196px; }
+:root[data-theme="modern"] .tab-order-caption { color: var(--text-2); }
+:root[data-theme="modern"] .tab-order-body .dialog-actions-column { padding-top: 20px; }
 
 /* Code Editor: color-only styling in Modern theme (metrics and syntax transparency stay invariant). */
 :root[data-theme="modern"] .code-area { padding: 0; background: var(--surface); box-shadow: none; }

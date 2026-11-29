@@ -415,6 +415,97 @@ pub fn update_properties(
     Ok((scx, sct))
 }
 
+/// Create a starter SCX/SCT pair with a single top-level form.
+pub fn starter() -> Result<(Vec<u8>, Vec<u8>), String> {
+    let mut fields = vec![
+        ("PLATFORM", b'C', 8, 0),
+        ("UNIQUEID", b'C', 10, 0),
+        ("TIMESTAMP", b'N', 10, 0),
+    ];
+    fields.extend(
+        [
+            "CLASS",
+            "CLASSLOC",
+            "BASECLASS",
+            "OBJNAME",
+            "PARENT",
+            "PROPERTIES",
+            "PROTECTED",
+            "METHODS",
+            "OBJCODE",
+            "OLE",
+            "OLE2",
+            "RESERVED1",
+            "RESERVED2",
+            "RESERVED3",
+            "RESERVED4",
+            "RESERVED5",
+            "RESERVED6",
+            "RESERVED7",
+            "RESERVED8",
+            "USER",
+        ]
+        .map(|name| (name, b'M', 4, 0)),
+    );
+    let (table, memo) = dbf::create(&fields)?;
+    let mut editor = dbf::Editor::new(table)?;
+    editor.append_blank()?;
+    editor.set(0, "PLATFORM", b"COMMENT", false)?;
+    editor.set(0, "UNIQUEID", b"Screen", false)?;
+    append_object(
+        editor.finish(),
+        memo.expect("memo fields"),
+        "form",
+        "Form1",
+        "",
+        "Width = 375\r\nHeight = 250\r\nCaption = \"Form1\"\r\n",
+    )
+    .map(|(table, memo, _)| (table, memo))
+}
+
+/// Append a native form control, retaining all existing physical record numbers.
+pub fn append_object(
+    table: Vec<u8>,
+    mut memo: Vec<u8>,
+    class: &str,
+    name: &str,
+    parent: &str,
+    properties: &str,
+) -> Result<(Vec<u8>, Vec<u8>, usize), String> {
+    editable_layout(&table)?;
+    let mut editor = dbf::Editor::new(table)?;
+    let row = editor.append_blank()?;
+    editor.set(row, "PLATFORM", b"WINDOWS", false)?;
+    if let Ok(field) = editor.field("UNIQUEID") {
+        let id = format!("HW{row:08X}");
+        if id.len() <= field.width {
+            editor.set(row, "UNIQUEID", id.as_bytes(), false)?;
+        }
+    }
+    for (field, value) in [
+        ("CLASS", class),
+        ("BASECLASS", class),
+        ("OBJNAME", name),
+        ("PARENT", parent),
+        ("PROPERTIES", properties),
+    ] {
+        if !value.is_empty() {
+            let bytes = encode_windows_1252(value).ok_or("Form text requires Windows-1252.")?;
+            let block = super::memo::append(&mut memo, &bytes, 32 * 1024 * 1024)?;
+            editor.set(row, field, &block.to_le_bytes(), false)?;
+        }
+    }
+    Ok((editor.finish(), memo, row))
+}
+
+/// Mark an SCX record deleted while keeping other row numbers stable.
+pub fn delete_object(table: Vec<u8>, row: usize) -> Result<Vec<u8>, String> {
+    editable_layout(&table)?;
+    let mut editor = dbf::Editor::new(table)?;
+    editor.mark(row, true)?;
+    Ok(editor.finish())
+}
+
 fn editable_layout(table: &[u8]) -> Result<Table<'_>, String> {
     let layout = Table::parse(table).map_err(|error| error.to_string())?;
     if (layout.code_page_mark != 0 && layout.code_page() != Some(1252))
@@ -485,6 +576,10 @@ fn property_value(key: &str, value: &str, object: &Object) -> Result<String, Str
                 return Err(format!("{key} must be between {min} and 16384."));
             }
             Ok(n.to_string())
+        }
+        "tabindex" => {
+            let index: u16 = value.parse().map_err(|_| "Enter a valid tab index.")?;
+            Ok(index.to_string())
         }
         "caption"
             if ["form", "label", "commandbutton", "checkbox"]

@@ -1,16 +1,21 @@
 //! Execute a PRG with the bounded project host used by the IDE.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::error::Error;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
 
 use super::source_editor::decode_source;
-use heritage_foxpro::{data_session::DataSession, prg};
+use heritage_foxpro::{
+    data_session::DataSession,
+    prg::{self, ir::HeritageIrV1},
+};
 
 use super::paths::{MAX_DBF_BYTES, has_extension, read_input, resolve, sidecar};
 
@@ -89,8 +94,7 @@ impl FormExecution {
         self.output.bytes.clear();
         self.output.truncated = false;
         if let Some(project) = &mut self.project {
-            project.invocations_left = MAX_INVOCATIONS;
-            project.source_bytes_left = MAX_SOURCE_BYTES;
+            project.reset_budget();
         }
     }
 
@@ -120,8 +124,106 @@ pub(crate) fn run(
     directory: &Path,
     path: PathBuf,
     output: &mut dyn Write,
-) -> Result<Option<LaunchedForms>, Box<dyn Error>> {
-    run_with_events(root, directory, path, output, None, DataSession::default())
+) -> Result<(), Box<dyn Error>> {
+    run_headless(root, directory, path, false, &[], output)
+}
+
+pub(crate) fn run_headless(
+    root: &Path,
+    directory: &Path,
+    path: PathBuf,
+    compiled: bool,
+    members: &[PathBuf],
+    output: &mut dyn Write,
+) -> Result<(), Box<dyn Error>> {
+    let shared = Rc::new(RefCell::new(EventOutput::default()));
+    let mut writer = SharedOutput(Rc::clone(&shared));
+    let event_writer = Rc::clone(&shared);
+    let event_root = root.to_owned();
+    let event_members = members.to_vec();
+    let mut startup = ProjectProgram::new(root, directory);
+    startup.compiled = compiled;
+    startup.pump = Some(Box::new(move |paths, execution, _modal| {
+        open_headless_forms(
+            &event_root,
+            &event_members,
+            paths,
+            execution,
+            &mut SharedOutput(Rc::clone(&event_writer)),
+        )
+        .map_err(|error| error.to_string())
+    }));
+    let result = (|| -> Result<(), Box<dyn Error>> {
+        let (paths, procedural) = if has_extension(&path, "scx") {
+            (
+                vec![path],
+                prg::ProceduralState::with_data_session(startup.data.clone()),
+            )
+        } else {
+            let procedural = startup.run(path, &mut writer)?;
+            (std::mem::take(&mut startup.forms), procedural)
+        };
+        open_headless_forms(
+            root,
+            members,
+            paths,
+            startup.form_execution(procedural),
+            &mut writer,
+        )?;
+        Ok(())
+    })();
+    let shared = shared.borrow();
+    output.write_all(&shared.bytes)?;
+    if shared.truncated {
+        return Err("Command output limit reached.".into());
+    }
+    result
+}
+
+struct SharedOutput(Rc<RefCell<EventOutput>>);
+
+impl Write for SharedOutput {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        // PRG execution bounds its output independently.
+        const LIMIT: usize = 16 * 1024 * 1024;
+        let mut sink = self.0.borrow_mut();
+        let take = (LIMIT - sink.bytes.len()).min(bytes.len());
+        sink.bytes.extend_from_slice(&bytes[..take]);
+        sink.truncated |= take != bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn open_headless_forms(
+    root: &Path,
+    members: &[PathBuf],
+    paths: Vec<PathBuf>,
+    execution: FormExecution,
+    output: &mut dyn Write,
+) -> Result<prg::ProceduralState, Box<dyn Error>> {
+    let execution = Rc::new(RefCell::new(execution));
+    let members: Vec<_> = members.iter().map(PathBuf::as_path).collect();
+    let mut paths = std::collections::VecDeque::from(paths);
+    let mut slots = MAX_ACTIVE_FORMS;
+    while let Some(path) = paths.pop_front() {
+        slots = slots
+            .checked_sub(1)
+            .ok_or("Project supports up to 16 startup forms.")?;
+        execution.borrow_mut().set_available_forms(slots);
+        let source = super::forms::project_source(root, &path, true, &members)?;
+        let prepared = super::forms::load(source, true)?;
+        let form = crate::form_engine::runtime::Session::open(prepared, Rc::clone(&execution))?;
+        output.write_all(form.output().as_bytes())?;
+        paths.extend(execution.borrow_mut().take_forms());
+    }
+    Ok(Rc::into_inner(execution)
+        .expect("headless forms have closed")
+        .into_inner()
+        .into_procedural())
 }
 
 pub(crate) fn run_with_events(
@@ -187,6 +289,20 @@ impl prg::ProjectHost for CommandTables {
         self.0.read_table_from(operand, "")
     }
 
+    fn read_include(&mut self, name: &str, source: &str) -> Result<prg::ProjectSource, String> {
+        self.0.read_include(name, source)
+    }
+
+    fn data_path(
+        &mut self,
+        name: &str,
+        extension: &str,
+        source: &str,
+        create: bool,
+    ) -> Result<Option<PathBuf>, String> {
+        self.0.data_path(name, extension, source, create)
+    }
+
     fn read_class_library(
         &mut self,
         operand: &str,
@@ -204,7 +320,7 @@ impl prg::ProjectHost for CommandTables {
     }
 }
 
-struct ProjectProgram {
+pub(super) struct ProjectProgram {
     root: PathBuf,
     directory: PathBuf,
     stack: Vec<PathBuf>,
@@ -218,11 +334,12 @@ struct ProjectProgram {
     pumped: bool,
     keep_modal_group: bool,
     interactive: bool,
+    compiled: bool,
     data: DataSession,
 }
 
 impl ProjectProgram {
-    fn new(root: &Path, directory: &Path) -> Self {
+    pub(super) fn new(root: &Path, directory: &Path) -> Self {
         Self {
             root: root.to_owned(),
             directory: directory.to_owned(),
@@ -237,13 +354,25 @@ impl ProjectProgram {
             pumped: false,
             keep_modal_group: false,
             interactive: false,
+            compiled: false,
             data: DataSession::default(),
         }
+    }
+
+    fn reset_budget(&mut self) {
+        self.invocations_left = MAX_INVOCATIONS;
+        self.source_bytes_left = if self.compiled {
+            4 * super::bundle::MAX_IR_BYTES
+        } else {
+            MAX_SOURCE_BYTES
+        };
     }
 
     fn form_execution(&self, procedural: prg::ProceduralState) -> FormExecution {
         let mut project = Self::new(&self.root, &self.directory);
         project.interactive = true;
+        project.compiled = self.compiled;
+        project.reset_budget();
         project.clear = self.clear.clone();
         project.data = self.data.clone();
         FormExecution {
@@ -258,33 +387,57 @@ impl ProjectProgram {
         path: PathBuf,
         output: &mut dyn Write,
     ) -> Result<prg::ProceduralState, Box<dyn Error>> {
-        let entry = self.open(path)?;
         let data = self.data.clone();
-        let result =
+        let result = if self.compiled {
+            let (name, ir) = self.open_compiled(path)?;
+            prg::run_compiled_startup(&ir, &name, self, output, data)
+                .map_err(|error| error.with_program(name))
+        } else {
+            let entry = self.open(path)?;
             prg::run_project_startup_in_session(&entry.source, &entry.name, self, output, data)
-                .map_err(|error| error.with_program(entry.name));
+                .map_err(|error| error.with_program(entry.name))
+        };
         self.stack.pop();
         Ok(result?)
     }
 
     fn open(&mut self, path: PathBuf) -> Result<prg::ProjectSource, Box<dyn Error>> {
-        if self.stack.len() == 8 || self.stack.contains(&path) {
+        let (name, source) = self.open_input(&path, MAX_PRG_BYTES)?;
+        let source = decode_source(&source)?;
+        self.stack.push(path);
+        Ok(prg::ProjectSource { name, source })
+    }
+
+    fn open_compiled(&mut self, path: PathBuf) -> Result<(String, HeritageIrV1), Box<dyn Error>> {
+        let (name, bytes) = self.open_input(&path, super::bundle::MAX_IR_BYTES)?;
+        let name = name
+            .strip_suffix(".hwir")
+            .ok_or("Invalid compiled module name.")?;
+        let ir = HeritageIrV1::from_bytes(&bytes)?;
+        self.stack.push(path);
+        Ok((name.to_owned(), ir))
+    }
+
+    fn open_input(
+        &mut self,
+        path: &Path,
+        max_bytes: usize,
+    ) -> Result<(String, Vec<u8>), Box<dyn Error>> {
+        if self.stack.len() == 8 || self.stack.iter().any(|entry| entry == path) {
             return Err("Recursive project program or call depth limit reached.".into());
         }
         self.invocations_left = self
             .invocations_left
             .checked_sub(1)
             .ok_or("Project program invocation limit reached.")?;
-        let source = read_input(&path, self.source_bytes_left.min(MAX_PRG_BYTES))?;
+        let source = read_input(path, self.source_bytes_left.min(max_bytes))?;
         let name = path
             .strip_prefix(&self.root)
             .unwrap_or_else(|_| Path::new(path.file_name().unwrap_or_default()))
             .to_string_lossy()
             .into_owned();
-        let text = decode_source(&source)?;
         self.source_bytes_left -= source.len();
-        self.stack.push(path);
-        Ok(prg::ProjectSource { name, source: text })
+        Ok((name, source))
     }
 
     fn resolve(&self, operand: &str, extension: &str) -> Result<PathBuf, String> {
@@ -307,6 +460,9 @@ impl ProjectProgram {
             file.push_str(extension);
         } else if !has_extension(Path::new(name), extension) {
             return Err(format!("Expected a .{extension} project file."));
+        }
+        if self.compiled && extension == "prg" {
+            file.push_str(".hwir");
         }
         let caller = self
             .stack
@@ -429,8 +585,67 @@ impl prg::ProjectHost for ProjectProgram {
             .map_err(|error| prg::Error::host(line, error.to_string()))
     }
 
+    fn enter_compiled_program_from(
+        &mut self,
+        target: &str,
+        source: &str,
+        line: usize,
+    ) -> Result<Option<(String, HeritageIrV1)>, prg::Error> {
+        if !self.compiled {
+            return Ok(None);
+        }
+        let path = self
+            .resolve_from(target, "prg", source)
+            .map_err(|error| prg::Error::host(line, error))?;
+        self.open_compiled(path)
+            .map(Some)
+            .map_err(|error| prg::Error::host(line, error.to_string()))
+    }
+
     fn leave_program(&mut self) {
         self.stack.pop();
+    }
+
+    fn read_include(&mut self, name: &str, source: &str) -> Result<prg::ProjectSource, String> {
+        let caller = self.root.join(source);
+        let directory = caller
+            .parent()
+            .filter(|_| !source.is_empty())
+            .unwrap_or(&self.directory);
+        let path = resolve(&self.root, directory, name)
+            .or_else(|| resolve(&self.root, &self.directory, name))
+            .filter(|path| path.is_file())
+            .ok_or("Include file was not found in the workspace.")?;
+        let bytes = read_input(&path, MAX_PRG_BYTES).map_err(|error| error.to_string())?;
+        let source = decode_source(&bytes).map_err(|error| error.to_string())?;
+        let name = path
+            .strip_prefix(&self.root)
+            .map_err(|error| error.to_string())?
+            .to_string_lossy()
+            .into_owned();
+        Ok(prg::ProjectSource { name, source })
+    }
+
+    fn data_path(
+        &mut self,
+        name: &str,
+        extension: &str,
+        source: &str,
+        create: bool,
+    ) -> Result<Option<PathBuf>, String> {
+        if !create {
+            return self.resolve_from(name, extension, source).map(Some);
+        }
+        let file = if Path::new(name).extension().is_none() {
+            format!("{name}.{extension}")
+        } else if has_extension(Path::new(name), extension) {
+            name.to_owned()
+        } else {
+            return Err(format!("Expected a .{extension} file."));
+        };
+        super::paths::new_path(&self.root, &self.directory, &file)
+            .map(Some)
+            .ok_or_else(|| "Data file must be inside the selected workspace.".into())
     }
 
     fn read_table_from(&mut self, operand: &str, source: &str) -> Result<Vec<u8>, String> {
@@ -472,6 +687,16 @@ impl prg::ProjectHost for ProjectProgram {
                 name,
                 table: read(&path, MAX_CLASS_FILE)?,
                 memo: read(&memo, MAX_CLASS_FILE)?,
+            })
+        } else if self.compiled {
+            let bytes = read(&path, super::bundle::MAX_IR_BYTES)?;
+            let ir = HeritageIrV1::from_bytes(&bytes).map_err(|error| error.to_string())?;
+            let name = name
+                .strip_suffix(".hwir")
+                .ok_or("Invalid compiled class library name.")?;
+            Ok(prg::ClassLibrary::Compiled {
+                name: name.to_owned(),
+                ir,
             })
         } else {
             let bytes = read(&path, MAX_PRG_BYTES)?;

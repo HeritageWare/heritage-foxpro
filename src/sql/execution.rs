@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::parser::*;
 use super::{Column, QueryTables, Relation, Value};
+use crate::data_session::EngineBehavior;
 
 const MAX_ROWS: usize = 1_000_000;
 const MAX_COLUMNS: usize = 4_096;
@@ -12,7 +13,11 @@ const MAX_WORK: usize = 128 * 1024 * 1024;
 const MAX_RESULT_TEXT: usize = 32 * 1024 * 1024;
 const DECIMAL_UNIT: i128 = 10_000;
 
-pub(super) fn execute(query: &Query, catalog: &QueryTables) -> Result<Relation, String> {
+pub(super) fn execute(
+    query: &Query,
+    catalog: &QueryTables,
+    behavior: EngineBehavior,
+) -> Result<Relation, String> {
     if let Some(top) = query.top {
         if !(1..=32_767).contains(&top) {
             return Err("SQL TOP must be between 1 and 32767".into());
@@ -28,7 +33,7 @@ pub(super) fn execute(query: &Query, catalog: &QueryTables) -> Result<Relation, 
         let predicate = bind_predicate(predicate, "WHERE", &mut |value| match value {
             Scalar::Column(column) => bind_source_column(&input.fields, column),
             Scalar::Literal(value) => Ok(bind_literal(value)),
-            Scalar::Sum(_) => Err("SQL WHERE does not permit aggregates".into()),
+            Scalar::Aggregate(_) => Err("SQL WHERE does not permit aggregates".into()),
         })?;
         let mut filtered = Vec::new();
         for row in input.rows {
@@ -59,7 +64,7 @@ pub(super) fn execute(query: &Query, catalog: &QueryTables) -> Result<Relation, 
     let group: HashSet<_> = group_keys.iter().copied().collect();
     let projected_sums = sums.len();
     let grouped = !group.is_empty() || !sums.is_empty();
-    if grouped {
+    if grouped && behavior != EngineBehavior::V70 {
         for item in &items {
             if let Item::Column(index) = item {
                 require_grouped(&input.fields, &group, *index)?;
@@ -68,7 +73,7 @@ pub(super) fn execute(query: &Query, catalog: &QueryTables) -> Result<Relation, 
     }
 
     let order = bind_order(&query.order_by, &input.fields, &columns, &items)?;
-    if grouped {
+    if grouped && behavior != EngineBehavior::V70 {
         for order in &order {
             if let OrderColumn::Source(index) = order.column {
                 require_grouped(&input.fields, &group, index)?;
@@ -84,7 +89,7 @@ pub(super) fn execute(query: &Query, catalog: &QueryTables) -> Result<Relation, 
                 return Err("SQL HAVING with an aggregate requires GROUP BY".into());
             }
             bind_predicate(predicate, "HAVING", &mut |value| match value {
-                Scalar::Sum(expr) => {
+                Scalar::Aggregate(expr) => {
                     if group.is_empty() {
                         return Err("SQL HAVING with an aggregate requires GROUP BY".into());
                     }
@@ -114,7 +119,10 @@ pub(super) fn execute(query: &Query, catalog: &QueryTables) -> Result<Relation, 
                     } else {
                         bind_source_column(&input.fields, column)?
                     };
-                    if grouped && let BoundScalar::Column(index) = value {
+                    if grouped
+                        && behavior != EngineBehavior::V70
+                        && let BoundScalar::Column(index) = value
+                    {
                         require_grouped(&input.fields, &group, index)?;
                     }
                     Ok((value, kind))
@@ -126,7 +134,11 @@ pub(super) fn execute(query: &Query, catalog: &QueryTables) -> Result<Relation, 
 
     let mut result = if grouped {
         let width = items.len() + group_keys.len() + sums.len() - projected_sums;
-        let groups = aggregate(&input.rows, &sums, width, &group_keys, &mut budget)?;
+        let groups = if input.rows.is_empty() && behavior != EngineBehavior::V90 {
+            Vec::new()
+        } else {
+            aggregate(&input.rows, &sums, width, &group_keys, &mut budget)?
+        };
         select_rows(
             groups
                 .into_iter()
@@ -153,8 +165,18 @@ pub(super) fn execute(query: &Query, catalog: &QueryTables) -> Result<Relation, 
         budget.sort(&result, order.len())?;
         result.sort_by(|left, right| compare_rows(left, right, &order));
     }
-    if let Some(top) = query.top {
-        result.truncate(top);
+    if let Some(top) = query.top
+        && result.len() > top
+    {
+        let end = if behavior == EngineBehavior::V90 {
+            top
+        } else {
+            top + result[top..]
+                .iter()
+                .take_while(|row| compare_rows(&result[top - 1], row, &order) == Ordering::Equal)
+                .count()
+        };
+        result.truncate(end);
     }
 
     let mut remaining_text = MAX_RESULT_TEXT;
@@ -578,12 +600,23 @@ enum Item {
 
 enum NumberPlan {
     Column(usize),
+    Count(Option<usize>),
     Multiply(Box<Self>, Box<Self>),
 }
 
 impl NumberPlan {
     fn bind(expr: &NumberExpr, fields: &[Field<'_>]) -> Result<(Self, bool, bool), String> {
         match expr {
+            NumberExpr::Count(column) => Ok((
+                Self::Count(
+                    column
+                        .as_ref()
+                        .map(|column| resolve(fields, column))
+                        .transpose()?,
+                ),
+                false,
+                false,
+            )),
             NumberExpr::Column(column) => {
                 let index = resolve(fields, column)?;
                 let field = &fields[index].column;
@@ -610,6 +643,13 @@ impl NumberPlan {
     fn evaluate(&self, row: &[&Value], budget: &mut Budget) -> Result<Option<i128>, String> {
         budget.spend(1)?;
         match self {
+            Self::Count(column) => Ok(Some(
+                if column.is_none_or(|index| !matches!(row[index], Value::Null)) {
+                    DECIMAL_UNIT
+                } else {
+                    0
+                },
+            )),
             Self::Column(index) => match row[*index] {
                 Value::Null => Ok(None),
                 Value::Currency(value) => Ok(Some(i128::from(*value))),
@@ -682,21 +722,26 @@ fn projections<'a>(
                     return Err("SQL wildcard has no matching fields".into());
                 }
             }
-            Projection::Sum(expr, alias) => {
+            Projection::Aggregate(expr, alias) => {
                 let (expr, currency, nullable) = NumberPlan::bind(expr, fields)?;
+                let count = matches!(expr, NumberPlan::Count(_));
                 items.push(Item::Sum(sums.len(), currency));
                 sums.push(expr);
                 if let Some(alias) = alias {
                     aliases.insert(alias.as_str(), columns.len());
                 }
                 columns.push(Column {
-                    name: alias
-                        .clone()
-                        .unwrap_or_else(|| format!("SUM_EXP_{}", columns.len() + 1)),
+                    name: alias.clone().unwrap_or_else(|| {
+                        format!(
+                            "{}_EXP_{}",
+                            if count { "COUNT" } else { "SUM" },
+                            columns.len() + 1
+                        )
+                    }),
                     kind: if currency { b'Y' } else { b'N' },
                     width: if currency { 8 } else { 20 },
-                    scale: 4,
-                    nullable: nullable || !explicit_group,
+                    scale: if count { 0 } else { 4 },
+                    nullable: !count && (nullable || !explicit_group),
                 });
             }
         }
@@ -775,12 +820,17 @@ fn aggregate(
 ) -> Result<Vec<Group>, String> {
     check_shape(0, width)?;
     let mut groups = Vec::new();
+    let initialize = || {
+        sums.iter()
+            .map(|plan| matches!(plan, NumberPlan::Count(_)).then_some(0))
+            .collect()
+    };
 
     // With no explicit GROUP BY, even an empty input has one aggregate row.
     if keys.is_empty() {
         groups.push(Group {
-            first: None,
-            sums: vec![None; sums.len()],
+            first: (!rows.is_empty()).then_some(0),
+            sums: initialize(),
         });
     }
     let mut indices = HashMap::new();
@@ -800,7 +850,7 @@ fn aggregate(
                     entry.insert(index);
                     groups.push(Group {
                         first: Some(i),
-                        sums: vec![None; sums.len()],
+                        sums: initialize(),
                     });
                     index
                 }
@@ -977,7 +1027,7 @@ mod tests {
         let right = text_table(&[Value::Null, Value::Text(b"A   ".to_vec())]);
         let catalog = QueryTables([("L".into(), (None, left)), ("R".into(), (None, right))].into());
         let query = parse("SELECT * FROM l FULL JOIN r ON r.k=l.k ORDER BY 1,2").unwrap();
-        let result = execute(&query, &catalog).unwrap();
+        let result = execute(&query, &catalog, EngineBehavior::V90).unwrap();
         assert_eq!(result.columns[0].name, "K_A");
         assert_eq!(result.columns[1].name, "K_B");
         assert_eq!(
@@ -1012,7 +1062,7 @@ mod tests {
         let catalog = QueryTables([("T".into(), (None, table))].into());
         let query = parse("SELECT TOP 1 k FROM t ORDER BY 1,id DESC").unwrap();
         assert_eq!(
-            execute(&query, &catalog).unwrap().rows,
+            execute(&query, &catalog, EngineBehavior::V90).unwrap().rows,
             [vec![Value::Text(b"A   ".to_vec())]]
         );
     }

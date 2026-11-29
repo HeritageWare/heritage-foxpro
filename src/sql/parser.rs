@@ -10,6 +10,7 @@ const MAX_NESTING: usize = 64;
 #[derive(Debug, Clone)]
 pub(super) struct Query {
     pub(super) top: Option<usize>,
+    pub(super) cursor: Option<String>,
     pub(super) select: Vec<Projection>,
     pub(super) from: Source,
     pub(super) predicate: Option<Predicate<Scalar>>,
@@ -32,7 +33,7 @@ pub(super) enum Predicate<Operand> {
 pub(super) enum Scalar {
     Column(ColumnRef),
     Literal(Value),
-    Sum(NumberExpr),
+    Aggregate(NumberExpr),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,7 +50,7 @@ pub(super) enum Comparison {
 pub(super) enum Projection {
     Column(ColumnRef, Option<String>),
     Wildcard(Option<String>),
-    Sum(NumberExpr, Option<String>),
+    Aggregate(NumberExpr, Option<String>),
 }
 
 #[derive(Debug, Clone)]
@@ -62,6 +63,7 @@ pub(super) struct ColumnRef {
 pub(super) enum NumberExpr {
     Column(ColumnRef),
     Multiply(Box<NumberExpr>, Box<NumberExpr>),
+    Count(Option<ColumnRef>),
 }
 
 #[derive(Debug, Clone)]
@@ -332,11 +334,18 @@ impl Parser<'_> {
         } else {
             Vec::new()
         };
+        let cursor = if self.take_word("INTO") {
+            self.expect_word("CURSOR")?;
+            Some(self.identifier()?)
+        } else {
+            None
+        };
         if self.tokens.peek().is_some() {
             return Err("unexpected tokens after SQL query".into());
         }
         Ok(Query {
             top,
+            cursor,
             select,
             from,
             predicate,
@@ -426,8 +435,8 @@ impl Parser<'_> {
             Some(Token::Word(word)) if word.eq_ignore_ascii_case("NULL") => Value::Null,
             _ => {
                 let name = self.identifier()?;
-                if having && name == "SUM" && self.take(Token::Open) {
-                    return self.sum_expression().map(Scalar::Sum);
+                if having && matches!(name.as_str(), "SUM" | "COUNT") && self.take(Token::Open) {
+                    return self.aggregate_expression(&name).map(Scalar::Aggregate);
                 }
                 return self.column_after_name(name).map(Scalar::Column);
             }
@@ -514,9 +523,9 @@ impl Parser<'_> {
             return Ok(Projection::Wildcard(None));
         }
         let name = self.identifier()?;
-        if name == "SUM" && self.take(Token::Open) {
-            let expr = self.sum_expression()?;
-            return Ok(Projection::Sum(expr, self.projection_alias()?));
+        if matches!(name.as_str(), "SUM" | "COUNT") && self.take(Token::Open) {
+            let expr = self.aggregate_expression(&name)?;
+            return Ok(Projection::Aggregate(expr, self.projection_alias()?));
         }
         let column = if self.take(Token::Dot) {
             if self.take(Token::Star) {
@@ -540,7 +549,16 @@ impl Parser<'_> {
         }
     }
 
-    fn sum_expression(&mut self) -> Result<NumberExpr, String> {
+    fn aggregate_expression(&mut self, function: &str) -> Result<NumberExpr, String> {
+        if function == "COUNT" {
+            let column = if self.take(Token::Star) {
+                None
+            } else {
+                Some(self.column()?)
+            };
+            self.expect(Token::Close, "')'")?;
+            return Ok(NumberExpr::Count(column));
+        }
         let mut expr = NumberExpr::Column(self.column()?);
         let mut factors = 1;
         while self.take(Token::Star) {
@@ -698,7 +716,7 @@ mod tests {
         assert!(
             matches!(&query.select[2], Projection::Column(col, None) if col.table.as_deref() == Some("IT") && col.name == "CATEGORY")
         );
-        let Projection::Sum(NumberExpr::Multiply(lhs, rhs), None) = &query.select[3] else {
+        let Projection::Aggregate(NumberExpr::Multiply(lhs, rhs), None) = &query.select[3] else {
             panic!("expected SUM of a product");
         };
         assert!(matches!(lhs.as_ref(), NumberExpr::Column(col) if col.name == "QTY"));

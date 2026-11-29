@@ -116,7 +116,7 @@
       case "exit": return state.desktop;
       case "do": return state.hasPrograms && !state.busy;
       case "project": return state.project;
-      case "project-add": case "project-plan": return state.project;
+      case "project-add": case "project-plan": case "project-new": return state.project;
       case "project-remove": return state.project && state.hasMember;
       case "project-main": return state.project && state.canSetMain;
       case "project-include": return state.project && state.memberExcluded;
@@ -129,7 +129,13 @@
       case "run-current": return state.canRunCurrent;
       case "browse": return state.table;
       case "properties": case "properties-toggle": return state.designer;
-      case "toggle-form-controls": return state.designer;
+      case "toggle-form-controls": case "layout-toolbar": return state.designer;
+      case "tab-order": return state.designerControls;
+      case "designer-delete": return state.designerSelection;
+      case "align-left": case "align-right": case "align-top": case "align-bottom":
+      case "center-horizontal": case "center-vertical": return state.designerSelection;
+      case "same-width": case "same-height": return state.designerMultiple;
+      case "document-view": return true;
       case "command-toggle": case "data-session": case "data-session-toggle": return true;
       case "code-window": return state.designer;
       case "window-cascade": case "window-cycle": return state.windows;
@@ -143,6 +149,7 @@
       case "command-toggle": return state.commandOpen;
       case "properties-toggle": return state.propertiesOpen;
       case "toggle-form-controls": return state.formControls;
+      case "layout-toolbar": return state.layoutToolbar;
       case "data-session-toggle": return state.dataSessionOpen;
       case "toolbox": return false;
       default: return null;

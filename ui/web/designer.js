@@ -18,6 +18,10 @@
   const description = document.getElementById("property-description");
   const status = document.getElementById("designer-status");
   const methodList = document.getElementById("designer-methods");
+  const controlTools = Array.from(document.querySelectorAll("#form-controls [data-control-tool]"));
+  const tabOrderDialog = document.getElementById("tab-order");
+  const tabOrderList = document.getElementById("tab-order-list");
+  const tabOrderStatus = document.getElementById("tab-order-status");
   const geometry = ["left", "top", "width", "height"];
   const captionClasses = new Set(["form", "label", "commandbutton", "checkbox"]);
   const windows = () => window.workspaceWindows;
@@ -75,6 +79,11 @@
   function note(text, error = false) {
     status.textContent = text;
     status.classList.toggle("error", error);
+  }
+
+  function announce() {
+    document.dispatchEvent(new CustomEvent("heritage-document-change", { detail: { source: "designer" } }));
+    window.refreshWorkspaceMenus?.();
   }
 
   function inputOf(row) {
@@ -217,6 +226,7 @@
           const target = owner.objects.find((item) => item.row === result.row);
           if (target) target.methods = result.methods;
           if (state !== owner) return;
+          announce();
           if (view === "methods" && state.selected === target) renderMethods();
           note(`${result.object}.${result.method} saved.`);
         },
@@ -272,7 +282,9 @@
     }
     syncEditBar();
     markSet();
+    for (const button of controlTools) button.disabled = !state || busy;
     state?.notify();
+    announce();
   }
 
   function literal(value) {
@@ -318,12 +330,14 @@
             }
           }
         }
-        node.style.outline = object === state.selected ? "1px dashed #000" : "";
+        const marked = state.selection.has(object);
+        node.style.outline = marked ? `1px ${object === state.selected ? "dashed" : "dotted"} #000` : "";
         node.style.outlineOffset = "-1px";
       }
     }
+    if (!state.handle) return;
     const [node] = nodes(state.selected);
-    const canResize = node && state.selected !== state.objects[0];
+    const canResize = node && state.selected !== state.objects[0] && state.selection.size === 1;
     state.handle.hidden = !canResize;
     if (canResize) {
       state.handle.style.left = `${node.offsetLeft + node.offsetWidth - 3}px`;
@@ -331,9 +345,27 @@
     }
   }
 
-  function select(object) {
+  // Shift+Click extends the selection with child controls; the form itself is always selected alone.
+  function select(object, extend = false) {
     if (!object || state.busy) return;
+    const form = state.objects[0];
+    if (extend) {
+      if (object === form) return;
+      const children = [...state.selection].filter((item) => item !== form);
+      if (!children.includes(object)) state.selection = new Set([...children, object]);
+      else if (children.length > 1) {
+        state.selection.delete(object);
+        object = children.filter((item) => item !== object).at(-1);
+      }
+    } else {
+      state.selection = new Set([object]);
+    }
     state.selected = object;
+    refreshSelection();
+  }
+
+  function refreshSelection() {
+    const object = state.selected;
     options.value = object.row;
     for (const input of fields.querySelectorAll("input")) {
       input.value = valueFor(object, input.name);
@@ -343,6 +375,38 @@
     if (view === "methods") renderMethods();
     else setCurrent(current);
     repaint();
+    announce();
+  }
+
+  function selectedControls() {
+    if (!state) return [];
+    return [...state.selection].filter((object) => object !== state.objects[0]);
+  }
+
+  function fillOptions() {
+    options.replaceChildren(...state.objects.map(
+      (object) => new Option(`${object.name} (${object.class})`, object.row),
+    ));
+  }
+
+  // Adopt a fresh designer snapshot after a layout edit, carrying pending property edits by object identity.
+  function adopt(result) {
+    const identity = (object) => `${object.name}\t${object.class}`.toLowerCase();
+    const pending = new Map();
+    for (const [row, properties] of state.changes) {
+      const object = state.objects.find((item) => item.row === row);
+      if (object) pending.set(identity(object), properties);
+    }
+    const chosen = new Set([...state.selection].map(identity));
+    state.objects = result.objects;
+    if (result.id !== undefined) state.id = result.id;
+    state.changes = new Map();
+    for (const object of state.objects) {
+      const properties = pending.get(identity(object));
+      if (properties) state.changes.set(object.row, properties);
+    }
+    fillOptions();
+    return state.objects.filter((object) => chosen.has(identity(object)));
   }
 
   function change(object, key, value) {
@@ -397,7 +461,16 @@
 
   function startDrag(event, frame, hitArea) {
     if (event.button !== 0 || state.busy || !state.page) return;
+    if (!dialog.contains(document.activeElement)) title.focus({ preventScroll: true });
     const rect = frame.getBoundingClientRect();
+    if (state.tool) {
+      event.preventDefault();
+      const client = state.page.querySelector(".client")?.getBoundingClientRect() ?? { left: 0, top: 0 };
+      const left = Math.max(0, Math.round(event.clientX - rect.left - client.left));
+      const top = Math.max(0, Math.round(event.clientY - rect.top - client.top));
+      addControl(state.tool, left, top);
+      return;
+    }
     const target = state.page.elementFromPoint(event.clientX - rect.left, event.clientY - rect.top);
     const resizing = target === state.handle;
     const node = resizing ? nodes(state.selected)[0] : target?.closest("[data-vfp-name]");
@@ -405,6 +478,10 @@
       : node ? state.objects.find((item) => nodes(item).includes(node)) : state.objects[0];
     if (!object) return;
     event.preventDefault();
+    if (event.shiftKey && !resizing) {
+      select(object, true);
+      return;
+    }
     select(object);
     if (!node) return;
 
@@ -453,13 +530,12 @@
       state = {
         ...result, notify, refresh, project, member,
         query: new URLSearchParams({ project, asset: member.id }),
-        changes: new Map(), busy: false,
+        changes: new Map(), busy: false, selection: new Set(), tool: "",
       };
       title.textContent = `Form Designer - ${member.name}`;
       propertiesTitle.textContent = `Properties - ${member.name}`;
-      options.replaceChildren(...state.objects.map(
-        (object) => new Option(`${object.name} (${object.class})`, object.row),
-      ));
+      fillOptions();
+      setTool("");
       note("");
       if (!windows().propertiesHidden) openProperties(false);
       windows().open(dialog, false);
@@ -493,6 +569,7 @@
       const result = await request("/api/designer/save", lines.join("\n"));
       const row = state.selected.row;
       state.objects = result.objects;
+      fillOptions();
       state.changes.clear();
       state.busy = false;
       select(state.objects.find((object) => object.row === row));
@@ -524,6 +601,8 @@
       if (window.codeEditor.active) return;
     }
     if (state?.changes.size && !window.confirm(`Discard changes to ${state.member.name}?`)) return;
+    if (tabOrderDialog.open) tabOrderDialog.close();
+    setTool("");
     dialog.close();
     propertiesPane.close();
     surface.replaceChildren();
@@ -531,7 +610,237 @@
     state = null;
     note("");
     notify?.();
+    for (const button of controlTools) button.disabled = true;
+    announce();
   }
+
+  // Form Controls toolbar: a control tool arms placement; the next canvas click adds that control.
+  const toolNames = Object.fromEntries(controlTools.map((button) => [button.dataset.controlTool, button.getAttribute("aria-label")]));
+
+  function setTool(tool) {
+    if (state) state.tool = tool;
+    for (const button of controlTools) button.setAttribute("aria-pressed", String(button.dataset.controlTool === tool));
+    surface.classList.toggle("is-placing", Boolean(tool));
+    if (tool) note(`Click the form to place a ${toolNames[tool]}. Esc cancels.`);
+  }
+
+  async function edit(path, body, describe) {
+    if (!state || state.busy) return null;
+    const owner = state;
+    state.busy = true;
+    sync();
+    try {
+      const result = await request(path, `${owner.id}\n${body}`);
+      if (state !== owner) return null;
+      const kept = adopt(result);
+      state.busy = false;
+      return { result, kept };
+    } catch (error) {
+      if (state === owner) note(error.message, true);
+      return null;
+    } finally {
+      if (state === owner) {
+        state.busy = false;
+        sync();
+        if (describe) describe();
+      }
+    }
+  }
+
+  async function addControl(baseClass, left, top) {
+    setTool("");
+    const done = await edit("/api/designer/control/add", `${baseClass}\n${left}\n${top}`);
+    if (!done) return;
+    const added = state.objects.find((object) => object.row === done.result.selectedRow) ?? state.objects.at(-1);
+    select(added);
+    preview();
+    sync();
+    note(`${added.name} added.`);
+  }
+
+  async function deleteSelected() {
+    if (!state || state.busy) return;
+    const targets = selectedControls();
+    if (!targets.length) return;
+    const method = window.codeEditor.method;
+    if (method?.designer === state.id && targets.some((object) => object.row === method.row)) {
+      window.codeEditor.close();
+      if (window.codeEditor.active) return;
+    }
+    const names = targets.map((object) => object.name);
+    let deleted = 0;
+    for (const target of targets) {
+      const object = state.objects.find((item) => item.name === target.name && item.class === target.class);
+      if (!object) continue;
+      state.changes.delete(object.row);
+      if (!await edit("/api/designer/control/delete", String(object.row))) break;
+      deleted++;
+    }
+    if (!state || !deleted) return;
+    select(state.objects[0]);
+    preview();
+    sync();
+    note(deleted === 1 ? `${names[0]} deleted.` : `${deleted} controls deleted.`);
+  }
+
+  // Layout toolbar: one control aligns to the form; several align to their shared extreme edge.
+  function box(object) {
+    const [node] = nodes(object);
+    const read = (key, fallback) => {
+      const value = Number.parseInt(valueFor(object, key), 10);
+      return Number.isFinite(value) ? value : fallback;
+    };
+    if (object === state.objects[0]) {
+      const client = state.page?.querySelector(".client");
+      return { left: 0, top: 0, width: read("width", client?.offsetWidth ?? 0), height: read("height", client?.offsetHeight ?? 0) };
+    }
+    return {
+      left: read("left", node?.offsetLeft ?? 0), top: read("top", node?.offsetTop ?? 0),
+      width: read("width", node?.offsetWidth ?? 0), height: read("height", node?.offsetHeight ?? 0),
+    };
+  }
+
+  const layoutNames = {
+    "align-left": "Align Left Sides", "align-right": "Align Right Sides", "align-top": "Align Top Edges",
+    "align-bottom": "Align Bottom Edges", "center-horizontal": "Center Horizontally",
+    "center-vertical": "Center Vertically", "same-width": "Same Width", "same-height": "Same Height",
+  };
+
+  function canLayout(action) {
+    const count = selectedControls().length;
+    return Boolean(state && !state.busy && layoutNames[action] && count >= (action.startsWith("same-") ? 2 : 1));
+  }
+
+  function layout(action) {
+    if (!canLayout(action)) return;
+    const targets = selectedControls();
+    const boxes = new Map(targets.map((object) => [object, box(object)]));
+    const all = [...boxes.values()];
+    const frame = box(state.objects[0]);
+    const single = targets.length === 1;
+    const minLeft = Math.min(...all.map((item) => item.left));
+    const minTop = Math.min(...all.map((item) => item.top));
+    const maxRight = Math.max(...all.map((item) => item.left + item.width));
+    const maxBottom = Math.max(...all.map((item) => item.top + item.height));
+    const set = (object, key, value) => {
+      if (Math.round(value) !== boxes.get(object)[key]) change(object, key, String(Math.round(value)));
+    };
+    for (const [object, item] of boxes) {
+      switch (action) {
+        case "align-left": set(object, "left", single ? 0 : minLeft); break;
+        case "align-right": set(object, "left", (single ? frame.width : maxRight) - item.width); break;
+        case "align-top": set(object, "top", single ? 0 : minTop); break;
+        case "align-bottom": set(object, "top", (single ? frame.height : maxBottom) - item.height); break;
+        case "center-horizontal": set(object, "left", item.left + Math.round((frame.width - (maxRight - minLeft)) / 2) - minLeft); break;
+        case "center-vertical": set(object, "top", item.top + Math.round((frame.height - (maxBottom - minTop)) / 2) - minTop); break;
+        case "same-width": set(object, "width", Math.max(...all.map((other) => other.width))); break;
+        case "same-height": set(object, "height", Math.max(...all.map((other) => other.height))); break;
+      }
+    }
+    refreshSelection();
+    sync();
+    note(`${layoutNames[action]} applied.`);
+  }
+
+  // View → Tab Order: VFP 9 "By List" ordering of the form's controls, persisted as TabIndex.
+  function tabOrderRows() {
+    return state.objects.slice(1).sort((a, b) =>
+      ((a.tabIndex ?? Infinity) - (b.tabIndex ?? Infinity)) || a.row - b.row);
+  }
+
+  function numberTabOrder() {
+    Array.from(tabOrderList.options).forEach((option, index) => {
+      option.textContent = `${index + 1}   ${option.dataset.label}`;
+    });
+    syncTabOrderButtons();
+  }
+
+  function syncTabOrderButtons() {
+    const index = tabOrderList.selectedIndex;
+    document.getElementById("tab-order-up").disabled = index <= 0;
+    document.getElementById("tab-order-down").disabled = index < 0 || index >= tabOrderList.options.length - 1;
+  }
+
+  function openTabOrder() {
+    if (!state || state.busy || state.objects.length < 2) return;
+    setTool("");
+    tabOrderList.replaceChildren(...tabOrderRows().map((object) => {
+      const option = new Option("", object.row);
+      option.dataset.label = `${object.name} (${object.class})`;
+      return option;
+    }));
+    const selected = selectedControls().at(-1);
+    tabOrderList.value = String(selected?.row ?? tabOrderList.options[0]?.value ?? "");
+    numberTabOrder();
+    tabOrderStatus.textContent = "";
+    tabOrderStatus.classList.remove("error");
+    tabOrderDialog.showModal();
+    tabOrderList.focus();
+  }
+
+  function moveTabOrder(step) {
+    const index = tabOrderList.selectedIndex;
+    const option = tabOrderList.options[index];
+    const target = tabOrderList.options[index + step];
+    if (!option || !target) return;
+    if (step < 0) target.before(option);
+    else target.after(option);
+    tabOrderList.selectedIndex = index + step;
+    numberTabOrder();
+  }
+
+  document.getElementById("tab-order-up").addEventListener("click", () => moveTabOrder(-1));
+  document.getElementById("tab-order-down").addEventListener("click", () => moveTabOrder(1));
+  tabOrderList.addEventListener("change", syncTabOrderButtons);
+  tabOrderList.addEventListener("keydown", (event) => {
+    if (!event.altKey || !["ArrowUp", "ArrowDown"].includes(event.key)) return;
+    event.preventDefault();
+    moveTabOrder(event.key === "ArrowUp" ? -1 : 1);
+  });
+  document.getElementById("tab-order-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (!state || state.busy) return;
+    const rows = Array.from(tabOrderList.options, (option) => option.value);
+    const primary = state.selected;
+    const done = await edit("/api/designer/tab-order", rows.join(","));
+    if (!done) {
+      tabOrderStatus.textContent = status.textContent;
+      tabOrderStatus.classList.add("error");
+      return;
+    }
+    tabOrderDialog.close();
+    select(state.objects.find((object) => object.name === primary?.name && object.class === primary?.class) ?? state.objects[0]);
+    preview();
+    note("Tab order saved.");
+  });
+
+  for (const button of controlTools) {
+    button.disabled = true;
+    button.addEventListener("mousedown", (event) => event.preventDefault());
+    button.addEventListener("click", () => {
+      if (!state || state.busy) return;
+      const tool = button.dataset.controlTool;
+      setTool(tool && state.tool === tool ? "" : tool);
+      if (!tool) note("");
+    });
+  }
+
+  // Delete removes the selected controls while the Form Designer is the active window (not while typing).
+  document.addEventListener("keydown", (event) => {
+    if (!state || state.busy || event.defaultPrevented || event.isComposing) return;
+    if (event.key === "Escape" && state.tool && !document.querySelector(".workspace-dialog[open]")) {
+      event.preventDefault();
+      setTool("");
+      note("");
+      return;
+    }
+    if (!["Delete", "Backspace"].includes(event.key) || event.ctrlKey || event.metaKey || event.altKey) return;
+    if (windows().active !== dialog || document.querySelector(".workspace-dialog[open]")) return;
+    if (event.target?.closest?.("input, textarea, select, [contenteditable='true']")) return;
+    if (!selectedControls().length) return;
+    event.preventDefault();
+    deleteSelected();
+  });
 
   function commitEdit() {
     if (!current || editValue.disabled) return;
@@ -574,7 +883,11 @@
     if (dialog.open) windows().activate(dialog);
   });
   dialog.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") {
+    if (event.key === "Escape" && state?.tool) {
+      event.preventDefault();
+      setTool("");
+      note("");
+    } else if (event.key === "Escape") {
       event.preventDefault();
       close();
     } else if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === "s") {
@@ -589,7 +902,23 @@
     }
   });
   window.formDesigner = {
-    show, save, close, discard, code: codeWindow,
+    show, save, close, discard, code: codeWindow, layout, canLayout, deleteSelected, tabOrder: openTabOrder,
+    objects() {
+      return state ? state.objects.map(({ row, name, class: base, methods }) => ({ row, name, class: base, methods: [...(methods ?? [])] })) : [];
+    },
+    selectRow(row) {
+      const object = state?.objects.find((item) => item.row === row);
+      if (!object || state.busy) return;
+      windows().activate(dialog);
+      select(object);
+    },
+    openMethodAt(row, name) {
+      const object = state?.objects.find((item) => item.row === row);
+      if (object && !state.busy) openMethod(name, object);
+    },
+    get selectionCount() { return selectedControls().length; },
+    get controlCount() { return state ? state.objects.length - 1 : 0; },
+    get busy() { return Boolean(state?.busy); },
     properties() {
       if (!dialog.open) return;
       windows().propertiesHidden = false;

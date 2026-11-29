@@ -4,7 +4,7 @@ Independent Visual FoxPro 9.0 SP2 runtime, data engine, and tooling.
 
 Visual FoxPro 9.0 SP2 is the Foundation's flagship. Scope includes original PRG source, SQL, DBF and related data formats, object model, GUI and events, and original project and form assets. Execution of original compiled binaries is tracked separately.
 
-**Status:** Experimental desktop Project Manager, native interpreter, form designer, and read-only data tooling.
+**Status:** Experimental desktop Project Manager, native interpreter, form designer, and scoped table and SQL tooling.
 
 ## Project Manager
 
@@ -38,6 +38,8 @@ cargo run --locked -- run examples/table-count.prg --table /path/to/table.dbf
 cargo run --locked -- run /path/to/program.prg --data-dir /path/to/tables
 cargo run --locked -- run /path/to/program.prg --file-dir /path/to/files
 cargo run --locked -- sql query /path/to/query.qpr --data-dir /path/to/tables
+cargo run --locked -- build /path/to/project.pjx --output ./bundle
+cargo run --locked -- run-bundle ./bundle
 cargo run --locked -- sql query /path/to/query.qpr --data-dir /path/to/tables --format html > result.html
 cargo run --locked -- form render /path/to/form.scx > form.html
 cargo run --locked -- form serve /path/to/form.scx --init Choice
@@ -45,11 +47,13 @@ cargo run --locked -- form serve /path/to/form.scx --init Choice
 
 - **PRG** supports ASCII character expressions, finite numeric expressions, logical and null values, memory variables, output, conditionals, bounded loops, and a small set of scalar functions. Numeric display uses a simplified decimal representation.
 - **DBF** reports fixed-width Visual FoxPro table layout, code-page marks, field flags for the supported types, physical row order, nullable fields, and exact four-place currency values. The reader opens files read-only. Memo pointers are available as raw bytes. See the [DBF profile](research/vfp-dbf-profile.md).
-- **Work area** supports read-only counts, metadata, and physical record navigation with `GO TOP`, `GO BOTTOM`, and signed `SKIP` offsets over one preopened table. The CLI supplies that table through `--table`.
-- **SQL** executes a bounded read-only `SELECT` subset over fixed-width DBFs. Export the full result as TSV or open a standalone HTML table. See the [SQL profile](sql.md).
+- **Work areas** support physical and indexed navigation, counts and metadata. Supply a read-only table with `--table` or open and edit free tables through scoped PRG commands with `--data-dir`. See [Data commands](projects.md#data-commands).
+- **SQL** executes a bounded `SELECT` subset over fixed-width DBFs. Export TSV or HTML, or materialize a live, navigable work area from PRG with `INTO CURSOR`. See the [SQL profile](sql.md).
 - **Forms** read a single SCX/SCT layout and render supported controls in a standalone HTML preview. Supply external class libraries with `--library`. A loopback session connects supported browser actions to the Rust runtime. See the [form profile](forms.md).
 
-Data writes, data memo and index interpretation, broader form events and binding, project editing and building, and compiled application execution remain pending. The public checks use independently authored inputs. See [Testing](TESTING.md) for the initial profile and evidence scope.
+- **Heritage Native Build** is an opt-in Heritage Extension. It compiles included PRGs to Heritage IR, packages project assets and places a native launcher in the output directory. See [Heritage Native Build](projects.md#heritage-native-build).
+
+The public checks use independently authored inputs. See [Testing](TESTING.md) for the tested profiles and evidence scope.
 
 ## Source layout
 

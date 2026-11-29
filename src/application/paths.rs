@@ -111,3 +111,33 @@ pub(crate) fn has_extension(path: &Path, expected: &str) -> bool {
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| extension.eq_ignore_ascii_case(expected))
 }
+
+/// Resolve a new leaf in an existing workspace directory.
+pub(crate) fn new_path(root: &Path, directory: &Path, operand: &str) -> Option<PathBuf> {
+    if operand.len() > 1024 || operand.contains([':', '\0']) {
+        return None;
+    }
+    let relative = operand.replace('\\', "/");
+    if relative
+        .split('/')
+        .any(|part| part.is_empty() || matches!(part, "." | ".."))
+    {
+        return None;
+    }
+    let relative = Path::new(&relative);
+    let leaf = relative.file_name()?.to_str()?;
+    if leaf.ends_with(['.', ' '])
+        || leaf
+            .chars()
+            .any(|ch| ch.is_control() || "<>\"|?*".contains(ch))
+    {
+        return None;
+    }
+    let parent = relative.parent()?;
+    let parent = if parent.as_os_str().is_empty() {
+        scoped_path(directory, Some(root)).ok()?
+    } else {
+        resolve(root, directory, parent.to_str()?)?
+    };
+    parent.is_dir().then(|| parent.join(leaf))
+}

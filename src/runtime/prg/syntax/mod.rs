@@ -12,7 +12,10 @@ pub(super) use lexer::numeric_prefix;
 pub(super) use lexer::{MAX_LINE_TOKENS, MAX_SOURCE_BYTES};
 #[cfg(test)]
 pub(super) use parser::MAX_NESTING;
-pub(super) use parser::{parse, parse_method, parse_property, parse_stored_routine};
+pub(super) use parser::{
+    parse, parse_dynamic_command, parse_expression, parse_method, parse_property,
+    parse_stored_routine,
+};
 
 #[derive(Clone, Debug)]
 pub(super) enum Value {
@@ -21,6 +24,7 @@ pub(super) enum Value {
     Object(super::objects::ObjectId),
     FormObject(super::FormObject, Arc<()>),
     Number(f64),
+    Date([u8; 8]),
     Logical(bool),
     Null,
 }
@@ -82,6 +86,7 @@ pub(super) enum ExprKind {
     Literal(Value),
     Variable(String),
     MemoryVariable(String),
+    Macro(String),
     Unary(Op, Box<Expr>),
     Binary(Op, Box<Expr>, Box<Expr>),
     Call(Function, Vec<Expr>),
@@ -110,6 +115,7 @@ pub(super) enum Function {
     Empty,
     Type,
     EvalLiteral,
+    Evaluate,
     Alias,
     Used,
     SelectedArea,
@@ -133,6 +139,7 @@ pub(super) enum TableFunction {
     Deleted,
     Eof,
     Bof,
+    Found,
 }
 
 #[derive(Clone, Copy)]
@@ -147,58 +154,78 @@ pub(super) enum FileFunction {
 }
 
 impl Function {
+    pub(super) fn arity(self) -> RangeInclusive<usize> {
+        use FileFunction as File;
+        match self {
+            Self::Alias
+            | Self::Used
+            | Self::SelectedArea
+            | Self::ErrorNumber
+            | Self::ProgramName
+            | Self::Table(_)
+            | Self::File(File::Error) => 0..=0,
+            Self::Message | Self::LineNumber => 0..=1,
+            Self::DoDefault => 0..=26,
+            Self::CreateObject => 1..=27,
+            Self::NewObject => 2..=28,
+            Self::File(File::Open | File::Create) => 1..=2,
+            Self::File(File::Write | File::Seek) => 2..=3,
+            Self::File(File::Read) | Self::Nvl => 2..=2,
+            Self::Iif | Self::Cpconvert => 3..=3,
+            _ => 1..=1,
+        }
+    }
+
     fn named(name: &str) -> Option<(Self, RangeInclusive<usize>)> {
         use FileFunction as File;
-        let (function, minimum) = match name {
-            "LEN" => (Self::Len, 1),
-            "ASC" => (Self::Asc, 1),
-            "CHR" => (Self::Chr, 1),
-            "CPCONVERT" => (Self::Cpconvert, 3),
-            "UPPER" => (Self::Upper, 1),
-            "LOWER" => (Self::Lower, 1),
-            "ALLTRIM" => (Self::Alltrim, 1),
-            "LTRIM" => (Self::Ltrim, 1),
-            "RTRIM" | "TRIM" => (Self::Rtrim, 1),
-            "VAL" => (Self::Val, 1),
-            "ISNULL" => (Self::Isnull, 1),
-            "NVL" => (Self::Nvl, 2),
-            "IIF" => (Self::Iif, 3),
-            "ABS" => (Self::Abs, 1),
-            "INT" => (Self::Int, 1),
-            "EMPTY" => (Self::Empty, 1),
-            "TYPE" => (Self::Type, 1),
-            "EVAL" => (Self::EvalLiteral, 1),
-            "ALIAS" => (Self::Alias, 0),
-            "USED" => (Self::Used, 0),
-            "SELECT" => (Self::SelectedArea, 0),
-            "ERROR" => (Self::ErrorNumber, 0),
-            "MESSAGE" => return Some((Self::Message, 0..=1)),
-            "LINENO" => return Some((Self::LineNumber, 0..=1)),
-            "PROGRAM" => (Self::ProgramName, 0),
-            "CREATEOBJECT" => return Some((Self::CreateObject, 1..=27)),
-            "NEWOBJECT" => return Some((Self::NewObject, 2..=28)),
-            "DODEFAULT" => return Some((Self::DoDefault, 0..=26)),
-            "RECCOUNT" => (Self::Table(TableFunction::Reccount), 0),
-            "FCOUNT" => (Self::Table(TableFunction::Fcount), 0),
-            "CPDBF" => (Self::Table(TableFunction::Cpdbf), 0),
-            "RECNO" => (Self::Table(TableFunction::Recno), 0),
-            "DELETED" => (Self::Table(TableFunction::Deleted), 0),
-            "EOF" => (Self::Table(TableFunction::Eof), 0),
-            "BOF" => (Self::Table(TableFunction::Bof), 0),
-            "FOPEN" => (Self::File(File::Open), 1),
-            "FCREATE" => (Self::File(File::Create), 1),
-            "FREAD" => (Self::File(File::Read), 2),
-            "FWRITE" => (Self::File(File::Write), 2),
-            "FSEEK" => (Self::File(File::Seek), 2),
-            "FCLOSE" => (Self::File(File::Close), 1),
-            "FERROR" => (Self::File(File::Error), 0),
+        let function = match name {
+            "LEN" => Self::Len,
+            "ASC" => Self::Asc,
+            "CHR" => Self::Chr,
+            "CPCONVERT" => Self::Cpconvert,
+            "UPPER" => Self::Upper,
+            "LOWER" => Self::Lower,
+            "ALLTRIM" => Self::Alltrim,
+            "LTRIM" => Self::Ltrim,
+            "RTRIM" | "TRIM" => Self::Rtrim,
+            "VAL" => Self::Val,
+            "ISNULL" => Self::Isnull,
+            "NVL" => Self::Nvl,
+            "IIF" => Self::Iif,
+            "ABS" => Self::Abs,
+            "INT" => Self::Int,
+            "EMPTY" => Self::Empty,
+            "TYPE" => Self::Type,
+            "EVAL" => Self::EvalLiteral,
+            "EVALUATE" => Self::Evaluate,
+            "ALIAS" => Self::Alias,
+            "USED" => Self::Used,
+            "SELECT" => Self::SelectedArea,
+            "ERROR" => Self::ErrorNumber,
+            "MESSAGE" => Self::Message,
+            "LINENO" => Self::LineNumber,
+            "PROGRAM" => Self::ProgramName,
+            "CREATEOBJECT" => Self::CreateObject,
+            "NEWOBJECT" => Self::NewObject,
+            "DODEFAULT" => Self::DoDefault,
+            "RECCOUNT" => Self::Table(TableFunction::Reccount),
+            "FCOUNT" => Self::Table(TableFunction::Fcount),
+            "CPDBF" => Self::Table(TableFunction::Cpdbf),
+            "RECNO" => Self::Table(TableFunction::Recno),
+            "DELETED" => Self::Table(TableFunction::Deleted),
+            "EOF" => Self::Table(TableFunction::Eof),
+            "FOUND" => Self::Table(TableFunction::Found),
+            "BOF" => Self::Table(TableFunction::Bof),
+            "FOPEN" => Self::File(File::Open),
+            "FCREATE" => Self::File(File::Create),
+            "FREAD" => Self::File(File::Read),
+            "FWRITE" => Self::File(File::Write),
+            "FSEEK" => Self::File(File::Seek),
+            "FCLOSE" => Self::File(File::Close),
+            "FERROR" => Self::File(File::Error),
             _ => return None,
         };
-        let optional = matches!(
-            function,
-            Self::File(File::Open | File::Create | File::Write | File::Seek)
-        );
-        Some((function, minimum..=minimum + usize::from(optional)))
+        Some((function, function.arity()))
     }
 }
 
@@ -283,6 +310,17 @@ pub(super) enum Command {
     Throw(Option<Expr>),
     Exact(bool),
     Deleted(bool),
+    EngineBehavior(crate::data_session::EngineBehavior),
+    CreateTable(Expr, Vec<FieldDefinition>),
+    AppendBlank,
+    Replace(Vec<(String, Expr)>, Option<Expr>),
+    Mark(bool, Option<Expr>),
+    Pack,
+    Index(Expr, String, IndexTarget),
+    SetOrder(Option<String>),
+    Seek(Expr),
+    Sql(String),
+    Dynamic(String),
     Count(String),
     GoTop,
     GoBottom,
@@ -292,6 +330,7 @@ pub(super) enum Command {
         path: Option<Expr>,
         area: Option<AreaSelector>,
         alias: Option<String>,
+        noupdate: bool,
     },
     SelectArea(AreaSelector),
     SelectAlias(Expr),
@@ -309,4 +348,16 @@ pub(super) struct Catch {
     pub(super) binding: Option<String>,
     pub(super) condition: Option<Expr>,
     pub(super) body: Vec<Statement>,
+}
+
+pub(super) struct FieldDefinition {
+    pub(super) name: String,
+    pub(super) kind: u8,
+    pub(super) width: u8,
+    pub(super) decimals: u8,
+}
+
+pub(super) enum IndexTarget {
+    File(String),
+    Tag(String),
 }

@@ -302,6 +302,18 @@ impl Workspace {
                 Ok(body) => self.save_designer(&body),
                 Err(reply) => return reply,
             },
+            (
+                &Method::Post,
+                "/api/designer/control/add"
+                | "/api/designer/control/delete"
+                | "/api/designer/tab-order",
+            ) => {
+                let route = route.to_owned();
+                match action_body(request, origin, 4096) {
+                    Ok(body) => self.edit_designer_layout(&route, &body),
+                    Err(reply) => return reply,
+                }
+            }
             (&Method::Post, "/api/designer/method/open" | "/api/designer/method/save") => {
                 let save = route.ends_with("/save");
                 match action_body(request, origin, if save { 1024 * 1024 + 256 } else { 256 }) {
@@ -356,6 +368,10 @@ impl Workspace {
             },
             (&Method::Post, "/api/project/create") => match action_body(request, origin, 256) {
                 Ok(name) => self.create_project(&name),
+                Err(reply) => return reply,
+            },
+            (&Method::Post, "/api/project/new-file") => match action_body(request, origin, 2048) {
+                Ok(body) => self.new_project_file(&body),
                 Err(reply) => return reply,
             },
             (&Method::Post, "/api/project/edit") => match action_body(request, origin, 2048) {
@@ -560,6 +576,42 @@ impl Workspace {
         Ok(Reply::new("application/json", describe_designer(designer)?))
     }
 
+    fn edit_designer_layout(&mut self, route: &str, body: &str) -> Result<Reply, Box<dyn Error>> {
+        let designer = self
+            .designer
+            .as_mut()
+            .ok_or("No form is open in the designer.")?;
+        let mut lines = body.lines();
+        if lines.next().and_then(|value| value.parse::<u64>().ok()) != Some(designer.id()) {
+            return Err("The designer is out of date. Reopen the form.".into());
+        }
+        let args = lines.collect::<Vec<_>>();
+        let selected = match (route, args.as_slice()) {
+            ("/api/designer/control/add", [class, left, top]) => {
+                Some(designer.add_control(&self.root, class, left.parse()?, top.parse()?)?)
+            }
+            ("/api/designer/control/delete", [row]) => {
+                designer.delete_control(&self.root, row.parse()?)?;
+                None
+            }
+            ("/api/designer/tab-order", [rows]) => {
+                let rows = rows
+                    .split(',')
+                    .map(str::parse)
+                    .collect::<Result<Vec<_>, _>>()?;
+                designer.set_tab_order(&self.root, &rows)?;
+                None
+            }
+            _ => return Err("Invalid designer layout request.".into()),
+        };
+        let mut snapshot = describe_designer(designer)?;
+        if let Some(row) = selected {
+            snapshot.pop();
+            write!(snapshot, r#","selectedRow":{row}}}"#)?;
+        }
+        Ok(Reply::new("application/json", snapshot))
+    }
+
     fn designer_method(&mut self, body: &str, save: bool) -> Result<Reply, Box<dyn Error>> {
         let designer = self
             .designer
@@ -679,6 +731,21 @@ impl Workspace {
         Ok(project::parse(&table, &memo)?)
     }
 
+    fn new_project_file(&mut self, body: &str) -> Result<Reply, Box<dyn Error>> {
+        let lines = body.lines().collect::<Vec<_>>();
+        let [id, kind, name] = lines.as_slice() else {
+            return Err("Expected a project ID, starter type, and relative path.".into());
+        };
+        let [kind] = kind.as_bytes() else {
+            return Err("Expected a single project member type.".into());
+        };
+        let id = id.parse::<usize>()?;
+        let project = self.projects.get(id).ok_or("Unknown project ID.")?;
+        projects::new_file(&self.root, project, *kind, name)?;
+        self.loaded = None;
+        self.inspect_asset("/api/project", (id, None))
+    }
+
     fn edit_project(&mut self, body: &str) -> Result<Reply, Box<dyn Error>> {
         let mut parts = body.splitn(4, '\n');
         let id = parts
@@ -744,7 +811,7 @@ impl Workspace {
         };
         projects::edit(&self.root, path, edit, expected.as_ref())?;
         self.loaded = None;
-        Ok(Reply::new("application/json", "{}"))
+        self.inspect_asset("/api/project", (id, None))
     }
 
     fn describe_build_plan(&self, id: usize) -> Result<Reply, Box<dyn Error>> {
@@ -1015,14 +1082,23 @@ fn describe_methods(object: &forms::Object) -> Result<String, String> {
 
 fn describe_designer(designer: &Designer) -> Result<String, Box<dyn Error>> {
     let objects = designer.objects()?;
-    let mut out = format!(r#"{{"id":"{}","objects":["#, designer.id());
+    let mut out = format!(
+        r#"{{"id":"{}","name":{},"objects":["#,
+        designer.id(),
+        json(&objects[0].1.name)
+    );
     for (index, (row, object)) in objects.iter().enumerate() {
         if index > 0 {
             out.push(',');
         }
+        let tab_index = object
+            .properties
+            .get("tabindex")
+            .and_then(|value| value.parse::<i32>().ok())
+            .map_or_else(|| "null".into(), |value| value.to_string());
         write!(
             out,
-            r#"{{"row":{row},"name":{},"class":{},"methods":{},"properties":{{"#,
+            r#"{{"row":{row},"name":{},"class":{},"methods":{},"tabIndex":{tab_index},"properties":{{"#,
             json(&object.name),
             json(&object.base_class),
             describe_methods(object)?

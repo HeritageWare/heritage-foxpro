@@ -6,8 +6,8 @@ use std::sync::Arc;
 use super::super::Error;
 use super::lexer::{Line, Token, lex};
 use super::{
-    AreaSelector, Argument, Catch, Child, Class, Command, Expr, ExprKind, ForLoop, Function,
-    Located, Op, Program, Property, Routine, Statement, Value,
+    AreaSelector, Argument, Catch, Child, Class, Command, Expr, ExprKind, FieldDefinition, ForLoop,
+    Function, IndexTarget, Located, Op, Program, Property, Routine, Statement, Value,
 };
 
 pub(in crate::runtime::prg) const MAX_NESTING: usize = 64;
@@ -20,6 +20,44 @@ pub(in crate::runtime::prg) fn parse(source: &str) -> Result<Program, Error> {
 
 pub(in crate::runtime::prg) fn parse_method(source: &str) -> Result<Program, Error> {
     parse_source(source, true)
+}
+
+pub(in crate::runtime::prg) fn parse_expression(
+    source: &str,
+    routines: &HashSet<String>,
+) -> Result<Expr, Error> {
+    let lines = super::lexer::lex_expression(source)?;
+    let [line] = lines.as_slice() else {
+        return Err(Error::new(1, "expected a single expression"));
+    };
+    let mut cursor = Cursor::new(line, routines);
+    let expr = cursor.expression(0)?;
+    cursor.finish()?;
+    Ok(expr)
+}
+
+pub(in crate::runtime::prg) fn parse_dynamic_command(
+    source: &str,
+    routines: &HashSet<String>,
+    line: usize,
+) -> Result<Statement, Error> {
+    let parse = || {
+        let lines = lex(source, true)?;
+        let mut parser = Parser {
+            lines: &lines,
+            next: 0,
+            routine_names: routines,
+            in_try: false,
+        };
+        let mut body = parser.block(0, false)?;
+        if body.len() != 1 || parser.next != lines.len() {
+            return Err(Error::new(line, "macro must expand to one command"));
+        }
+        let mut statement = body.remove(0);
+        statement.line = line;
+        Ok(statement)
+    };
+    parse().map_err(|error| Error::new(line, error.message()))
 }
 
 fn parse_source(source: &str, form_method: bool) -> Result<Program, Error> {
@@ -444,28 +482,28 @@ impl Parser<'_> {
                     };
                     Command::Return(value)
                 }
-                Some("SET") => {
+                Some("SET") => cursor.setting()?,
+                Some("CREATE") if !cursor.starts_assignment() => cursor.create_table()?,
+                Some("APPEND") if !cursor.starts_assignment() => {
                     cursor.next += 1;
-                    let setting = match cursor.word() {
-                        Some(setting @ ("EXACT" | "DELETED")) => setting,
-                        _ => return Err(cursor.error("expected SET EXACT or SET DELETED")),
-                    };
-                    cursor.next += 1;
-                    let on = match cursor.word() {
-                        Some("ON") => true,
-                        Some("OFF") => false,
-                        _ => {
-                            return Err(
-                                cursor.error(format!("expected ON or OFF after SET {setting}"))
-                            );
-                        }
-                    };
-                    cursor.next += 1;
-                    if setting == "EXACT" {
-                        Command::Exact(on)
-                    } else {
-                        Command::Deleted(on)
+                    if !cursor.take_word("BLANK") {
+                        return Err(cursor.error("expected APPEND BLANK"));
                     }
+                    Command::AppendBlank
+                }
+                Some("REPLACE") if !cursor.starts_assignment() => cursor.replace_fields()?,
+                Some("DELETE" | "RECALL") if !cursor.starts_assignment() => {
+                    cursor.next += 1;
+                    Command::Mark(keyword == Some("DELETE"), cursor.for_condition()?)
+                }
+                Some("PACK") if !cursor.starts_assignment() => {
+                    cursor.next += 1;
+                    Command::Pack
+                }
+                Some("INDEX") if !cursor.starts_assignment() => cursor.index_command()?,
+                Some("SEEK") if !cursor.starts_assignment() => {
+                    cursor.next += 1;
+                    Command::Seek(cursor.expression(0)?)
                 }
                 Some("COUNT") if !cursor.starts_assignment() => {
                     cursor.next += 1;
@@ -512,6 +550,19 @@ impl Parser<'_> {
                 }
                 _ if cursor.starts_member() => cursor.member_statement()?,
                 _ => match cursor.peek() {
+                    Some(Token::Dynamic(source)) => {
+                        cursor.next += 1;
+                        Command::Dynamic(source.clone())
+                    }
+                    Some(Token::Sql(source)) => {
+                        let query = crate::sql::Select::parse(source)
+                            .map_err(|err| cursor.error(err.to_string()))?;
+                        if query.cursor_alias().is_none() {
+                            return Err(cursor.error("expected SQL INTO CURSOR"));
+                        }
+                        cursor.next += 1;
+                        Command::Sql(source.clone())
+                    }
                     Some(Token::Print(newline)) => {
                         let newline = *newline;
                         cursor.next += 1;
@@ -897,6 +948,179 @@ impl<'a> Cursor<'a> {
         }
     }
 
+    fn setting(&mut self) -> Result<Command, Error> {
+        self.next += 1;
+        if self.take_word("ENGINEBEHAVIOR") {
+            use crate::data_session::EngineBehavior::{V70, V80, V90};
+            let behavior = match self.integer()? {
+                70 => V70,
+                80 => V80,
+                90 => V90,
+                _ => return Err(self.error("expected SET ENGINEBEHAVIOR 70, 80 or 90")),
+            };
+            return Ok(Command::EngineBehavior(behavior));
+        }
+        if self.take_word("ORDER") {
+            if !self.take_word("TO") {
+                return Err(self.error("expected SET ORDER TO"));
+            }
+            let name = match self.peek() {
+                None => None,
+                Some(Token::Value(Value::Number(0.0))) => {
+                    self.next += 1;
+                    None
+                }
+                _ => {
+                    self.take_word("TAG");
+                    Some(self.filename()?)
+                }
+            };
+            return Ok(Command::SetOrder(name));
+        }
+        let setting = self
+            .word()
+            .filter(|word| matches!(*word, "EXACT" | "DELETED"))
+            .ok_or_else(|| self.error("expected a supported SET setting"))?;
+        self.next += 1;
+        let on = match self.word() {
+            Some("ON") => true,
+            Some("OFF") => false,
+            _ => return Err(self.error(format!("expected ON or OFF after SET {setting}"))),
+        };
+        self.next += 1;
+        Ok(if setting == "EXACT" {
+            Command::Exact(on)
+        } else {
+            Command::Deleted(on)
+        })
+    }
+
+    fn integer(&mut self) -> Result<u8, Error> {
+        match self.peek() {
+            Some(Token::Value(Value::Number(number)))
+                if (0.0..=255.0).contains(number) && number.fract() == 0.0 =>
+            {
+                self.next += 1;
+                Ok(*number as u8)
+            }
+            _ => Err(self.error("expected a whole number from 0 to 255")),
+        }
+    }
+
+    fn filename(&mut self) -> Result<String, Error> {
+        match self.peek() {
+            Some(Token::Word(name)) => {
+                self.next += 1;
+                Ok(name.clone())
+            }
+            Some(Token::Path(name) | Token::Text(name)) => {
+                self.next += 1;
+                Ok((*name).to_owned())
+            }
+            _ => Err(self.error("expected a file or tag name")),
+        }
+    }
+
+    fn create_table(&mut self) -> Result<Command, Error> {
+        let line = self.line();
+        self.next += 1;
+        if !self.take_word("TABLE") {
+            return Err(self.error("expected CREATE TABLE"));
+        }
+        let name = self.filename()?;
+        let path = Expr {
+            line,
+            kind: ExprKind::Literal(Value::Character(name.into())),
+        };
+        if !matches!(self.peek(), Some(Token::LeftParen)) {
+            return Err(self.error("expected a field list"));
+        }
+        self.next += 1;
+        let mut fields = Vec::new();
+        loop {
+            let name = self.variable(false)?;
+            let (kind, mut width) = match self.word() {
+                Some("C") => (b'C', 0),
+                Some("N") => (b'N', 0),
+                Some("L") => (b'L', 1),
+                Some("D") => (b'D', 8),
+                Some("M") => (b'M', 4),
+                _ => return Err(self.error("expected field type C, N, L, D or M")),
+            };
+            self.next += 1;
+            let mut decimals = 0;
+            if width == 0 {
+                if !matches!(self.peek(), Some(Token::LeftParen)) {
+                    return Err(self.error("expected a field width"));
+                }
+                self.next += 1;
+                width = self.integer()?;
+                if kind == b'N' && self.comma() {
+                    decimals = self.integer()?;
+                }
+                if !(1..=if kind == b'C' { 254 } else { 20 }).contains(&width) {
+                    return Err(self.error("field width is outside the CREATE TABLE profile"));
+                }
+                self.close_paren()?;
+            }
+            fields.push(FieldDefinition {
+                name,
+                kind,
+                width,
+                decimals,
+            });
+            if !self.comma() {
+                break;
+            }
+        }
+        self.close_paren()?;
+        Ok(Command::CreateTable(path, fields))
+    }
+
+    fn replace_fields(&mut self) -> Result<Command, Error> {
+        self.next += 1;
+        let mut fields = Vec::new();
+        loop {
+            let name = self.variable(false)?;
+            if !self.take_word("WITH") {
+                return Err(self.error("expected WITH after field name"));
+            }
+            fields.push((name, self.expression(0)?));
+            if !self.comma() {
+                break;
+            }
+        }
+        Ok(Command::Replace(fields, self.for_condition()?))
+    }
+
+    fn for_condition(&mut self) -> Result<Option<Expr>, Error> {
+        self.take_word("FOR")
+            .then(|| self.expression(0))
+            .transpose()
+    }
+
+    fn index_command(&mut self) -> Result<Command, Error> {
+        self.next += 1;
+        if !self.take_word("ON") {
+            return Err(self.error("expected INDEX ON"));
+        }
+        let start = self.next;
+        let expr = self.expression(0)?;
+        let source = self.tokens[start..self.next]
+            .iter()
+            .map(|token| token.value.spelling())
+            .collect::<Vec<_>>()
+            .join("");
+        let target = if self.take_word("TAG") {
+            IndexTarget::Tag(self.variable(false)?)
+        } else if self.take_word("TO") {
+            IndexTarget::File(self.filename()?)
+        } else {
+            return Err(self.error("expected INDEX ON expression TO file or TAG name"));
+        };
+        Ok(Command::Index(expr, source, target))
+    }
+
     fn use_command(&mut self) -> Result<Command, Error> {
         let line = self.line();
         self.next += 1;
@@ -931,7 +1155,12 @@ impl<'a> Cursor<'a> {
                 _ => return Err(self.error("expected a supported IN, ALIAS or NOUPDATE clause")),
             }
         }
-        Ok(Command::Use { path, area, alias })
+        Ok(Command::Use {
+            path,
+            area,
+            alias,
+            noupdate,
+        })
     }
 
     fn property(&mut self) -> Result<Property, Error> {
@@ -1015,6 +1244,10 @@ impl<'a> Cursor<'a> {
     fn expression(&mut self, minimum: u8) -> Result<Expr, Error> {
         let mut line = self.line();
         let kind = match self.peek() {
+            Some(Token::Macro(name)) => {
+                self.next += 1;
+                ExprKind::Macro(name.to_ascii_uppercase())
+            }
             Some(Token::Value(value)) => {
                 self.next += 1;
                 ExprKind::Literal(value.clone())

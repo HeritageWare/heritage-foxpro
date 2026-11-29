@@ -10,6 +10,7 @@ use heritage_foxpro::{dbf, prg};
 
 use super::{dbf_output, form_cli, ide, sql_output};
 use crate::application::{
+    bundle,
     paths::{MAX_DBF_BYTES, read_input},
     program::{self, MAX_PRG_BYTES},
     query::{self, QuerySource},
@@ -21,6 +22,8 @@ const HELP: &str = "Usage:
   heritage-foxpro form render <file.scx> [--library <file.vcx>]... [--format html|tsv]
   heritage-foxpro form run <file.scx> [--library <file.vcx>]... [--table alias=file.dbf] [--init control]... [--select control:index | --click control | --move first|previous|next|last]... [--format html|trace]
   heritage-foxpro form serve <file.scx> [--library <file.vcx>]... [--table alias=file.dbf] [--init control]... [--port number]
+  heritage-foxpro build <project.pjx> --output <bundle-dir>  (Heritage Extension)
+  heritage-foxpro run-bundle <bundle-dir>
   heritage-foxpro dbf inspect <file.dbf>
   heritage-foxpro dbf rows <file.dbf> [--deleted on|off]
   heritage-foxpro sql query <file.qpr> --data-dir <dir> [--database <name>] [--deleted on|off] [--format tsv|html]
@@ -29,6 +32,8 @@ const HELP: &str = "Usage:
 enum Command {
     Help,
     Run(OsString, RunScope),
+    Build(PathBuf, PathBuf),
+    RunBundle(PathBuf),
     Inspect(OsString),
     Rows(OsString, bool),
     Query(QuerySource, bool, bool),
@@ -87,6 +92,17 @@ fn parse_args(args: &[OsString]) -> Option<Command> {
         }
         [] => Some(Command::Help),
         [_] if matches!(keyword(0), Some("--help" | "-h")) => Some(Command::Help),
+        [_, project, option, directory]
+            if keyword(0) == Some("build") && option == OsStr::new("--output") =>
+        {
+            Some(Command::Build(
+                PathBuf::from(project),
+                PathBuf::from(directory),
+            ))
+        }
+        [_, directory] if keyword(0) == Some("run-bundle") => {
+            Some(Command::RunBundle(PathBuf::from(directory)))
+        }
         [_, path] if keyword(0) == Some("run") => {
             Some(Command::Run(path.clone(), RunScope::Standalone))
         }
@@ -174,6 +190,8 @@ fn execute(command: Command, output: &mut impl Write) -> Result<(), Box<dyn Erro
     match command {
         Command::Help => output.write_all(HELP.as_bytes())?,
         Command::Run(path, scope) => run(Path::new(&path), scope, output)?,
+        Command::Build(project, directory) => bundle::build(&project, &directory)?,
+        Command::RunBundle(directory) => bundle::run(&directory, output)?,
         Command::Inspect(path) => {
             let data = read_input(Path::new(&path), MAX_DBF_BYTES)?;
             let table = dbf::Table::parse(&data)?;

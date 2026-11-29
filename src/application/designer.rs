@@ -69,6 +69,91 @@ impl Designer {
             .ok_or_else(|| "The object is outside the editable form layout.".into())
     }
 
+    pub(crate) fn add_control(
+        &mut self,
+        root: &Path,
+        class: &str,
+        left: i32,
+        top: i32,
+    ) -> Result<usize, Box<dyn Error>> {
+        let (prefix, width, height, caption) = match class {
+            "label" => ("Label", 80, 20, true),
+            "textbox" => ("Text", 120, 24, false),
+            "editbox" => ("Edit", 160, 80, false),
+            "commandbutton" => ("Command", 100, 28, true),
+            "checkbox" => ("Check", 100, 20, true),
+            "combobox" => ("Combo", 120, 24, false),
+            "listbox" => ("List", 120, 80, false),
+            "shape" => ("Shape", 80, 50, false),
+            "container" => ("Container", 160, 100, false),
+            _ => return Err("Unsupported designer control class.".into()),
+        };
+        if !(-16384..=16384).contains(&left) || !(-16384..=16384).contains(&top) {
+            return Err("Control coordinates are outside the editable range.".into());
+        }
+        let objects = forms::indexed_objects(&self.scx, &self.sct, false)?;
+        let form = self.object(self.rows[0])?;
+        let name = (1..)
+            .map(|number| format!("{prefix}{number}"))
+            .find(|name| {
+                !objects.iter().any(|(_, obj)| {
+                    obj.parent.eq_ignore_ascii_case(&form.name)
+                        && obj.name.eq_ignore_ascii_case(name)
+                })
+            })
+            .expect("the object count is bounded");
+        let index = objects
+            .iter()
+            .filter(|(_, obj)| obj.parent.eq_ignore_ascii_case(&form.name))
+            .filter_map(|(_, obj)| obj.properties.get("tabindex")?.parse::<u16>().ok())
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or("No tab index is available.")?;
+        let mut properties = format!(
+            "Left = {left}\r\nTop = {top}\r\nWidth = {width}\r\nHeight = {height}\r\nTabIndex = {index}\r\n"
+        );
+        if caption {
+            properties.push_str(&format!("Caption = \"{name}\"\r\n"));
+        }
+        let (scx, sct, row) = forms::append_object(
+            self.scx.clone(),
+            self.sct.clone(),
+            class,
+            &name,
+            &form.name,
+            &properties,
+        )?;
+        self.publish(root, scx, sct)?;
+        Ok(row)
+    }
+
+    pub(crate) fn delete_control(&mut self, root: &Path, row: usize) -> Result<(), Box<dyn Error>> {
+        if !self.rows[1..].contains(&row) {
+            return Err("Only a control record can be deleted.".into());
+        }
+        let table = forms::delete_object(self.scx.clone(), row)?;
+        self.publish(root, table, self.sct.clone())
+    }
+
+    pub(crate) fn set_tab_order(
+        &mut self,
+        root: &Path,
+        rows: &[usize],
+    ) -> Result<(), Box<dyn Error>> {
+        let mut changes = PropertyEdits::new();
+        for (index, &row) in rows.iter().enumerate() {
+            if !self.rows[1..].contains(&row) || changes.contains_key(&row) {
+                return Err("Tab order requires distinct control records.".into());
+            }
+            changes
+                .entry(row)
+                .or_default()
+                .insert("tabindex".into(), (index + 1).to_string());
+        }
+        self.save(root, &changes)
+    }
+
     pub(crate) fn method_body(
         &self,
         row: usize,
@@ -96,6 +181,13 @@ impl Designer {
     }
 
     fn publish(&mut self, root: &Path, scx: Vec<u8>, sct: Vec<u8>) -> Result<(), Box<dyn Error>> {
+        if scx.len() > MAX_FILE || sct.len() > MAX_FILE {
+            return Err("Form exceeds the editable size limit.".into());
+        }
+        let rows = editable_objects(&scx, &sct)?
+            .into_iter()
+            .map(|(row, _)| row)
+            .collect();
         if scoped_path(&self.path, Some(root))? != self.path
             || scoped_path(&self.memo, Some(root))? != self.memo
         {
@@ -129,6 +221,7 @@ impl Designer {
             fs::File::open(directory)?.sync_all()?;
             fs::rename(&staged_table.0, &self.path)?;
             self.scx = scx;
+            self.rows = rows;
             #[cfg(unix)]
             fs::File::open(directory)?.sync_all()?;
         }

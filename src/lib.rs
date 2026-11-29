@@ -1,6 +1,8 @@
-//! An independent Visual FoxPro interpreter and read-only table tooling.
+//! An independent Visual FoxPro interpreter and scoped table tooling.
 
 mod formats;
+#[doc(hidden)]
+pub mod publication;
 mod runtime;
 pub mod sql;
 pub mod text;

@@ -8,7 +8,7 @@ use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
 
-use crate::data_session::DataSession;
+use crate::data_session::{DataSession, EngineBehavior};
 
 use crate::dbf;
 
@@ -189,6 +189,11 @@ impl Select {
         parser::parse(source).map(Self).map_err(SqlError)
     }
 
+    /// The optional destination of a SELECT embedded in a PRG.
+    pub fn cursor_alias(&self) -> Option<&str> {
+        self.0.cursor.as_deref()
+    }
+
     /// Collect the base tables needed to execute this SELECT.
     pub fn tables(&self) -> Vec<&str> {
         fn collect<'a>(source: &'a parser::Source, tables: &mut Vec<&'a str>) {
@@ -211,7 +216,7 @@ impl Select {
 
     /// Execute with SET DELETED OFF.
     pub fn execute(&self, catalog: &Catalog) -> Result<Relation, SqlError> {
-        self.execute_with_deleted(catalog, false)
+        self.execute_with_settings(catalog, false, EngineBehavior::V90)
     }
 
     /// Execute using the session's SET DELETED setting at query start.
@@ -220,12 +225,18 @@ impl Select {
         catalog: &Catalog,
         data: &DataSession,
     ) -> Result<Relation, SqlError> {
-        self.execute_with_deleted(catalog, data.deleted())
+        let (deleted, behavior) = data.sql_settings();
+        self.execute_with_settings(catalog, deleted, behavior)
     }
 
-    fn execute_with_deleted(&self, catalog: &Catalog, deleted: bool) -> Result<Relation, SqlError> {
+    fn execute_with_settings(
+        &self,
+        catalog: &Catalog,
+        deleted: bool,
+        behavior: EngineBehavior,
+    ) -> Result<Relation, SqlError> {
         let tables = catalog.materialize(self.tables(), deleted)?;
-        execution::execute(&self.0, &tables).map_err(SqlError)
+        execution::execute(&self.0, &tables, behavior).map_err(SqlError)
     }
 }
 

@@ -79,6 +79,84 @@ pub(crate) fn edit(
     edit: project::Edit<'_>,
     expected: Option<&project::Entry>,
 ) -> Result<(), Box<dyn Error>> {
+    publish_edit(root, path, edit, expected, &[])
+}
+
+pub(crate) fn new_file(
+    root: &Path,
+    project: &Path,
+    kind: u8,
+    name: &str,
+) -> Result<(), Box<dyn Error>> {
+    let name = name.replace('\\', "/");
+    if name
+        .split('/')
+        .any(|part| part.is_empty() || matches!(part, "." | ".."))
+    {
+        return Err("Expected a project-relative file path inside the workspace.".into());
+    }
+    let path = Path::new(&name);
+    let extension = match kind {
+        b'P' => "prg",
+        b'K' => "scx",
+        b'D' => "dbf",
+        b'Q' => "qpr",
+        b'T' => "txt",
+        _ => return Err("Unsupported starter file type.".into()),
+    };
+    if !has_extension(path, extension) {
+        return Err("Starter file type and extension must match.".into());
+    }
+    let directory = project.parent().ok_or("Missing project directory.")?;
+    let parent = path.parent().ok_or("Missing file directory.")?;
+    let parent = if parent.as_os_str().is_empty() {
+        scoped_path(directory, Some(root))?
+    } else {
+        resolve(
+            root,
+            directory,
+            parent.to_str().ok_or("Invalid file directory.")?,
+        )
+        .filter(|path| path.is_dir())
+        .ok_or("The starter file directory must exist in the workspace.")?
+    };
+    let target = parent.join(path.file_name().ok_or("Missing starter file name.")?);
+    let (content, memo) = match kind {
+        b'P' => (b"* Visual FoxPro program\r\nRETURN\r\n".to_vec(), None),
+        b'Q' => (
+            b"* Replace sample_table with a project table.\r\nSELECT * FROM sample_table\r\n"
+                .to_vec(),
+            None,
+        ),
+        b'T' => (Vec::new(), None),
+        b'K' => {
+            let (table, memo) = heritage_foxpro::forms::starter()?;
+            (table, Some(memo))
+        }
+        b'D' => heritage_foxpro::dbf::create(&[("ID", b'N', 10, 0)])?,
+        _ => unreachable!("validated starter kind"),
+    };
+    let mut files = Vec::new();
+    if let Some(memo) = memo {
+        files.push((target.with_extension("sct"), memo));
+    }
+    files.push((target, content));
+    publish_edit(
+        root,
+        project,
+        project::Edit::Add { name: &name, kind },
+        None,
+        &files,
+    )
+}
+
+fn publish_edit(
+    root: &Path,
+    path: &Path,
+    edit: project::Edit<'_>,
+    expected: Option<&project::Entry>,
+    new_files: &[(PathBuf, Vec<u8>)],
+) -> Result<(), Box<dyn Error>> {
     let table = project_table(root, path)?;
     let directory = table.parent().ok_or("Missing project directory.")?;
     let _lock = lock_for_write(directory, PROJECT_LOCK)
@@ -104,6 +182,7 @@ pub(crate) fn edit(
     }
     let (updated_table, updated_memo) = project::edit(&previous_table, &previous_memo, edit)?;
     if let project::Edit::Add { name, .. } = edit
+        && new_files.is_empty()
         && !resolve(root, directory, name).is_some_and(|file| file.is_file())
     {
         return Err("The project member must be a regular file in the workspace.".into());
@@ -133,12 +212,46 @@ pub(crate) fn edit(
     {
         return Err("The project changed on disk. Reopen the project.".into());
     }
-    if let Some(staged) = memo_stage {
-        fs::rename(&staged.0, &memo)?;
-        #[cfg(unix)]
-        fs::File::open(directory)?.sync_all()?;
+    let mut files = Vec::new();
+    for (target, bytes) in new_files {
+        let parent = target.parent().ok_or("Missing starter file directory.")?;
+        let filename = target
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("Invalid starter file name.")?;
+        if scoped_path(parent, Some(root))? != parent
+            || fs::read_dir(parent)?.any(|item| {
+                item.is_ok_and(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(filename)
+                })
+            })
+        {
+            return Err("A file with this name already exists or the directory was moved.".into());
+        }
+        files.push((StagedFile::write(parent, bytes, None)?, target));
     }
-    fs::rename(&table_stage.0, &table)?;
+    let mut linked = Vec::new();
+    let publication = (|| -> std::io::Result<()> {
+        for (staged, target) in &files {
+            fs::hard_link(&staged.0, target)?;
+            linked.push(*target);
+        }
+        if let Some(staged) = memo_stage {
+            fs::rename(&staged.0, &memo)?;
+            #[cfg(unix)]
+            fs::File::open(directory)?.sync_all()?;
+        }
+        fs::rename(&table_stage.0, &table)
+    })();
+    if let Err(error) = publication {
+        for target in linked.into_iter().rev() {
+            fs::remove_file(target)?;
+        }
+        return Err(error.into());
+    }
     #[cfg(unix)]
     fs::File::open(directory)?.sync_all()?;
     Ok(())

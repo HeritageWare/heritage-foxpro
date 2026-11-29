@@ -2139,3 +2139,448 @@ fn ide_modal_form_suspends_the_prg_and_blocks_background_actions() {
     assert!(get_local(forms_origin, "/").contains(r#"data-window-type="0""#));
     assert!(post_local(forms_origin, "/event", "close").contains("data-form-closed"));
 }
+
+#[test]
+fn prg_writes_vfp_dbf_and_memos_and_packs_only_deleted_rows() {
+    let source = Fixture::new("write.prg", br#"
+CREATE TABLE journal (name C(12), amount N(8,2), active L, opened D, notes M)
+APPEND BLANK
+REPLACE name WITH "first", amount WITH 12.34, active WITH .T., opened WITH {^2024-02-29}, notes WITH "line one"
+APPEND BLANK
+REPLACE name WITH "second", amount WITH 4.5, notes WITH "line two"
+DELETE FOR name = "first"
+SET DELETED ON
+GO TOP
+? ALLTRIM(name), DELETED(), RECCOUNT()
+RECALL FOR name = "first"
+GO TOP
+? ALLTRIM(name), amount, active, opened, notes
+DELETE
+PACK
+? RECNO(), RECCOUNT(), ALLTRIM(name), notes
+USE
+USE journal
+? ALLTRIM(name), amount, notes
+"#);
+    let root = source.0.parent().unwrap();
+    let result = source.invoke(&["run"], &["--data-dir", root.to_str().unwrap()]);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(result.stdout, b"\r\nsecond .F. 2\r\nfirst 12.34 .T. 20240229 line one\r\n1 1 second line two\r\nsecond 4.5 line two");
+
+    let path = root.join("journal.dbf");
+    let table_bytes = fs::read(&path).unwrap();
+    let memo_bytes = fs::read(path.with_extension("fpt")).unwrap();
+    let table = heritage_foxpro::dbf::Table::parse(&table_bytes).unwrap();
+    assert_eq!(
+        (table.marker, table.table_flags, table.record_count),
+        (0x30, 2, 1)
+    );
+    assert_eq!(&memo_bytes[6..8], &512_u16.to_be_bytes());
+
+    fs::write(
+        &source.0,
+        b"USE journal\nREPLACE notes WITH 'uncommitted', amount WITH 123456789",
+    )
+    .unwrap();
+    let failed = source.invoke(&["run"], &["--data-dir", root.to_str().unwrap()]);
+    assert!(!failed.status.success(), "{failed:?}");
+    assert_eq!(fs::read(&path).unwrap(), table_bytes);
+    assert_eq!(fs::read(path.with_extension("fpt")).unwrap(), memo_bytes);
+}
+
+#[test]
+fn prg_indexes_keep_physical_recno_and_follow_data_updates() {
+    let source = Fixture::new(
+        "index.prg",
+        br#"
+CREATE TABLE people (name C(12), priority N(8,0))
+INDEX ON UPPER(name) TAG byname
+APPEND BLANK
+REPLACE name WITH "Zoe", priority WITH 2
+APPEND BLANK
+REPLACE name WITH "Amy", priority WITH 1
+APPEND BLANK
+REPLACE name WITH "Eve", priority WITH 3
+INDEX ON priority TO ranks.idx
+INDEX ON priority TAG priority
+SET ORDER TO byname
+GO TOP
+? ALLTRIM(name), RECNO()
+SKIP
+? ALLTRIM(name), RECNO()
+GO BOTTOM
+? ALLTRIM(name), RECNO()
+SEEK "amY"
+? FOUND(), EOF()
+SEEK "AMY"
+? FOUND(), RECNO()
+REPLACE name WITH "Yana" FOR priority = 1
+GO TOP
+? ALLTRIM(name), RECNO()
+SET ORDER TO ranks.idx
+SEEK 1
+? FOUND(), ALLTRIM(name)
+DELETE
+SET DELETED ON
+SEEK 1
+? FOUND(), EOF()
+PACK
+SET ORDER TO 0
+GO TOP
+? ALLTRIM(name), RECNO(), RECCOUNT()
+USE
+USE people
+SET ORDER TO byname
+GO TOP
+? ALLTRIM(name), RECNO()
+SET ORDER TO ranks.idx
+GO BOTTOM
+? ALLTRIM(name), RECNO()
+"#,
+    );
+    let root = source.0.parent().unwrap();
+    let result = source.invoke(&["run"], &["--data-dir", root.to_str().unwrap()]);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(result.stdout,
+        b"\r\nAmy 2\r\nEve 3\r\nZoe 1\r\n.F. .T.\r\n.T. 2\r\nEve 3\r\n.T. Yana\r\n.F. .T.\r\nZoe 1 2\r\nEve 2\r\nEve 2"
+    );
+    let idx = fs::read(root.join("ranks.idx")).unwrap();
+    assert_eq!(&idx[16..24], b"PRIORITY");
+    assert_eq!(u16::from_le_bytes([idx[514], idx[515]]), 2);
+    let cdx = fs::read(root.join("people.cdx")).unwrap();
+    assert_eq!(cdx[14], 0xe0);
+    let root_node = u32::from_le_bytes(cdx[..4].try_into().unwrap()) as usize;
+    assert_eq!(
+        u16::from_le_bytes([cdx[root_node + 2], cdx[root_node + 3]]),
+        2
+    );
+}
+
+#[test]
+fn prg_sql_selects_a_live_cursor_and_applies_engine_behavior() {
+    let source = Fixture::new(
+        "query.prg",
+        br#"
+CREATE TABLE entries (label C(12), bucket N(3,0), amount N(8,0))
+APPEND BLANK
+REPLACE label WITH "first", bucket WITH 1, amount WITH 10
+APPEND BLANK
+REPLACE label WITH "second", bucket WITH 1, amount WITH 10
+APPEND BLANK
+REPLACE label WITH "third", bucket WITH 2, amount WITH 5
+SELECT TOP 1 label FROM entries ORDER BY amount DESC INTO CURSOR modern
+? ALIAS(), RECNO(), RECCOUNT(), ALLTRIM(label)
+SET ENGINEBEHAVIOR 80
+SELECT TOP 1 label FROM entries ORDER BY amount DESC INTO CURSOR legacy
+SKIP
+? RECNO(), RECCOUNT(), ALLTRIM(label)
+SET ENGINEBEHAVIOR 70
+SELECT label, SUM(amount) AS total_for_bucket FROM entries ;
+ WHERE amount > 0 GROUP BY bucket HAVING SUM(amount) > 5 ORDER BY 2 DESC INTO CURSOR grouped
+? ALIAS(), RECCOUNT(), ALLTRIM(label), total_for_bucket
+SELECT COUNT(*) AS qty FROM entries WHERE amount > 100 INTO CURSOR empty_old
+? RECCOUNT()
+SET ENGINEBEHAVIOR 90
+SELECT COUNT(*) AS qty, SUM(amount) AS total FROM entries WHERE amount > 100 INTO CURSOR empty_new
+? RECCOUNT(), qty, total
+SELECT qty FROM empty_new INTO CURSOR chained
+? ALIAS(), RECNO(), qty
+"#,
+    );
+    let root = source.0.parent().unwrap();
+    let result = source.invoke(&["run"], &["--data-dir", root.to_str().unwrap()]);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(result.stdout, b"\r\nMODERN 1 1 first\r\n2 2 second\r\nGROUPED 1 first 20\r\n0\r\n1 0 .NULL.\r\nCHAINED 1 0");
+
+    for behavior in [80, 90] {
+        fs::write(&source.0, format!(
+            "SET ENGINEBEHAVIOR {behavior}\nSELECT label, SUM(amount) FROM entries GROUP BY bucket INTO CURSOR bad"
+        )).unwrap();
+        let result = source.invoke(&["run"], &["--data-dir", root.to_str().unwrap()]);
+        assert!(!result.status.success(), "{result:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("GROUP BY"),
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
+fn prg_preprocessor_and_dynamic_evaluation_use_live_scope() {
+    let source = Fixture::new(
+        "macros.prg",
+        br#"
+#DEFINE OUTSIDE 800
+#INCLUDE "settings.h"
+#IFDEF SWITCH
+LOCAL result
+result = MULTIPLIER * BASE
+#ELSE
+unsupported skipped syntax
+#ENDIF
+#UNDEF OUTSIDE
+#IFNDEF OUTSIDE
+commandText = '? EVALUATE("result + 1")'
+&commandText.
+#ENDIF
+name = "result"
+? &name + 2, &name. + 3
+expression = "triple(result)"
+? EVALUATE(expression)
+IF &name. = 12
+    ? "condition"
+ENDIF
+? "MULTIPLIER" && BASE
+FUNCTION triple(value)
+    RETURN value * 3
+ENDFUNC
+"#,
+    );
+    let root = source.0.parent().unwrap();
+    fs::write(
+        root.join("settings.h"),
+        b"#DEFINE SWITCH\n#DEFINE BASE 4\n#DEFINE MULTIPLIER 3\n",
+    )
+    .unwrap();
+    let result = source.invoke(&["run"], &["--data-dir", root.to_str().unwrap()]);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        result.stdout,
+        b"\r\n13\r\n14 15\r\n36\r\ncondition\r\nMULTIPLIER"
+    );
+    fs::write(&source.0, b"loopText = '&loopText.'\n? &loopText.").unwrap();
+    let failed = source.invoke(&["run"], &[]);
+    assert!(!failed.status.success(), "{failed:?}");
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("macro expansion depth"));
+}
+
+#[test]
+fn ide_creates_starter_files_and_edits_control_records_over_http() {
+    use heritage_foxpro::{dbf, forms, project};
+
+    let fixture = Fixture::new("marker", b"");
+    let root = fixture.0.parent().unwrap();
+    let (table, memo) = project::empty_project("demo.pjx", "").unwrap();
+    fs::write(root.join("demo.pjx"), table).unwrap();
+    fs::write(root.join("demo.pjt"), memo).unwrap();
+    fs::create_dir(root.join("assets")).unwrap();
+    let (_server, origin) = start_project_ide(root);
+    let new = |kind, name| {
+        post_local(
+            &origin,
+            "/api/project/new-file",
+            &format!("0\n{kind}\n{name}"),
+        )
+    };
+    for (kind, name) in [
+        ('P', "assets/start.prg"),
+        ('K', "fresh.scx"),
+        ('D', "blank.dbf"),
+        ('Q', "query.qpr"),
+        ('T', "readme.txt"),
+    ] {
+        let response = new(kind, name);
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(
+            response.contains(&format!(r#""name":"{}""#, name.replace('/', r"\\"))),
+            "{response}"
+        );
+    }
+    let fresh = root.join("fresh.scx");
+    let memo = fresh.with_extension("sct");
+    assert_eq!(
+        form_caption(&fs::read(&fresh).unwrap(), &fs::read(&memo).unwrap()),
+        "\"Form1\""
+    );
+    let data = fs::read(root.join("blank.dbf")).unwrap();
+    assert_eq!(dbf::Table::parse(&data).unwrap().record_count, 0);
+    let project_table = fs::read(root.join("demo.pjx")).unwrap();
+    let project_memo = fs::read(root.join("demo.pjt")).unwrap();
+    let snapshot = project::parse(&project_table, &project_memo).unwrap();
+    assert_eq!(
+        snapshot
+            .entries
+            .iter()
+            .map(|entry| entry.kind)
+            .collect::<Vec<_>>(),
+        b"PKDQT"
+    );
+    let before = fs::read(root.join("assets/start.prg")).unwrap();
+    assert!(new('P', "assets/START.prg").starts_with("HTTP/1.1 422"));
+    assert_eq!(fs::read(root.join("assets/start.prg")).unwrap(), before);
+    assert!(new('T', "../escape.txt").starts_with("HTTP/1.1 422"));
+    assert_eq!(fs::read(root.join("demo.pjx")).unwrap(), project_table);
+
+    let open = |action, body| designer_request(&origin, action, body);
+    let opened = open("open", "0:1");
+    assert!(opened.starts_with("HTTP/1.1 200"), "{opened}");
+    assert!(opened.contains(r#""name":"Form1","objects":"#), "{opened}");
+    let label = open("control/add", "1\nlabel\n16\n20");
+    assert!(label.starts_with("HTTP/1.1 200"), "{label}");
+    assert!(
+        label.contains(r#""selectedRow":2"#) && label.contains(r#""tabIndex":1"#),
+        "{label}"
+    );
+    let text = open("control/add", "1\ntextbox\n22\n45");
+    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+    assert!(
+        text.contains(r#""selectedRow":3"#) && text.contains(r#""name":"Text1""#),
+        "{text}"
+    );
+    let second_label = open("control/add", "1\nlabel\n20\n80");
+    assert!(
+        second_label.contains(r#""name":"Label2""#),
+        "{second_label}"
+    );
+    let reordered = open("tab-order", "1\n3,4,2");
+    assert!(reordered.starts_with("HTTP/1.1 200"), "{reordered}");
+    let objects =
+        forms::indexed_objects(&fs::read(&fresh).unwrap(), &fs::read(&memo).unwrap(), false)
+            .unwrap();
+    assert_eq!(objects[1].1.properties["tabindex"], "3");
+    assert_eq!(objects[2].1.properties["tabindex"], "1");
+    assert_eq!(objects[3].1.properties["tabindex"], "2");
+    assert!(open("tab-order", "1\n3,3").starts_with("HTTP/1.1 422"));
+    assert!(open("control/delete", "1\n1").starts_with("HTTP/1.1 422"));
+    let deleted = open("control/delete", "1\n2");
+    assert!(
+        deleted.starts_with("HTTP/1.1 200") && !deleted.contains("\"Label1\""),
+        "{deleted}"
+    );
+    let bytes = fs::read(&fresh).unwrap();
+    assert!(
+        dbf::Table::parse(&bytes)
+            .unwrap()
+            .record(2)
+            .unwrap()
+            .deleted
+    );
+    let reopened = open("open", "0:1");
+    assert!(
+        reopened.contains(r#""name":"Label2""#) && !reopened.contains("\"Label1\""),
+        "{reopened}"
+    );
+}
+
+fn bundle_project(root: &Path, members: &[(&str, u8)]) -> Fixture {
+    use heritage_foxpro::project::{Edit, edit, empty_project};
+    let (mut table, mut memo) = empty_project("native.pjx", "").unwrap();
+    for (index, &(name, kind)) in members.iter().enumerate() {
+        (table, memo) = edit(&table, &memo, Edit::Add { name, kind }).unwrap();
+        if kind == b'D' {
+            (table, memo) = edit(
+                &table,
+                &memo,
+                Edit::SetExcluded {
+                    index,
+                    excluded: false,
+                },
+            )
+            .unwrap();
+        }
+    }
+    (table, memo) = edit(&table, &memo, Edit::SetMain(0)).unwrap();
+    let path = root.join("native.pjx");
+    fs::write(&path, table).unwrap();
+    fs::write(path.with_extension("pjt"), memo).unwrap();
+    Fixture(path)
+}
+
+#[test]
+fn bundle_runs_compiled_prg_modules_and_dbf_after_source_removal() {
+    let input = Fixture::new("prepare.prg", b"CREATE TABLE inventory (label C(16), notes M)\nAPPEND BLANK\nREPLACE label WITH 'stock', notes WITH 'memo'");
+    let root = input.0.parent().unwrap();
+    let result = input.invoke(&["run"], &["--data-dir", root.to_str().unwrap()]);
+    assert!(result.status.success(), "{result:?}");
+    fs::write(root.join("main.prg"), b"#INCLUDE \"constants.h\"\nUSE inventory\nDO child WITH SEED\n? ALLTRIM(label), notes, RECCOUNT()").unwrap();
+    fs::write(root.join("constants.h"), b"#DEFINE SEED 21").unwrap();
+    fs::write(root.join("child.prg"), b"LPARAMETERS seed\n? seed * 2").unwrap();
+    let project = bundle_project(
+        root,
+        &[
+            ("main.prg", b'P'),
+            ("child.prg", b'P'),
+            ("inventory.dbf", b'D'),
+        ],
+    );
+    let expected = Command::new(env!("CARGO_BIN_EXE_heritage-foxpro"))
+        .arg("run")
+        .arg(root.join("main.prg"))
+        .arg("--data-dir")
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(expected.status.success(), "{expected:?}");
+    assert_eq!(expected.stdout, b"\r\n42\r\nstock memo 1");
+    run_isolated_bundle(
+        project,
+        &expected.stdout,
+        &[
+            "main.prg.hwir",
+            "child.prg.hwir",
+            "inventory.dbf",
+            "inventory.fpt",
+        ],
+    );
+}
+
+#[test]
+fn bundle_runs_prg_and_form_events_after_source_removal() {
+    let input = Fixture::new(
+        "main.prg",
+        b"count = 7\n? 'before'\nDO FORM demo.scx\nREAD EVENTS\n? 'after', count",
+    );
+    let root = input.0.parent().unwrap();
+    let (table, memo) = object_pair_with_methods(&[[
+        "form",
+        "",
+        "form",
+        "Demo",
+        "",
+        "Caption = \"Bundle Form\"",
+        "PROCEDURE Init\ncount = count + 1\n? 'form', count\nENDPROC",
+    ]]);
+    fs::write(root.join("demo.scx"), table).unwrap();
+    fs::write(root.join("demo.sct"), memo).unwrap();
+    let expected = input.invoke(&["run"], &["--data-dir", root.to_str().unwrap()]);
+    assert!(expected.status.success(), "{expected:?}");
+    assert_eq!(expected.stdout, b"\r\nbefore\r\nform 8\r\nafter 8");
+    let project = bundle_project(root, &[("main.prg", b'P'), ("demo.scx", b'K')]);
+    run_isolated_bundle(
+        project,
+        &expected.stdout,
+        &["main.prg.hwir", "demo.scx", "demo.sct"],
+    );
+}
+
+fn run_isolated_bundle(project: Fixture, expected: &[u8], assets: &[&str]) {
+    let clean = Fixture::new("marker", b"");
+    let cwd = clean.0.parent().unwrap();
+    let bundle = cwd.join("bundle with spaces");
+    let first = project.invoke(&["build"], &["--output", bundle.to_str().unwrap()]);
+    assert!(first.status.success(), "{first:?}");
+    for asset in assets {
+        assert!(bundle.join(asset).is_file(), "{asset}");
+    }
+    assert!(!bundle.join("main.prg").exists());
+    assert!(!bundle.join("native.pjx").exists());
+    fs::remove_dir_all(project.0.parent().unwrap()).unwrap();
+    let binary = env!("CARGO_BIN_EXE_heritage-foxpro");
+    let result = Command::new(binary)
+        .arg("run-bundle")
+        .arg(&bundle)
+        .current_dir(cwd)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(result.stdout, expected);
+    #[cfg(unix)]
+    {
+        let result = Command::new(bundle.join("run"))
+            .current_dir(cwd)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert_eq!(result.stdout, expected);
+    }
+}

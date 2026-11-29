@@ -6,6 +6,10 @@
 //! preserved. Index, database, and memo sidecars are never opened.
 //! Variable-length fields and Blob storage are outside this profile.
 
+mod edit;
+pub use edit::{Editor, FieldSpec, append_memo, create};
+pub(crate) use edit::{create_with_nullable, read_memo};
+
 use std::borrow::Cow;
 use std::fmt;
 
@@ -323,7 +327,11 @@ impl<'a> Table<'a> {
 
     /// The numeric encoding identifier for a known mark. Field bytes stay raw.
     pub fn code_page(&self) -> Option<u16> {
-        Some(match self.code_page_mark {
+        Self::parse_code_page(self.code_page_mark)
+    }
+
+    pub(crate) fn parse_code_page(mark: u8) -> Option<u16> {
+        Some(match mark {
             0x01 => 437,
             0x02 => 850,
             0x03 | 0x57 => 1252,

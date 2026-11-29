@@ -48,3 +48,27 @@ impl<'a> Blocks<'a> {
             .ok_or(BlockError::Invalid("truncated block text"))
     }
 }
+
+pub(super) fn empty() -> Vec<u8> {
+    let mut bytes = vec![0; HEADER_SIZE];
+    bytes[..4].copy_from_slice(&1_u32.to_be_bytes());
+    bytes[6..8].copy_from_slice(&(HEADER_SIZE as u16).to_be_bytes());
+    bytes
+}
+
+pub(super) fn append(bytes: &mut Vec<u8>, text: &[u8], limit: usize) -> Result<u32, String> {
+    let block_size = Blocks::new(bytes)?.block_size;
+    let block = bytes.len().div_ceil(block_size);
+    let offset = block * block_size;
+    let end = (offset + 8 + text.len()).div_ceil(block_size) * block_size;
+    if end > limit {
+        return Err("memo size limit exceeded".into());
+    }
+    bytes.resize(offset, 0);
+    bytes.extend_from_slice(&1_u32.to_be_bytes());
+    bytes.extend_from_slice(&(text.len() as u32).to_be_bytes());
+    bytes.extend_from_slice(text);
+    bytes.resize(end, 0);
+    bytes[..4].copy_from_slice(&((end / block_size) as u32).to_be_bytes());
+    Ok(block as u32)
+}

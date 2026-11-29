@@ -58,7 +58,7 @@ The read-only checks cover deleted-row visibility, physical positions, null flag
 
 A PRG run with `--table` gets one preopened read-only work area. It supports `RECCOUNT()`, `FCOUNT()`, `CPDBF()`, `SET DELETED ON/OFF`, `COUNT TO`, `GO TOP`, `GO BOTTOM`, `GO n`, `SKIP`, `RECNO()`, `BOF()`, `EOF()`, and `DELETED()`. `SKIP` accepts numeric expressions that truncate toward zero to a signed 32-bit offset. Zero preserves the cursor and its boundary flags. The runtime bounds cumulative record scanning for `SKIP` with deleted records hidden. The navigation regressions cover both traversal boundaries, visibility, and tables with zero visible rows.
 
-A project PRG or `run --data-dir <directory>` can open scoped, read-only tables with `USE`, allocate a separate work area with `IN 0`, select by number or alias, and close the selected table with bare `USE`. Each area maintains its physical record pointer. The IDE integration test opens a cursor in a startup PRG, moves it from a Click method that also updates controls, and reads the same cursor from the Command Window. It checks SQL with `SET DELETED OFF` before the Click and `ON` afterward. Private data sessions and table locking remain pending.
+A project PRG or `run --data-dir <directory>` can open scoped tables with `USE`, allocate a separate work area with `IN 0`, select by number or alias, and close the selected table with bare `USE`. Each area maintains its physical record pointer. The IDE integration test opens a cursor in a startup PRG, moves it from a Click method that also updates controls, and reads the same cursor from the Command Window. It checks SQL with `SET DELETED OFF` before the Click and `ON` afterward. Private data sessions and table locking remain pending.
 
 Same-source `FUNCTION` and `PROCEDURE` calls support bounded nesting, scalar arguments and local frames. `DO ... WITH` can pass bare memory variables by reference. Explicit `PRIVATE` and `PUBLIC` declarations and external procedure lookup remain pending.
 
@@ -71,3 +71,17 @@ The CLI reads regular files up to 1 MiB for PRG scripts and 128 MiB for DBFs. Us
 ## SQL checks
 
 The SQL integration tests build independently authored DBF bytes in memory and execute the SELECT through the Rust library. The CLI supports the same planner and executor with read-only file inputs. Most cases run with the default `SET DELETED OFF`. The outer join covers both settings, and the HTML export case explicitly uses `--deleted on`. Test ordered results in row order and unordered results as multisets, retaining duplicate rows. Compare nullability and fixed-width character bytes separately from display formatting. See the [SQL profile](sql.md).
+
+
+## Native bundle, data engine, and workspace backend
+
+```sh
+cargo test --locked --test cli bundle_runs_ -- --test-threads=1
+cargo test --locked --test cli prg_writes_vfp_dbf_and_memos_and_packs_only_deleted_rows -- --exact
+cargo test --locked --test cli prg_indexes_keep_physical_recno_and_follow_data_updates -- --exact
+cargo test --locked --test cli prg_sql_selects_a_live_cursor_and_applies_engine_behavior -- --exact
+cargo test --locked --test cli prg_preprocessor_and_dynamic_evaluation_use_live_scope -- --exact
+cargo test --locked --test cli ide_creates_starter_files_and_edits_control_records_over_http -- --exact
+```
+
+The bundle tests remove the source directories after building, invoke `run-bundle` from a clean directory, and compare source and compiled output. The data tests reopen generated DBF/FPT and index files. The workspace test sends loopback HTTP requests and verifies the saved SCX/SCT and PJX/PJT records. All use independently authored synthetic inputs and supply implemented-unverified evidence for the Visual FoxPro 9.0 SP2 profiles.

@@ -11,12 +11,12 @@
 //! from the [VFP 9 SP2 Help] and the [Hacker's Guide to Visual FoxPro], with
 //! synthetic tests.
 //!
-//! A project host may provide bounded DO, DO FORM, READ EVENTS, and
-//! read-only table acquisition. A data session shares SET DELETED across
-//! work areas and keeps a separate physical record pointer for each area.
-//! SQL statements in PRG, the shell, macros, preprocessing,
-//! private/public declarations, external procedure lookup, arrays,
-//! dates, currency, and display options are outside this subset.
+//! A project host may provide bounded DO, DO FORM, READ EVENTS, text
+//! includes and scoped table access. A data session shares SET DELETED and
+//! SET ENGINEBEHAVIOR across work areas and retains each record pointer.
+//! Scoped PRGs can edit supported free tables, use indexes and materialize
+//! SELECT results. The preprocessor and dynamic expressions are bounded.
+//! Private/public declarations, external procedure lookup and arrays remain open.
 //!
 //! A routine accepts untyped signature parameters or a leading [LPARAMETERS]
 //! declaration. Missing parameters default to false. Routine expressions pass
@@ -43,7 +43,7 @@ use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
@@ -52,13 +52,20 @@ use crate::data_session::{DataSession, WorkAreaInfo};
 use crate::dbf::Table;
 use crate::text::{CodePage, decode_windows_1252, encode_windows_1252};
 
+mod data_commands;
 mod diagnostic;
+mod dynamic;
 mod file_io;
 mod form_method;
 mod handlers;
+mod indexing;
+#[path = "../ir.rs"]
+pub mod ir;
 mod objects;
+mod preprocessor;
 mod syntax;
 
+use data_commands::{Edit, ScanRow, date_literal};
 use diagnostic::{
     ALIAS_NOT_FOUND, DATA_TYPE_MISMATCH, DIVIDE_BY_ZERO, NO_OPEN_TABLE, USER_ERROR,
     VARIABLE_NOT_FOUND,
@@ -73,6 +80,7 @@ pub use form_method::{
     FormErrorEvent, FormHost, FormMethod, FormMethodSession, FormObject, FormValue,
 };
 use handlers::Handlers;
+use ir::HeritageIrV1;
 pub use objects::ClassLibrary;
 use objects::{MethodContext, Objects};
 
@@ -180,6 +188,17 @@ pub trait ProjectHost {
         self.enter_program(target, line)
     }
 
+    /// Open a compiled module in the current runtime and error-handler scope.
+    /// A returned module must be paired with a call to `leave_program`.
+    fn enter_compiled_program_from(
+        &mut self,
+        _target: &str,
+        _source: &str,
+        _line: usize,
+    ) -> Result<Option<(String, HeritageIrV1)>, Error> {
+        Ok(None)
+    }
+
     /// Restore the calling program's workspace location.
     fn leave_program(&mut self) {}
 
@@ -217,6 +236,22 @@ pub trait ProjectHost {
     /// Read a PRG or visual class library from the scoped workspace.
     fn read_class_library(&mut self, _path: &str, _source: &str) -> Result<ClassLibrary, String> {
         Err("opening a class library requires a scoped workspace".into())
+    }
+
+    /// Read a text include relative to its declaring PRG or include file.
+    fn read_include(&mut self, _name: &str, _source: &str) -> Result<ProjectSource, String> {
+        Err("#INCLUDE requires a scoped project workspace".into())
+    }
+
+    /// Resolve a table or index within a workspace that allows data commands.
+    fn data_path(
+        &mut self,
+        _name: &str,
+        _extension: &str,
+        _source: &str,
+        _create: bool,
+    ) -> Result<Option<PathBuf>, String> {
+        Ok(None)
     }
 
     /// Return table bytes and their display path within the host's workspace.
@@ -271,15 +306,26 @@ pub fn run_project_startup_in_session(
     session
         .run_program(source, Some(host), None, output)
         .map_err(Error::into_unhandled)?;
-    session.procedural.inherited = session
-        .variables
-        .into_iter()
-        .filter(|(_, variable)| !variable.local)
-        .map(|(name, variable)| (name, variable.value.borrow().clone()))
-        .collect();
-    session.procedural.startup_work_left = Some(session.string_work_left);
-    session.procedural.data = session.data;
-    Ok(session.procedural)
+    Ok(session.into_procedural())
+}
+
+/// Execute an already lowered module with the same project runtime as PRG source.
+pub fn run_compiled_startup(
+    ir: &HeritageIrV1,
+    name: &str,
+    host: &mut dyn ProjectHost,
+    output: &mut dyn Write,
+    data: DataSession,
+) -> Result<ProceduralState, Error> {
+    let mut session = CommandSession {
+        program_name: name.into(),
+        data,
+        ..CommandSession::default()
+    };
+    session
+        .run_parsed(&ir.diagnostics, &ir.program, Some(host), None, output, None)
+        .map_err(Error::into_unhandled)?;
+    Ok(session.into_procedural())
 }
 
 /// Runs a project call and preserves structured errors for the caller's handlers.
@@ -384,6 +430,18 @@ impl CommandSession {
         self.data.open_work_areas()
     }
 
+    fn into_procedural(mut self) -> ProceduralState {
+        self.procedural.inherited = self
+            .variables
+            .into_iter()
+            .filter(|(_, variable)| !variable.local)
+            .map(|(name, variable)| (name, variable.value.borrow().clone()))
+            .collect();
+        self.procedural.startup_work_left = Some(self.string_work_left);
+        self.procedural.data = self.data;
+        self.procedural
+    }
+
     fn run_program<'run>(
         &mut self,
         source: &str,
@@ -391,8 +449,13 @@ impl CommandSession {
         files: Option<FileIo>,
         output: &'run mut dyn Write,
     ) -> Result<(), Error> {
-        let program = syntax::parse(source)?;
-        self.run_parsed(source, &program, host, files, output, None)
+        let mut host = host;
+        let expanded = match &mut host {
+            Some(host) => preprocessor::preprocess(source, &self.program_name, Some(&mut **host))?,
+            None => preprocessor::preprocess(source, &self.program_name, None)?,
+        };
+        let program = syntax::parse(&expanded)?;
+        self.run_parsed(&expanded, &program, host, files, output, None)
             .map(drop)
     }
 
@@ -441,6 +504,7 @@ impl CommandSession {
             exact: self.exact,
             steps_left: MAX_STEPS,
             nesting: 0,
+            scan: None,
             string_work_left: self.string_work_left,
         };
         for name in &program.parameters {
@@ -461,10 +525,10 @@ impl CommandSession {
         self.procedural.on_error = runtime.handlers.on_error;
         self.procedural.last_message = runtime.handlers.last_message;
         self.procedural.objects = runtime.objects;
-        result.map(|flow| match flow {
-            Flow::Return(value) => value,
-            Flow::Next => Value::Logical(true),
-            Flow::Loop | Flow::Exit => unreachable!("parser confines LOOP and EXIT to loops"),
+        result.and_then(|flow| match flow {
+            Flow::Return(value) => Ok(value),
+            Flow::Next => Ok(Value::Logical(true)),
+            Flow::Loop | Flow::Exit => Err(Error::new(1, "loop control outside a loop")),
         })
     }
 }
@@ -545,6 +609,7 @@ struct Runtime<'out, 'host, 'form> {
     steps_left: usize,
     nesting: usize,
     string_work_left: usize,
+    scan: Option<ScanRow>,
 }
 
 enum Flow {
@@ -595,6 +660,7 @@ impl<'form> Runtime<'_, '_, 'form> {
         path: Option<&Expr>,
         area: Option<&AreaSelector>,
         alias: Option<&str>,
+        noupdate: bool,
         line: usize,
     ) -> Result<(), Error> {
         let number = {
@@ -611,26 +677,60 @@ impl<'form> Runtime<'_, '_, 'form> {
             return Err(Error::new(line, "USE file name must be character data"));
         };
         let alias = alias.map_or_else(|| file_alias(&path), str::to_owned);
-        let (path, bytes) = self
-            .host
-            .as_deref_mut()
-            .ok_or_else(|| Error::new(line, "opening a table requires a scoped table loader"))?
-            .read_table_asset(&path, &self.program.name)
-            .map_err(|message| Error::new(line, message))?;
+        let disk_path = self.data_path(&path, "dbf", false, line)?;
+        let (path, bytes) = if let Some(host) = self.host.as_deref_mut() {
+            host.read_table_asset(&path, &self.program.name)
+                .map_err(|message| Error::new(line, message))?
+        } else if let Some(disk_path) = &disk_path {
+            let bytes = super::data_session::storage::read(disk_path)
+                .map_err(|message| Error::new(line, message))?;
+            (path.to_string(), bytes)
+        } else {
+            return Err(Error::new(
+                line,
+                "opening a table requires a scoped table loader",
+            ));
+        };
         if bytes.len() > MAX_TABLE_INPUT_BYTES {
             return Err(Error::new(line, "table input limit exceeded"));
         }
         let table = Table::parse(&bytes)
-            .map_err(|error| Error::new(line, format!("invalid DBF: {error}")))?;
+            .map_err(|error| Error::new(line, format!("invalid DBF: {error}")))?
+            .into_owned();
+        let disk = disk_path
+            .map(|path| super::data_session::storage::DiskTable::open(path, bytes, !noupdate))
+            .transpose()
+            .map_err(|message| Error::new(line, message))?;
+        let number = {
+            let data = self.data.lock();
+            if matches!(area, Some(AreaSelector::Number(0))) {
+                data.free_number()
+            } else {
+                number
+            }
+        };
+        let mut image = WorkArea::new(Some(alias.clone()), table.clone(), self.data.deleted());
+        image.disk = disk.clone();
+        let indexes = self.open_indexes(number, Arc::new(image), line)?;
         let mut data = self.data.lock();
-        let number = if matches!(area, Some(AreaSelector::Number(0))) {
-            data.free_number()
+        let indexes = if let Some(disk) = &disk {
+            data.areas
+                .values()
+                .find(|area| {
+                    area.disk
+                        .as_ref()
+                        .is_some_and(|open| open.path == disk.path && open.bytes == disk.bytes)
+                })
+                .map_or(indexes, |area| Arc::clone(&area.indexes))
         } else {
-            number
+            indexes
         };
         data.insert(number, Some(alias), table, Some(path))
-            .map(drop)
-            .map_err(|message| Error::new(line, message))
+            .map_err(|message| Error::new(line, message))?;
+        let opened = data.areas.get_mut(&number).expect("open table");
+        opened.disk = disk;
+        opened.indexes = indexes;
+        Ok(())
     }
 
     fn variable(&self, name: &str) -> Option<&Variable> {
@@ -783,6 +883,7 @@ impl<'form> Runtime<'_, '_, 'form> {
                     match value {
                         Value::Character(text) => self.write(&text, line)?,
                         Value::Number(number) => self.write(&number.to_string(), line)?,
+                        Value::Date(date) => self.write(&String::from_utf8_lossy(&date), line)?,
                         Value::Logical(true) => self.write(".T.", line)?,
                         Value::Logical(false) => self.write(".F.", line)?,
                         Value::Null => self.write(".NULL.", line)?,
@@ -865,8 +966,34 @@ impl<'form> Runtime<'_, '_, 'form> {
             Command::Deleted(on) => {
                 self.data.set_deleted(*on);
             }
-            Command::Use { path, area, alias } => {
-                self.use_table(path.as_ref(), area.as_ref(), alias.as_deref(), line)?;
+            Command::EngineBehavior(behavior) => self.data.set_engine_behavior(*behavior),
+            Command::CreateTable(path, fields) => self.create_table(path, fields, line)?,
+            Command::AppendBlank => self.edit_table(Edit::Append, line)?,
+            Command::Replace(fields, condition) => {
+                self.edit_table(Edit::Replace(fields, condition.as_ref()), line)?
+            }
+            Command::Mark(deleted, condition) => {
+                self.edit_table(Edit::Mark(*deleted, condition.as_ref()), line)?
+            }
+            Command::Pack => self.edit_table(Edit::Pack, line)?,
+            Command::Sql(source) => self.select_cursor(source, line)?,
+            Command::Dynamic(source) => return self.dynamic_command(source, line),
+            Command::Index(expr, source, target) => self.index_on(expr, source, target, line)?,
+            Command::SetOrder(name) => self.set_order(name.as_deref(), line)?,
+            Command::Seek(expr) => self.seek(expr, line)?,
+            Command::Use {
+                path,
+                area,
+                alias,
+                noupdate,
+            } => {
+                self.use_table(
+                    path.as_ref(),
+                    area.as_ref(),
+                    alias.as_deref(),
+                    *noupdate,
+                    line,
+                )?;
             }
             Command::SelectArea(area) => {
                 let mut data = self.data.lock();
@@ -1082,6 +1209,21 @@ impl<'form> Runtime<'_, '_, 'form> {
         if self.callers.len() >= MAX_CALL_DEPTH {
             return Err(Error::new(line, "routine call depth limit exceeded"));
         }
+        let host = self
+            .host
+            .as_deref_mut()
+            .ok_or_else(|| Error::new(line, "command requires a project workspace"))?;
+        if let Some((name, ir)) =
+            host.enter_compiled_program_from(path, &self.program.name, line)?
+        {
+            let result =
+                self.run_external_program(name.into(), ir.diagnostics, ir.program, arguments, line);
+            self.host
+                .as_deref_mut()
+                .expect("external module has a host")
+                .leave_program();
+            return result;
+        }
         let source = self
             .host
             .as_deref_mut()
@@ -1111,13 +1253,29 @@ impl<'form> Runtime<'_, '_, 'form> {
         line: usize,
     ) -> Result<(), Error> {
         let name: Arc<str> = source.name.into();
+        let expanded = match &mut self.host {
+            Some(host) => preprocessor::preprocess(&source.source, &name, Some(&mut **host)),
+            None => preprocessor::preprocess(&source.source, &name, None),
+        }
+        .map_err(|error| error.with_program(name.to_string()))?;
         let program =
-            syntax::parse(&source.source).map_err(|error| error.with_program(name.to_string()))?;
+            syntax::parse(&expanded).map_err(|error| error.with_program(name.to_string()))?;
+        self.run_external_program(name, expanded, program, arguments, line)
+    }
+
+    fn run_external_program(
+        &mut self,
+        name: Arc<str>,
+        expanded: String,
+        program: syntax::Program,
+        arguments: Vec<Variable>,
+        line: usize,
+    ) -> Result<(), Error> {
         if arguments.len() > program.parameters.len() {
             return Err(Error::new(line, format!("too many arguments to {name}")));
         }
         let frame = Arc::new(ProgramFrame::new(
-            source.source,
+            expanded,
             Arc::clone(&name),
             program.routines,
         ));
@@ -1202,7 +1360,9 @@ impl<'form> Runtime<'_, '_, 'form> {
         match result? {
             Flow::Return(value) => Ok(value),
             Flow::Next => Ok(Value::Logical(true)),
-            Flow::Loop | Flow::Exit => unreachable!("parser confines LOOP and EXIT to loops"),
+            Flow::Loop | Flow::Exit => {
+                Err(Error::new(declaration_line, "loop control outside a loop"))
+            }
         }
     }
 
@@ -1307,9 +1467,13 @@ impl<'form> Runtime<'_, '_, 'form> {
                 };
                 number
             }
-            None => data.active,
+            None => self.scan.as_ref().map_or(data.active, |scan| scan.area),
         };
-        let Some(area) = data.areas.get(&number) else {
+        let scan = self.scan.as_ref().filter(|scan| scan.area == number);
+        let Some(area) = scan
+            .map(|scan| scan.image.as_ref())
+            .or_else(|| data.areas.get(&number))
+        else {
             return Ok(None);
         };
         let Some(field) = area
@@ -1320,48 +1484,8 @@ impl<'form> Runtime<'_, '_, 'form> {
         else {
             return Ok(None);
         };
-        let Some(record) = area.current_record() else {
-            return Ok(Some(Value::Null));
-        };
-        use crate::dbf::Value as FieldValue;
-        let value = record
-            .value(field)
-            .map_err(|error| Error::new(line, error.to_string()))?;
-        Ok(Some(match value {
-            FieldValue::Null | FieldValue::Logical(None) => Value::Null,
-            FieldValue::Logical(Some(value)) => Value::Logical(value),
-            FieldValue::Integer(value) => Value::Number(f64::from(value)),
-            FieldValue::Bytes(raw) if field.kind == b'C' => {
-                let text = match area.table.code_page() {
-                    Some(1252) => decode_windows_1252(raw),
-                    None if area.table.code_page_mark == 0 => decode_windows_1252(raw),
-                    Some(page) => CodePage::try_from(page)
-                        .and_then(|page| page.decode(raw))
-                        .map_err(|error| Error::new(line, error.to_string()))?,
-                    None => return Err(Error::new(line, "unsupported DBF code page")),
-                };
-                Value::Character(text.into())
-            }
-            FieldValue::Bytes(raw) if matches!(field.kind, b'N' | b'F') => {
-                let text = std::str::from_utf8(raw)
-                    .map_err(|error| Error::new(line, error.to_string()))?;
-                let text = text.trim_ascii();
-                if text.is_empty() {
-                    Value::Number(0.0)
-                } else {
-                    let number = text
-                        .parse::<f64>()
-                        .map_err(|error| Error::new(line, error.to_string()))?;
-                    finite(number, line)?
-                }
-            }
-            _ => {
-                return Err(Error::new(
-                    line,
-                    format!("unsupported PRG field type for {name}"),
-                ));
-            }
-        }))
+        let position = scan.map_or(area.position, |scan| scan.position);
+        data_commands::field_value(area, position, field, line).map(Some)
     }
 
     fn object_property(
@@ -1396,6 +1520,10 @@ impl<'form> Runtime<'_, '_, 'form> {
         let line = expr.line;
         match &expr.kind {
             ExprKind::Literal(value) => Ok(value.clone()),
+            ExprKind::Macro(name) => {
+                let source = self.macro_value(name, line)?;
+                self.evaluate_text(&source, line)
+            }
             ExprKind::Variable(name) if name == "THIS" && self.object_method.is_some() => Ok(
                 Value::Object(self.object_method.as_ref().expect("object method").receiver),
             ),
@@ -1548,6 +1676,7 @@ impl<'form> Runtime<'_, '_, 'form> {
                 Ok(Value::Logical((left == right) != (op == Op::NotEqual)))
             }
             (Value::Logical(left), Value::Logical(right)) => comparison(op, left.cmp(&right), line),
+            (Value::Date(left), Value::Date(right)) => comparison(op, left.cmp(&right), line),
             _ => Err(Error::vfp(
                 line,
                 DATA_TYPE_MISMATCH,
@@ -1557,6 +1686,9 @@ impl<'form> Runtime<'_, '_, 'form> {
     }
 
     fn call(&mut self, function: Function, args: &[Expr], line: usize) -> Result<Value, Error> {
+        if !function.arity().contains(&args.len()) {
+            return Err(Error::new(line, "invalid function argument count"));
+        }
         match function {
             Function::CreateObject | Function::NewObject => {
                 return self.new_object(matches!(function, Function::NewObject), args, line);
@@ -1607,19 +1739,26 @@ impl<'form> Runtime<'_, '_, 'form> {
                 TableFunction::Deleted => "DELETED()",
                 TableFunction::Eof => "EOF()",
                 TableFunction::Bof => "BOF()",
+                TableFunction::Found => "FOUND()",
             };
             let mut data = self.data.lock();
-            let area = Self::work_area(&mut data, line, operation)?;
+            let scan = self.scan.as_ref().filter(|scan| scan.area == data.active);
+            let area = match scan {
+                Some(scan) => scan.image.as_ref(),
+                None => Self::work_area(&mut data, line, operation)?,
+            };
+            let position = scan.map_or(area.position, |scan| scan.position);
             return Ok(match function {
                 TableFunction::Reccount => Value::Number(area.table.record_count as f64),
                 TableFunction::Fcount => Value::Number(area.table.fields.len() as f64),
                 TableFunction::Cpdbf => {
                     Value::Number(f64::from(area.table.code_page().unwrap_or(0)))
                 }
-                TableFunction::Recno => Value::Number((area.position + 1) as f64),
-                TableFunction::Deleted => Value::Logical(area.deleted()),
-                TableFunction::Eof => Value::Logical(area.eof()),
-                TableFunction::Bof => Value::Logical(area.before_first),
+                TableFunction::Recno => Value::Number((position + 1) as f64),
+                TableFunction::Deleted => Value::Logical(area.table.deleted_at(position)),
+                TableFunction::Eof => Value::Logical(position == area.table.record_count),
+                TableFunction::Bof => Value::Logical(scan.is_none() && area.before_first),
+                TableFunction::Found => Value::Logical(area.found),
             });
         }
         let first = self.eval(&args[0])?;
@@ -1629,6 +1768,7 @@ impl<'form> Runtime<'_, '_, 'form> {
                     Value::Character(text) => text.trim_ascii().is_empty(),
                     Value::Number(number) => number == 0.0,
                     Value::Logical(logical) => !logical,
+                    Value::Date(date) => date == *b"        ",
                     Value::Null
                     | Value::Object(_)
                     | Value::FormObject(..)
@@ -1648,6 +1788,7 @@ impl<'form> Runtime<'_, '_, 'form> {
                     match &*variable.value.borrow() {
                         Value::Character(_) => "C",
                         Value::Number(_) => "N",
+                        Value::Date(_) => "D",
                         Value::Logical(_) => "L",
                         Value::Null => "X",
                         Value::Object(_) | Value::FormObject(..) | Value::Exception(_) => "O",
@@ -1661,6 +1802,16 @@ impl<'form> Runtime<'_, '_, 'form> {
                     "U"
                 };
                 return Ok(Value::Character(kind.into()));
+            }
+            Function::Evaluate => {
+                let Value::Character(expression) = first else {
+                    return Err(Error::vfp(
+                        line,
+                        DATA_TYPE_MISMATCH,
+                        "EVALUATE requires character data",
+                    ));
+                };
+                return self.evaluate_text(&expression, line);
             }
             Function::EvalLiteral => {
                 let Value::Character(text) = first else {
@@ -2109,6 +2260,7 @@ USE
             exact: false,
             steps_left: MAX_STEPS,
             nesting: 0,
+            scan: None,
             string_work_left: MAX_STRING_WORK_BYTES,
         };
         runtime.data.lock().insert(1, None, table, None).unwrap();

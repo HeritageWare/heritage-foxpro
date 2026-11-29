@@ -20,11 +20,28 @@ pub(super) struct ObjectId(usize);
 /// Workspace-relative class library contents resolved by a project host.
 pub enum ClassLibrary {
     Program(super::ProjectSource),
+    Compiled {
+        name: String,
+        ir: super::ir::HeritageIrV1,
+    },
     Visual {
         name: String,
         table: Vec<u8>,
         memo: Vec<u8>,
     },
+}
+
+fn compiled_library(
+    name: String,
+    ir: super::ir::HeritageIrV1,
+) -> (Arc<str>, Arc<ProgramFrame>, HashMap<String, Arc<Class>>) {
+    let name: Arc<str> = name.into();
+    let frame = Arc::new(ProgramFrame::new(
+        ir.diagnostics,
+        Arc::clone(&name),
+        ir.program.routines,
+    ));
+    (name, frame, ir.program.classes)
 }
 
 #[derive(Clone)]
@@ -260,16 +277,16 @@ impl Runtime<'_, '_, '_> {
             .map_err(|message| Error::new(line, message))?;
         let (name, frame, classes) = match input {
             ClassLibrary::Program(program) => {
-                let name: Arc<str> = program.name.into();
-                let parsed = syntax::parse(&program.source)
-                    .map_err(|error| error.with_program(name.to_string()))?;
-                let frame = Arc::new(ProgramFrame::new(
-                    program.source,
-                    Arc::clone(&name),
-                    parsed.routines,
-                ));
-                (name, frame, parsed.classes)
+                let ir = super::ir::HeritageIrV1::compile(
+                    &program.source,
+                    &program.name,
+                    self.host
+                        .as_deref_mut()
+                        .map(|host| &mut *host as &mut dyn super::ProjectHost),
+                )?;
+                compiled_library(program.name, ir)
             }
+            ClassLibrary::Compiled { name, ir } => compiled_library(name, ir),
             ClassLibrary::Visual { name, table, memo } => {
                 let name: Arc<str> = name.into();
                 let classes = visual_classes(&table, &memo, line)
@@ -468,7 +485,10 @@ impl Runtime<'_, '_, '_> {
         frame: &Arc<ProgramFrame>,
     ) -> Result<(), Error> {
         let line = property.value.line;
-        let (name, parents) = property.path.split_last().expect("property has a name");
+        let (name, parents) = property
+            .path
+            .split_last()
+            .ok_or_else(|| Error::new(property.value.line, "property has no name"))?;
         for parent in parents {
             let Value::Object(child) = self.objects.get(target, parent, line)? else {
                 return Err(Error::new(
