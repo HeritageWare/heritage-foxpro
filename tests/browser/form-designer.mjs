@@ -98,6 +98,38 @@ try {
   await expect(standard.getByRole("button", { name: "Class Browser" })).toBeDisabled();
   await expect(page.getByText("Inspector", { exact: true })).toHaveCount(0);
 
+  // Heritage extension: View → Theme switches the appearance live; Modern is the default.
+  const theme = () => page.evaluate(() => document.documentElement.dataset.theme);
+  const viewMenu = menubar.getByRole("menu", { name: "View", exact: true });
+  const modernTheme = viewMenu.getByRole("menuitemradio", { name: "Modern Theme", exact: true });
+  const classicTheme = viewMenu.getByRole("menuitemradio", { name: "Classic (VFP 9) Theme", exact: true });
+  expect(await theme()).toBe("modern");
+  await expect(page.locator("body")).toHaveCSS("font-family", /-apple-system/);
+  await menubar.getByRole("menuitem", { name: "View", exact: true }).click();
+  await expect(modernTheme).toHaveAttribute("aria-checked", "true");
+  await expect(classicTheme).toHaveAttribute("aria-checked", "false");
+  await classicTheme.click();
+  await expect(viewMenu).toBeHidden();
+  expect(await theme()).toBe("classic");
+  await expect(page.locator("body")).toHaveCSS("font-family", /Tahoma/);
+  await expect(standard.locator("button.tool")).toHaveCount(20);
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await expect.poll(theme).toBe("classic");
+  // Keyboard: ArrowUp on the heading opens View at its last item; ArrowUp again reaches Modern.
+  await menubar.getByRole("menuitem", { name: "View", exact: true }).focus();
+  await page.keyboard.press("ArrowUp");
+  await expect(classicTheme).toBeFocused();
+  await expect(classicTheme).toHaveAttribute("aria-checked", "true");
+  await page.keyboard.press("ArrowUp");
+  await expect(modernTheme).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(viewMenu).toBeHidden();
+  expect(await theme()).toBe("modern");
+  expect(await page.evaluate(() => localStorage.getItem("heritage.vfp.theme"))).toBe("modern");
+  await expect(page.locator("body")).toHaveCSS("font-family", /-apple-system/);
+  await expect(standard.locator("button.tool")).toHaveCount(20);
+  expect(pageErrors).toEqual([]);
+
   await menu("Help", "Coverage");
   const coverage = page.getByRole("dialog", { name: "Coverage" });
   const inventory = coverage.getByLabel("Inventory");
@@ -477,6 +509,72 @@ try {
   await expect(codeEditor.getByRole("option", { name: "NAME Field", exact: true })).toBeVisible();
   await sourceCode.fill("REPLACE TO");
   await expect(codeEditor.getByRole("option", { name: "TOTAL Field", exact: true })).toBeVisible();
+
+  // Regression: scrolling a long file with horizontal overflow must keep textarea, syntax overlay,
+  // and line numbers aligned and transparent in both Modern and Classic themes (no 1-line drift).
+  const longLines = Array.from({ length: 245 }, (_, index) => {
+    const row = index + 1;
+    if (row === 228) return "THISFORM.Release && LINE_228_TARGET";
+    if (row === 229) return "ENDPROC && LINE_229_INTACT";
+    return `* Line ${row} ${"*".repeat(120)}`;
+  });
+  for (const targetTheme of [modernTheme, classicTheme]) {
+    await menubar.getByRole("menuitem", { name: "View", exact: true }).click();
+    await targetTheme.click();
+    await sourceCode.fill(longLines.join("\n"));
+    const metrics = await page.evaluate(async () => {
+      const input = document.getElementById("code-input");
+      const paint = document.getElementById("code-highlight");
+      const lines = document.getElementById("code-lines");
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      input.scrollTop = input.scrollHeight;
+      input.scrollLeft = 80;
+      input.dispatchEvent(new Event("scroll"));
+      const iStyle = getComputedStyle(input);
+      const pStyle = getComputedStyle(paint);
+      const lStyle = getComputedStyle(lines);
+      return {
+        inputColor: iStyle.color,
+        lineHeightsMatch: iStyle.lineHeight === pStyle.lineHeight && iStyle.lineHeight === lStyle.lineHeight,
+        paddingTopMatch: iStyle.paddingTop === pStyle.paddingTop && iStyle.paddingTop === lStyle.paddingTop,
+        scrollTopSynced: input.scrollTop > 100 && paint.scrollTop === input.scrollTop && lines.scrollTop === input.scrollTop,
+        scrollLeftSynced: input.scrollLeft > 0 && paint.scrollLeft === input.scrollLeft,
+      };
+    });
+    expect(metrics).toEqual({
+      inputColor: "rgba(0, 0, 0, 0)",
+      lineHeightsMatch: true,
+      paddingTopMatch: true,
+      scrollTopSynced: true,
+      scrollLeftSynced: true,
+    });
+    const lineInput = codeEditor.getByRole("spinbutton", { name: "Go to line" });
+    await menu("Edit", /^Go To Line…/);
+    await lineInput.fill("228");
+    await lineInput.press("Enter");
+    await expect(page.getByText("Line 228, Column 1")).toBeVisible();
+    // Verify rendered line 228 in the highlight overlay aligns with line 228 in the textarea.
+    const visualClick = await page.evaluate(() => {
+      const input = document.getElementById("code-input");
+      const paint = document.getElementById("code-highlight");
+      const lineHeight = Number.parseFloat(getComputedStyle(input).lineHeight);
+      const padTop = Number.parseFloat(getComputedStyle(input).paddingTop);
+      const rect = input.getBoundingClientRect();
+      const y = rect.top + padTop + (227 * lineHeight) - input.scrollTop + (lineHeight / 2);
+      const x = rect.left + 14;
+      return { x, y, scrollDrift: Math.abs(paint.scrollTop - input.scrollTop) };
+    });
+    expect(visualClick.scrollDrift).toBe(0);
+    await page.mouse.click(visualClick.x, visualClick.y);
+    await expect(page.getByText(/^Line 228, Column /)).toBeVisible();
+    await sourceCode.press("Delete");
+    const afterDelete = (await sourceCode.inputValue()).split("\n");
+    expect(afterDelete[227]).not.toBe("THISFORM.Release && LINE_228_TARGET");
+    expect(afterDelete[228]).toBe("ENDPROC && LINE_229_INTACT");
+  }
+  await menubar.getByRole("menuitem", { name: "View", exact: true }).click();
+  await modernTheme.click();
+
   await sourceCode.fill(originalCode.replace("'Main'", "'Edited Main'"));
   const lineNumber = codeEditor.getByRole("spinbutton", { name: "Go to line" });
   await expect(lineNumber).toBeHidden();

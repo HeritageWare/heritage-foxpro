@@ -18,11 +18,43 @@
   };
   const keys = { n: "new", o: "open", w: "close", s: "save", f: "source-find", g: "source-line", d: "do" };
   const workspace = window.menuWorkspace;
+  // Heritage extension: View → Modern / Classic (VFP 9) theme. Appearance only; layout and state are untouched.
+  const themeKey = "heritage.vfp.theme";
+  const themes = ["modern", "classic"];
   let catalog;
   let opened;
   let focusBeforeMenu;
   let lastTarget = null;
   let refreshFrame = 0;
+
+  function currentTheme() {
+    const theme = document.documentElement.dataset.theme;
+    return themes.includes(theme) ? theme : "modern";
+  }
+
+  function applyTheme(theme, persist = false) {
+    if (!themes.includes(theme)) return;
+    document.documentElement.dataset.theme = theme;
+    if (!persist) return;
+    try {
+      localStorage.setItem(themeKey, theme);
+    } catch {
+      // Storage can be unavailable (private mode, quota); the theme still applies for this session.
+    }
+  }
+
+  function storedTheme() {
+    try {
+      return localStorage.getItem(themeKey);
+    } catch {
+      return null;
+    }
+  }
+
+  applyTheme(themes.includes(storedTheme()) ? storedTheme() : "modern");
+  window.addEventListener("storage", (event) => {
+    if (event.key === themeKey) applyTheme(themes.includes(event.newValue) ? event.newValue : "modern");
+  });
 
   function shortcutLabel(action) {
     const shortcut = shortcuts[action];
@@ -73,7 +105,7 @@
       if (action === "cut" || action === "clear") return Boolean(editable(target) && selection);
       return Boolean(editable(target));
     }
-    if (action.startsWith("window:")) return true;
+    if (action.startsWith("window:") || action.startsWith("theme:")) return true;
     if (action.startsWith("source-")) return state.codeEditor;
     switch (action) {
       case "new": return state.canCreate;
@@ -147,6 +179,8 @@
         document.execCommand(editName[action] ?? action);
       }
       scheduleRefresh();
+    } else if (action.startsWith("theme:")) {
+      applyTheme(action.slice("theme:".length), true);
     } else if (action === "coverage") {
       window.coverageCatalog.open(catalog, openDocumentation);
     } else if (action === "about") {
@@ -188,9 +222,11 @@
 
   function menuItem(label, action, state, entry = {}) {
     const button = node("button", null, "menu-item");
+    const radio = action?.startsWith("theme:");
     button.type = "button";
     button.tabIndex = -1;
-    button.setAttribute("role", "menuitem");
+    button.setAttribute("role", radio ? "menuitemradio" : "menuitem");
+    if (radio) button.setAttribute("aria-checked", String(Boolean(entry.checked)));
     const available = enabled(action, state, focusBeforeMenu);
     button.setAttribute("aria-disabled", String(!available));
     if (entry.note) button.title = entry.note;
@@ -201,7 +237,7 @@
     button.append(iconCell, node("span", label, "menu-label"));
     const key = shortcutLabel(action);
     if (key) button.append(node("span", key, "menu-key"));
-    if (entry.checked) button.setAttribute("aria-current", "true");
+    if (entry.checked && !radio) button.setAttribute("aria-current", "true");
     button.addEventListener("click", () => {
       if (!available) return;
       const target = focusBeforeMenu;
@@ -226,7 +262,8 @@
       if (!contextAllows(entry.context, state)) continue;
       if (separator && items.length) items.push(node("hr"));
       separator = false;
-      items.push(menuItem(entry.title ?? entry.label, entry.action, state, entry));
+      const checked = entry.action?.startsWith("theme:") ? entry.action === `theme:${currentTheme()}` : entry.checked;
+      items.push(menuItem(entry.title ?? entry.label, entry.action, state, { ...entry, checked }));
     }
     if (group.source.label === "Window") {
       const open = workspace.windows();
@@ -328,6 +365,7 @@
   });
   window.refreshWorkspaceMenus = scheduleRefresh;
   window.workspaceShortcut = shortcutLabel;
+  window.workspaceTheme = { get: currentTheme, set: (theme) => applyTheme(theme, true) };
   fetch("/menu-catalog.json").then((response) => {
     if (!response.ok) throw new Error("Menu catalog unavailable.");
     return response.json();

@@ -84,7 +84,10 @@
       {"label": "Color Palette Toolbar", "status": "pending", "context": "designer", "icon": "color-palette"},
       {"label": "Show Position", "status": "pending", "context": "designer"},
       null,
-      {"label": "Toolbars…", "id": "_MVI_TOOLB", "status": "partial", "note": "Shows, hides, and resets built-in toolbars, with Large buttons and ToolTips options. Custom toolbars and command customization are pending.", "action": "toolbars"}
+      {"label": "Toolbars…", "id": "_MVI_TOOLB", "status": "partial", "note": "Shows, hides, and resets built-in toolbars, with Large buttons and ToolTips options. Custom toolbars and command customization are pending.", "action": "toolbars"},
+      null,
+      {"label": "Modern Theme", "status": "implemented", "note": "Applies the default Modern desktop appearance. Menus, toolbars, windows and behavior are unchanged; the choice is saved in this browser.", "action": "theme:modern", "extension": true},
+      {"label": "Classic (VFP 9) Theme", "status": "implemented", "note": "Applies the Win32 Visual FoxPro 9 appearance with 3D bevels, Tahoma and pixel icons. Open windows and edits are preserved.", "action": "theme:classic", "extension": true}
     ]},
     {"label": "Format", "context": "format", "sources": ["system", "format", "reportLayout"], "items": [
       {"label": "Font…", "status": "pending"},

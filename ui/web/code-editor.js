@@ -417,6 +417,10 @@
     paint.scrollLeft = input.scrollLeft;
   }
 
+  if (typeof ResizeObserver === "function") {
+    new ResizeObserver(() => syncScroll()).observe(input);
+  }
+
   function schedulePaint() {
     if (frame) return;
     frame = requestAnimationFrame(() => {
@@ -778,6 +782,8 @@
     }
     const at = all.slice(0, number - 1).reduce((offset, line) => offset + line.length + 1, 0);
     selectRange(at, at);
+    input.scrollLeft = 0;
+    syncScroll();
     note("");
   }
 
