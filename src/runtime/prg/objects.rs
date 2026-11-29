@@ -219,7 +219,12 @@ impl Objects {
             .ok_or_else(|| Error::new(line, "FOR EACH requires an array or Collection"))
     }
 
-    fn system_object(&mut self, screen: bool, line: usize) -> Result<ObjectId, Error> {
+    fn system_object(
+        &mut self,
+        screen: bool,
+        workspace: &std::path::Path,
+        line: usize,
+    ) -> Result<ObjectId, Error> {
         if let Some(id) = if screen {
             self.screen
         } else {
@@ -244,7 +249,27 @@ impl Objects {
         } else {
             instance.properties.extend([
                 ("NAME".into(), Value::Character("Visual FoxPro".into())),
-                ("VERSION".into(), Value::Character("09.00".into())),
+                ("VERSION".into(), Value::Character("9.0".into())),
+                (
+                    "SERVERNAME".into(),
+                    Value::Character("Heritage FoxPro".into()),
+                ),
+                ("CAPTION".into(), Value::Character("Heritage FoxPro".into())),
+                ("STATUSBAR".into(), Value::Logical(true)),
+                (
+                    "DEFAULTFILEPATH".into(),
+                    Value::Character(workspace.to_string_lossy().into_owned().into()),
+                ),
+                (
+                    "FULLNAME".into(),
+                    Value::Character(
+                        workspace
+                            .join(format!("heritage-foxpro{}", std::env::consts::EXE_SUFFIX))
+                            .to_string_lossy()
+                            .into_owned()
+                            .into(),
+                    ),
+                ),
                 ("ACTIVEFORM".into(), Value::Null),
                 ("LANGUAGEOPTIONS".into(), Value::Number(0.0)),
                 ("VISIBLE".into(), Value::Logical(true)),
@@ -335,7 +360,14 @@ impl Runtime<'_, '_, '_> {
             "_TALLY" | "_MLINE" => Value::Number(0.0),
             "_PAGENO" => Value::Number(1.0),
             "_SCREEN" | "_VFP" => {
-                Value::Object(self.objects.system_object(name == "_SCREEN", line)?)
+                let workspace = self
+                    .workspace_root()
+                    .unwrap_or_else(|| std::path::Path::new("."))
+                    .to_path_buf();
+                Value::Object(
+                    self.objects
+                        .system_object(name == "_SCREEN", &workspace, line)?,
+                )
             }
             _ => return Ok(None),
         }))
@@ -529,22 +561,32 @@ impl Runtime<'_, '_, '_> {
             source = self.load_library(&library, &source, line)?;
             first_arg = 2;
         }
-        let args = self.object_arguments(&expressions[first_arg..])?;
+        let args = self.bind_call_arguments(&expressions[first_arg..], false)?;
+        self.construct_object(
+            ObjectSetup {
+                class_name: &name,
+                name: &name,
+                definition: None,
+                source: &source,
+                external,
+                parent: Value::Null,
+            },
+            args,
+            line,
+        )
+    }
+
+    fn construct_object(
+        &mut self,
+        setup: ObjectSetup<'_>,
+        args: Vec<Variable>,
+        line: usize,
+    ) -> Result<Value, Error> {
+        let parent = setup.parent.clone();
+        let name = setup.name;
         let mut construction = Construction::default();
         let result = (|| {
-            let object = self.build_object(
-                ObjectSetup {
-                    class_name: &name,
-                    name: &name,
-                    definition: None,
-                    source: &source,
-                    external,
-                    parent: Value::Null,
-                },
-                &mut construction,
-                0,
-                line,
-            )?;
+            let object = self.build_object(setup, &mut construction, 0, line)?;
             for child in std::mem::take(&mut construction.initializers) {
                 if matches!(
                     self.invoke_object(child, "INIT", Vec::new(), line)?,
@@ -558,6 +600,10 @@ impl Runtime<'_, '_, '_> {
                 Value::Logical(false)
             ) {
                 return Ok(Value::Null);
+            }
+            if let Value::Object(parent) = parent {
+                self.objects
+                    .set(parent, name, Value::Object(object), line)?;
             }
             Ok(Value::Object(object))
         })();
@@ -730,6 +776,9 @@ impl Runtime<'_, '_, '_> {
         let mut properties = properties;
         if base == "EMPTY" && class.is_none() {
             properties.clear();
+        }
+        if form_class(base) {
+            properties.insert("VISIBLE".into(), Value::Logical(false));
         }
         if base == "EXCEPTION" {
             let exception = VfpException::default();
@@ -929,35 +978,65 @@ impl Runtime<'_, '_, '_> {
         self.objects.set(target, name, result?, line)
     }
 
-    pub(super) fn object_arguments(&mut self, expressions: &[Expr]) -> Result<Vec<Value>, Error> {
-        expressions
-            .iter()
-            .map(|expression| self.eval(expression))
-            .collect()
-    }
-
     pub(super) fn invoke_object(
         &mut self,
         receiver: ObjectId,
         name: &str,
-        arguments: Vec<Value>,
+        arguments: Vec<Variable>,
         line: usize,
     ) -> Result<Value, Error> {
         let class = self.objects.instance(receiver, line)?.class.clone();
         self.invoke_from(receiver, class, name, arguments, line)
     }
 
+    pub(super) fn call_scoped_method(
+        &mut self,
+        class: &str,
+        method: &str,
+        expressions: &[Expr],
+        line: usize,
+    ) -> Result<Value, Error> {
+        if let Some(ctx) = &self.object_method
+            && let Some(mut current) = ctx.class.clone()
+        {
+            let receiver = ctx.receiver;
+            loop {
+                let parent = current.parent.clone();
+                if current.definition.class.parent == class {
+                    let arguments = self.bind_call_arguments(expressions, false)?;
+                    return self.invoke_from(receiver, parent, method, arguments, line);
+                }
+                let Some(parent) = parent else {
+                    return Err(Error::new(
+                        line,
+                        format!("{class} is not an ancestor class"),
+                    ));
+                };
+                current = parent;
+            }
+        }
+        if self.form_method.is_some() {
+            self.evaluate_arguments(expressions)?;
+            return Ok(Value::Logical(true));
+        }
+        Err(Error::new(line, "scope resolution requires a class method"))
+    }
+
     pub(super) fn do_default(&mut self, expressions: &[Expr], line: usize) -> Result<Value, Error> {
-        let ctx = self
-            .object_method
-            .as_ref()
-            .filter(|ctx| ctx.class.is_some())
-            .ok_or_else(|| Error::new(line, "DODEFAULT requires a class method"))?;
-        let parent = ctx.class.as_ref().and_then(|class| class.parent.clone());
-        let name = ctx.name.clone();
-        let receiver = ctx.receiver;
-        let arguments = self.object_arguments(expressions)?;
-        self.invoke_from(receiver, parent, &name, arguments, line)
+        if let Some(ctx) = &self.object_method
+            && let Some(class) = &ctx.class
+        {
+            let parent = class.parent.clone();
+            let name = ctx.name.clone();
+            let receiver = ctx.receiver;
+            let arguments = self.bind_call_arguments(expressions, false)?;
+            return self.invoke_from(receiver, parent, &name, arguments, line);
+        }
+        if self.form_method.is_some() {
+            self.evaluate_arguments(expressions)?;
+            return Ok(Value::Logical(true));
+        }
+        Err(Error::new(line, "DODEFAULT requires a class method"))
     }
 
     fn invoke_from(
@@ -965,7 +1044,7 @@ impl Runtime<'_, '_, '_> {
         receiver: ObjectId,
         mut class: Option<Arc<Resolved>>,
         name: &str,
-        arguments: Vec<Value>,
+        arguments: Vec<Variable>,
         line: usize,
     ) -> Result<Value, Error> {
         if self.callers.len() >= MAX_CALL_DEPTH {
@@ -986,31 +1065,140 @@ impl Runtime<'_, '_, '_> {
                     name: name.to_owned(),
                 });
                 let caller = std::mem::replace(&mut self.program, frame);
-                let result = self.run_routine(
-                    name,
-                    &routine,
-                    arguments
-                        .into_iter()
-                        .map(|value| Variable::new(true, value))
-                        .collect(),
-                );
+                let result = self.run_routine(name, &routine, arguments);
                 self.program = caller;
                 self.object_method = previous;
                 return result;
             }
             class = current.parent.clone();
         }
-        if let Some(collection) = &mut self.objects.instance_mut(receiver, line)?.collection
-            && matches!(name, "ADD" | "ITEM" | "REMOVE" | "GETKEY")
-        {
-            return collection_method(collection, name, &arguments)
-                .map_err(|error| oop_error(line, error));
-        }
         if name == "INIT" {
             return Ok(Value::Logical(true));
         }
+        if let Some(collection) = &mut self.objects.instance_mut(receiver, line)?.collection
+            && matches!(name, "ADD" | "ITEM" | "REMOVE" | "GETKEY")
+        {
+            let values = arguments
+                .iter()
+                .map(|argument| argument.value.borrow().clone())
+                .collect::<Vec<_>>();
+            return collection_method(collection, name, &values)
+                .map_err(|error| oop_error(line, error));
+        }
+        if matches!(
+            self.objects.instance(receiver, line)?.properties.get("BASECLASS"),
+            Some(Value::Character(base)) if form_class(base)
+        ) {
+            return self.native_form_method(receiver, name, arguments, line);
+        }
         Err(Error::new(line, format!("missing object method {name}")))
     }
+
+    fn native_form_method(
+        &mut self,
+        receiver: ObjectId,
+        name: &str,
+        arguments: Vec<Variable>,
+        line: usize,
+    ) -> Result<Value, Error> {
+        let invalid = || oop_error(line, OopError::InvalidArgument);
+        let values = arguments
+            .iter()
+            .map(|argument| argument.value.borrow().clone())
+            .collect::<Vec<_>>();
+        match (name, values.as_slice()) {
+            ("SHOW", [] | [Value::Number(_)]) => {
+                self.objects
+                    .set(receiver, "VISIBLE", Value::Logical(true), line)?;
+            }
+            ("HIDE" | "RELEASE", []) => {
+                self.objects
+                    .set(receiver, "VISIBLE", Value::Logical(false), line)?;
+            }
+            (
+                "REFRESH" | "SETFOCUS" | "ACTIVATE" | "DEACTIVATE" | "LOAD" | "UNLOAD" | "DESTROY",
+                [],
+            ) => {}
+            ("MOVE", positions) if (2..=4).contains(&positions.len()) => {
+                if !positions
+                    .iter()
+                    .all(|value| matches!(value, Value::Number(_)))
+                {
+                    return Err(invalid());
+                }
+                for (property, value) in ["LEFT", "TOP", "WIDTH", "HEIGHT"]
+                    .into_iter()
+                    .zip(positions)
+                {
+                    self.objects.set(receiver, property, value.clone(), line)?;
+                }
+            }
+            ("ADDPROPERTY", [Value::Character(_), ..]) if arguments.len() <= 2 => {
+                let mut args = vec![Value::Object(receiver)];
+                args.extend(values);
+                return self.object_function(name, &args, line);
+            }
+            ("ADDOBJECT", [Value::Character(child), Value::Character(class), ..]) => {
+                let mut probe = DynamicObject::empty();
+                probe
+                    .add_property(child, None)
+                    .map_err(|error| oop_error(line, error))?;
+                let child = child.to_ascii_uppercase();
+                let class = class.to_ascii_uppercase();
+                let instance = self.objects.instance(receiver, line)?;
+                if instance.properties.len() >= MAX_MEMBERS
+                    || instance.properties.contains_key(&child)
+                {
+                    return Err(invalid());
+                }
+                let source = instance.class.as_ref().map_or_else(
+                    || Arc::clone(&self.program.name),
+                    |class| Arc::clone(&class.definition.frame.name),
+                );
+                return self.construct_object(
+                    ObjectSetup {
+                        class_name: &class,
+                        name: &child,
+                        definition: None,
+                        source: &source,
+                        external: false,
+                        parent: Value::Object(receiver),
+                    },
+                    arguments.into_iter().skip(2).collect(),
+                    line,
+                );
+            }
+            ("SETALL", [Value::Character(property), value, filter @ ..]) => {
+                let filter = match filter {
+                    [] => None,
+                    [Value::Character(class)] => Some(class.as_ref()),
+                    _ => return Err(invalid()),
+                };
+                let property = property.to_ascii_uppercase();
+                let children = self.objects.instances.iter().filter_map(|(&id, instance)| {
+                    let is_child = matches!(instance.properties.get("PARENT"), Some(Value::Object(parent)) if *parent == receiver);
+                    let class_matches = filter.is_none_or(|name| ["CLASS", "BASECLASS"].iter().any(|key| {
+                        matches!(instance.properties.get(*key), Some(Value::Character(class)) if class.eq_ignore_ascii_case(name))
+                    }));
+                    (is_child && class_matches && instance.properties.contains_key(&property)).then_some(id)
+                }).collect::<Vec<_>>();
+                for child in children {
+                    self.objects.set(child, &property, value.clone(), line)?;
+                }
+            }
+            _ => {
+                return Err(Error::new(
+                    line,
+                    format!("missing object method or invalid arguments: {name}"),
+                ));
+            }
+        }
+        Ok(Value::Logical(true))
+    }
+}
+
+fn form_class(name: &str) -> bool {
+    matches!(name, "FORM" | "FORMSET")
 }
 
 fn collection_selector(value: &Value) -> Result<IndexOrKey<'_>, OopError> {

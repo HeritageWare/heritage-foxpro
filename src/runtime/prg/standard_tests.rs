@@ -674,3 +674,336 @@ fn declared_dll_aliases_round_trip_and_report_a_safe_stub_call() {
     assert!(error.message().contains("external DLL function TICKCOUNT"));
     assert_eq!(error.line(), 4);
 }
+
+#[test]
+fn vfp9_explicit_references_follow_the_caller_through_routines_and_methods() {
+    let source = r#"
+        LOCAL amount
+        LOCAL ARRAY values
+        amount = 2
+        values(1) = 10
+        DO increment WITH @m.amount
+        Adjust(@amount, @m.values)
+        adjust(100, values)
+        counter = CREATEOBJECT("Counter", @amount)
+        counter.Advance(@m.amount)
+        ? amount, values(1)
+        RETURN
+
+        PROCEDURE increment(value)
+            value = value + 1
+        ENDPROC
+
+        FUNCTION adjust(value, items)
+            value = value + 2
+            items(1) = items(1) + value
+        ENDFUNC
+
+        DEFINE CLASS Counter AS Custom
+            PROCEDURE Init(value)
+                value = value + 3
+            ENDPROC
+            PROCEDURE Advance(value)
+                DO increment WITH @value
+            ENDPROC
+        ENDDEFINE
+    "#;
+    assert_eq!(output(source), "\r\n9 15");
+
+    let compiled = super::HeritageIrV1::compile(source, "references.prg", None).unwrap();
+    let compiled = super::HeritageIrV1::from_bytes(&compiled.to_bytes().unwrap()).unwrap();
+    let mut bytes = Vec::new();
+    CommandSession::default()
+        .run_parsed(
+            &compiled.diagnostics,
+            &compiled.program,
+            None,
+            None,
+            &mut bytes,
+            None,
+        )
+        .unwrap();
+    assert_eq!(bytes, b"\r\n9 15");
+}
+
+#[test]
+fn vfp9_bare_calls_preserve_array_assignments_and_accept_builtin_reference_operands() {
+    assert_eq!(
+        output(
+            r#"
+            PARAMETERS()
+            SYS(2333, 0)
+            CREATE CURSOR stock (id I, name C(10))
+            AFIELDS(@fields)
+            LOCAL ARRAY values(2), SYS(1)
+            values(1) = 9
+            values(2) = 4
+            SYS(1) = 8
+            ASORT(@values)
+            MESSAGEBOX("Hello")
+            recordObject = CREATEOBJECT("Empty")
+            ADDPROPERTY(recordObject, "Name", "Sample")
+            BINDEVENT(recordObject, "Name", recordObject, "Changed")
+            SET("EXACT")
+            ? fields(2, 1), values(1), values(2), m.SYS(1), recordObject.Name
+            "#
+        ),
+        "\r\nNAME 4 9 8 Sample"
+    );
+
+    let error = run(
+        r#"
+        DECLARE INTEGER FillBuffer IN systemlib STRING @buffer
+        buffer = "initial"
+        FillBuffer(@m.buffer)
+        "#,
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert!(error.message().contains("external DLL function FILLBUFFER"));
+}
+
+#[test]
+fn vfp9_scope_resolution_calls_the_named_ancestor_and_native_form_methods() {
+    let source = r#"
+        oForm = CREATEOBJECT("Dialog")
+        ? oForm.Visible
+        oForm.Show(1)
+        oForm.Move(10, 20, 30, 40)
+        oForm.AddProperty("message", "ready")
+        oForm.AddObject("child", "ChildControl")
+        oForm.SetAll("Caption", "changed", "ChildControl")
+        oForm.Refresh()
+        oForm.SetFocus()
+        ? oForm.Visible, oForm.Left, oForm.Height, oForm.message, oForm.child.Caption
+        n = 1
+        ? oForm.Calculate(@m.n), n
+        oForm.Hide()
+        oForm.Show()
+        oForm.Release()
+        ? oForm.Visible
+        RETURN
+
+        DEFINE CLASS BaseDialog AS Form
+            PROCEDURE Calculate(n)
+                n = n + 2
+                RETURN n
+            ENDPROC
+        ENDDEFINE
+
+        DEFINE CLASS IntermediateDialog AS BaseDialog
+            PROCEDURE Calculate(n)
+                RETURN 99
+            ENDPROC
+        ENDDEFINE
+
+        DEFINE CLASS Dialog AS IntermediateDialog
+            PROCEDURE Calculate(n)
+                Form::Activate()
+                RETURN BaseDialog::Calculate(@n)
+            ENDPROC
+        ENDDEFINE
+
+        DEFINE CLASS ChildControl AS Custom
+            Caption = "initial"
+        ENDDEFINE
+    "#;
+    assert_eq!(
+        output(source),
+        "\r\n.F.\r\n.T. 10 40 ready changed\r\n3 3\r\n.F."
+    );
+}
+
+#[test]
+fn vfp9_select_into_array_retains_types_and_skips_an_empty_result() {
+    assert_eq!(
+        output(
+            r#"
+            CREATE CURSOR stock (id I, caption V(8), price Y, optional C(2) NULL)
+            INSERT INTO stock VALUES (2, "Second", 1.5, .NULL.)
+            INSERT INTO stock VALUES (1, "First", 3.5, "ok")
+            LOCAL ARRAY captured
+            SELECT id, caption, price, optional FROM stock ORDER BY id INTO ARRAY captured
+            ? _TALLY, ALEN(captured, 1), ALEN(captured, 2), ALIAS()
+            ? captured(1,1), ALLTRIM(captured(1,2)), VARTYPE(captured(1,3)), ISNULL(captured(2,4))
+            SELECT id FROM stock WHERE id < 0 INTO ARRAY captured
+            ? _TALLY, ALEN(captured, 2), captured(2,1)
+            "#
+        ),
+        "\r\n2 2 4 STOCK\r\n1 First Y .T.\r\n0 4 2"
+    );
+}
+
+#[test]
+fn vfp9_extended_cursor_fields_use_supported_storage_types() {
+    assert_eq!(
+        output(
+            r#"
+            CREATE CURSOR fields_test (g G, b B, f F, v V(10), t T, q Q(6), w W)
+            INSERT INTO fields_test VALUES ("memo", 2.5, 14, "value", DATETIME(2024,1,2,3,4,5), "bytes", "blob")
+            AFIELDS(schema)
+            ? FCOUNT(), schema(1,2), schema(2,2), schema(3,2), schema(4,3), schema(5,2)
+            ? g, b, f, ALLTRIM(v), HOUR(t), ALLTRIM(q), w
+            "#
+        ),
+        "\r\n7 M B N 10 T\r\nmemo 2.5 14 value 3 bytes blob"
+    );
+}
+
+#[test]
+fn vfp9_array_declarations_set_options_and_headless_application_members() {
+    assert_eq!(
+        output(
+            r#"
+            LOCAL ARRAY localValues
+            PRIVATE ARRAY privateValues
+            PUBLIC ARRAY publicValues
+            PUBLIC ARRAY prior(2)
+            prior(2) = 9
+            EXTERNAL ARRAY prior, unspecified
+            ? ALEN(localValues), ALEN(privateValues), ALEN(publicValues), prior(2), TYPE("unspecified")
+            SET PALETTE OFF
+            SET CLOCK STATUS
+            SET SCOREBOARD ON
+            SET DOHISTORY OFF
+            SET COMPATIBLE FOXPLUS
+            SET COMPATIBLE DB4
+            SET CARRY ON
+            SET SKIP TO stock
+            SET FIELDS TO id, price
+            SET FIELDS OFF
+            SET TOPIC TO "Working with cursors"
+            SET COLOR TO W/B
+            ? SET("PALETTE"), SET("CLOCK"), SET("SCOREBOARD"), SET("DOHISTORY"), SET("COMPATIBLE"), SET("CARRY")
+            ? SET("SKIP"), SET("FIELDS"), SET("FIELDS",1), SET("COLOR")
+            ? JUSTFNAME(_VFP.FullName), _VFP.DefaultFilePath, _VFP.ServerName, _VFP.Version
+            ? _VFP.Caption, _VFP.Visible, _VFP.StatusBar, GETCOLOR(), GETCOLOR(27), GETCOLOR("none")
+            "#
+        ),
+        format!(
+            "\r\n1 1 1 9 U\r\nOFF STATUS ON OFF DB4 ON\r\nstock OFF id, price TO W/B\r\nheritage-foxpro{} . Heritage FoxPro 9.0\r\nHeritage FoxPro .T. .T. 0 27 0",
+            std::env::consts::EXE_SUFFIX
+        )
+    );
+}
+
+#[test]
+fn vfp9_compiled_form_receivers_resolve_collections_and_formset_members() {
+    use std::sync::Arc;
+
+    use super::{FormHost, FormMethod, FormMethodSession, FormObject, FormValue, ProceduralState};
+
+    #[derive(Default)]
+    struct Form {
+        identity: Arc<()>,
+        released: bool,
+        width: Option<f64>,
+        payload_is_null: bool,
+    }
+
+    impl FormHost for Form {
+        fn identity(&self) -> &Arc<()> {
+            &self.identity
+        }
+
+        fn parent(&self, object: FormObject) -> Option<FormObject> {
+            object.0.map(|_| FormObject::ROOT)
+        }
+
+        fn child(&self, object: FormObject, name: &str) -> Option<FormObject> {
+            match (object.0, name) {
+                (None, "PGF1") => Some(FormObject(Some(0))),
+                (None, "GRD1") => Some(FormObject(Some(1))),
+                (None, "__index_controls_1") => Some(FormObject(Some(2))),
+                (None, "OPT1") => Some(FormObject(Some(3))),
+                (Some(0), "__index_pages_1") => Some(FormObject(Some(4))),
+                (Some(1), "__index_columns_1") => Some(FormObject(Some(5))),
+                (Some(3), "Option1") => Some(FormObject(Some(6))),
+                _ => None,
+            }
+        }
+
+        fn property(&self, object: FormObject, name: &str) -> Result<FormValue, String> {
+            match (object.0, name) {
+                (None, "CAPTION") => Ok(FormValue::Character("root".into())),
+                (Some(2), "ENABLED") => Ok(FormValue::Logical(true)),
+                (Some(4), "CAPTION") => Ok(FormValue::Character("page".into())),
+                (Some(5), "WIDTH") => Ok(FormValue::Number(self.width.unwrap_or(20.0))),
+                (Some(6), "CAPTION") => Ok(FormValue::Character("option".into())),
+                _ => Err(format!("unexpected property {name}")),
+            }
+        }
+
+        fn set_property(
+            &mut self,
+            object: FormObject,
+            name: &str,
+            value: FormValue,
+        ) -> Result<(), String> {
+            match (object.0, name, value) {
+                (None, "PAYLOAD", FormValue::Null) => self.payload_is_null = true,
+                (Some(5), "WIDTH", FormValue::Number(width)) => self.width = Some(width),
+                _ => return Err(format!("unexpected assignment to {name}")),
+            }
+            Ok(())
+        }
+
+        fn method(&mut self, _: FormObject, name: &str) -> Result<Option<FormMethod>, String> {
+            if name == "CHANGE" {
+                return FormMethod::compile("LPARAMETERS n\nn = n + 1".into())
+                    .map(Some)
+                    .map_err(|error| error.to_string());
+            }
+            Ok(None)
+        }
+
+        fn native_method(
+            &mut self,
+            object: FormObject,
+            name: &str,
+            _: &[FormValue],
+        ) -> Result<bool, String> {
+            self.released = object == FormObject::ROOT && name == "RELEASE";
+            Ok(self.released)
+        }
+
+        fn released(&self) -> bool {
+            self.released
+        }
+    }
+
+    let method = FormMethod::compile(
+        r#"
+        LOCAL ARRAY data
+        THISFORMSET.Payload = m.data
+        THIS.grd1.Columns(1).Width = 42
+        n = 6
+        THIS.Change(@m.n)
+        ? DODEFAULT(n), Form::Activate(), n
+        ? THISFORMSET.Caption, THIS.pgf1.Pages(1).Caption, THIS.grd1.Columns(1).Width
+        ? THIS.Controls(1).Enabled, THIS.opt1.Buttons(1).Caption
+        THISFORMSET.Release()
+        "#
+        .into(),
+    )
+    .unwrap();
+    let mut form = Form::default();
+    let mut bytes = Vec::new();
+    method
+        .run_in_session(
+            "Activate",
+            None,
+            false,
+            FormObject::ROOT,
+            FormMethodSession {
+                procedural: &mut ProceduralState::default(),
+                host: None,
+                output: &mut bytes,
+                objects: &mut form,
+            },
+        )
+        .unwrap();
+    assert_eq!(bytes, b"\r\n.T. .T. 7\r\nroot page 42\r\n.T. option");
+    assert!(form.released);
+    assert!(form.payload_is_null);
+}

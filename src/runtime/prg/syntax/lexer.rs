@@ -22,6 +22,8 @@ pub(super) enum Token<'a> {
     RightBracket,
     Comma,
     Dot,
+    At,
+    Scope,
     MemoryPrefix,
     Macro(&'a str),
     Dynamic(String),
@@ -142,6 +144,7 @@ fn lex_with_commands(
                 .unwrap_or("")
                 .to_ascii_uppercase();
             let standard = !tail.starts_with('=')
+                && !(keyword == "SET" && tail.starts_with('('))
                 && (super::parser::ui_command(&keyword, &operand).is_some()
                     || match keyword.as_str() {
                         "SET" => !matches!(
@@ -156,6 +159,8 @@ fn lex_with_commands(
                         "APPEND" => operand == "FROM",
                         "ON" => operand == "KEY",
                         "CREATE" => operand == "CURSOR",
+                        "MODIFY" => operand == "DATABASE",
+                        "USE" => !code[keyword.len()..].starts_with(['(', '[']),
                         "PRIVATE" | "PUBLIC" => operand != "ARRAY",
                         "CLEAR" => operand != "EVENTS",
                         _ => false,
@@ -167,6 +172,8 @@ fn lex_with_commands(
                         "SET"
                             | "ON"
                             | "CREATE"
+                            | "MODIFY"
+                            | "USE"
                             | "PRIVATE"
                             | "PUBLIC"
                             | "RELEASE"
@@ -295,7 +302,15 @@ fn command_path<'a>(tokens: &[Located<Token<'_>>], rest: &'a str) -> Option<&'a 
         {
             true
         }
-        [verb, database] if keyword(verb, "OPEN") && keyword(database, "DATABASE") => true,
+        [verb, database]
+            if (keyword(verb, "OPEN") || keyword(verb, "MODIFY"))
+                && keyword(database, "DATABASE")
+                && !["SHARED", "EXCLUSIVE", "NOUPDATE", "NOWAIT", "NOEDIT"]
+                    .iter()
+                    .any(|flag| operand.eq_ignore_ascii_case(flag)) =>
+        {
+            true
+        }
         [verb, database, to]
             if keyword(verb, "SET") && keyword(database, "DATABASE") && keyword(to, "TO") =>
         {
@@ -325,9 +340,25 @@ fn command_path<'a>(tokens: &[Located<Token<'_>>], rest: &'a str) -> Option<&'a 
         {
             true
         }
-        [verb] if keyword(verb, "USE") => !["IN", "ALIAS", "NOUPDATE"]
-            .iter()
-            .any(|word| operand.eq_ignore_ascii_case(word)),
+        [verb, .., marker]
+            if keyword(verb, "USE")
+                && (keyword(marker, "ORDER")
+                    || keyword(marker, "TAG")
+                    || keyword(marker, "OF")) =>
+        {
+            operand.bytes().any(|byte| b"./\\".contains(&byte))
+        }
+        [verb] if keyword(verb, "USE") => ![
+            "IN",
+            "ALIAS",
+            "NOUPDATE",
+            "AGAIN",
+            "SHARED",
+            "EXCLUSIVE",
+            "ORDER",
+        ]
+        .iter()
+        .any(|word| operand.eq_ignore_ascii_case(word)),
         [verb, form] => keyword(verb, "DO") && keyword(form, "FORM"),
         _ => false,
     };
@@ -412,6 +443,7 @@ fn lex_token(rest: &str, line: usize, form_method: bool) -> Result<(Token<'_>, u
         return Ok((Token::Word(word), width));
     }
     if let Some((token, width)) = match bytes {
+        [b':', b':', ..] => Some((Token::Scope, 2)),
         [b'?', b'?', ..] => Some((Token::Print(false), 2)),
         [b'*', b'*', ..] => Some((Token::Symbol(Op::Power), 2)),
         [b'=', b'=', ..] => Some((Token::Symbol(Op::ExactEqual), 2)),
@@ -428,6 +460,7 @@ fn lex_token(rest: &str, line: usize, form_method: bool) -> Result<(Token<'_>, u
         b')' => Token::RightParen,
         b',' => Token::Comma,
         b'.' => Token::Dot,
+        b'@' => Token::At,
         b'+' => Token::Symbol(Op::Add),
         b'-' => Token::Symbol(Op::Subtract),
         b'*' => Token::Symbol(Op::Multiply),

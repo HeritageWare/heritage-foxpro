@@ -80,7 +80,7 @@ pub enum CursorType {
 impl CursorType {
     fn parse(name: &str) -> Option<Self> {
         Some(match name.to_ascii_uppercase().as_str() {
-            "C" | "CHAR" | "CHARACTER" => Self::Character,
+            "C" | "CHAR" | "CHARACTER" | "Q" | "VARBINARY" => Self::Character,
             "V" | "VARCHAR" => Self::Varchar,
             "N" | "NUM" | "NUMERIC" => Self::Numeric,
             "I" | "INT" | "INTEGER" => Self::Integer,
@@ -90,7 +90,7 @@ impl CursorType {
             "L" | "LOGICAL" => Self::Logical,
             "D" | "DATE" => Self::Date,
             "T" | "DATETIME" => Self::DateTime,
-            "M" | "MEMO" => Self::Memo,
+            "M" | "MEMO" | "G" | "GENERAL" | "W" | "BLOB" => Self::Memo,
             _ => return None,
         })
     }
@@ -573,10 +573,7 @@ impl<'a> SqlTokens<'a> {
         } else if !cast
             && matches!(
                 kind,
-                CursorType::Character
-                    | CursorType::Varchar
-                    | CursorType::Numeric
-                    | CursorType::Float
+                CursorType::Character | CursorType::Varchar | CursorType::Numeric
             )
         {
             return Err(CursorError::Syntax("expected field width"));

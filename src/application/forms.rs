@@ -12,7 +12,7 @@ use heritage_foxpro::{
 };
 
 use super::paths::{has_extension, read_input, resolve, scoped_path, sidecar as scoped_sidecar};
-use crate::form_engine::controls_catalog::BaseControlClass;
+use crate::form_engine::controls_catalog::{BaseControlClass, is_ole_control};
 
 pub(crate) const MAX_LIBRARY_COUNT: usize = 16;
 pub(crate) const MAX_INITIALIZERS: usize = 16;
@@ -110,6 +110,18 @@ pub(crate) fn load(input: FormSource, live: bool) -> Result<LoadedForm, Box<dyn 
     let bindings = load_bindings(bindings, input.binding, root, workspace)?;
 
     let form_path = object_path(&form);
+    let form_paths: HashMap<_, _> = formset
+        .as_ref()
+        .into_iter()
+        .flat_map(|formset| {
+            std::iter::once(&form).chain(
+                objects
+                    .iter()
+                    .filter(move |object| live && formset_child(object, formset)),
+            )
+        })
+        .map(|form| (form.name.to_ascii_lowercase(), object_path(form)))
+        .collect();
     let mut tree = ControlTree {
         by_parent: HashMap::new(),
         libraries: &libraries,
@@ -120,23 +132,25 @@ pub(crate) fn load(input: FormSource, live: bool) -> Result<LoadedForm, Box<dyn 
         .filter(|object| standalone_environment(object))
         .map(|object| object.name.to_ascii_lowercase())
         .collect();
-    for mut object in objects
-        .into_iter()
-        .filter(|object| runtime_class(&object.base_class))
-    {
+    for mut object in objects.into_iter().filter(|object| {
+        runtime_class(&object.base_class)
+            || live
+                && formset
+                    .as_ref()
+                    .is_some_and(|set| formset_child(object, set))
+    }) {
         if standalone_environment(&object) {
             object.parent.clone_from(&form_path);
         } else if under_environment(&object, &environment_roots) {
             object.parent = format!("{form_path}.{}", object.parent);
         }
-        if !form.parent.is_empty() {
-            let lower = object.parent.to_ascii_lowercase();
-            let name = form.name.to_ascii_lowercase();
-            if let Some(suffix) = lower.strip_prefix(&name)
-                && (suffix.is_empty() || suffix.starts_with('.'))
-            {
-                object.parent = format!("{form_path}{suffix}");
-            }
+        let head = object.parent.split('.').next().unwrap_or("");
+        if let Some(full_path) = form_paths.get(&head.to_ascii_lowercase())
+            && !formset
+                .as_ref()
+                .is_some_and(|set| head.eq_ignore_ascii_case(&set.name))
+        {
+            object.parent = format!("{full_path}{}", &object.parent[head.len()..]);
         }
         tree.by_parent
             .entry(object.parent.to_ascii_lowercase())
@@ -145,6 +159,9 @@ pub(crate) fn load(input: FormSource, live: bool) -> Result<LoadedForm, Box<dyn 
     }
     tree.add_class_children(&form_path, layers);
     tree.collect(&form_path, &form.name, None, 0)?;
+    if live && let Some(set) = &formset {
+        tree.collect(&set.name, &form.name, None, 0)?;
+    }
     if let Some(root) = workspace {
         load_pictures(root, &form_file, &mut tree.controls);
     }
@@ -276,14 +293,19 @@ pub(super) fn primary_form<'a>(
     for (index, formset) in objects.clone().enumerate().filter(|(_, object)| {
         object.parent.is_empty() && object.base_class.eq_ignore_ascii_case("formset")
     }) {
-        if let Some(child) = objects.clone().position(|object| {
-            object.parent.eq_ignore_ascii_case(&formset.name)
-                && object.base_class.eq_ignore_ascii_case("form")
-        }) {
+        if let Some(child) = objects
+            .clone()
+            .position(|object| formset_child(object, formset))
+        {
             return Ok((child, Some(index)));
         }
     }
     Err("form has no top-level Form or FormSet child Form record".into())
+}
+
+fn formset_child(object: &Object, formset: &Object) -> bool {
+    object.parent.eq_ignore_ascii_case(&formset.name)
+        && object.base_class.eq_ignore_ascii_case("form")
 }
 
 pub(super) fn object_path(object: &Object) -> String {
@@ -315,6 +337,7 @@ impl DynamicClasses {
         name: &str,
         class: &str,
         library: &str,
+        nested: bool,
     ) -> Result<Vec<Object>, String> {
         let native = library.is_empty() && runtime_class(class);
         let (base_class, owner) = if native {
@@ -380,7 +403,7 @@ impl DynamicClasses {
             object.properties.insert("visible".into(), ".F.".into());
         }
         let path = object_path(&object);
-        if !parent.base_class.eq_ignore_ascii_case("form") {
+        if nested {
             place_child(parent, &mut object)?;
         }
         let mut tree = ControlTree {
@@ -673,7 +696,9 @@ pub(super) fn load_pair_bounded(
     *budget -= table.len();
     let memo = read_input(&scoped_path(&sidecar, root)?, MAX_FORM_BYTES.min(*budget))?;
     *budget -= memo.len();
-    let result = if methods {
+    let result = if primary == "vcx" {
+        forms::parse_class_library(&table, &memo, methods)
+    } else if methods {
         forms::parse_with_methods(&table, &memo)
     } else {
         forms::parse(&table, &memo)
@@ -797,9 +822,7 @@ fn native_class(object: &Object) -> bool {
 }
 
 fn ole_control(object: &Object) -> bool {
-    ["olecontrol", "oleboundcontrol"]
-        .iter()
-        .any(|class| object.base_class.eq_ignore_ascii_case(class))
+    is_ole_control(&object.base_class)
 }
 
 fn top_level_classes(objects: &[Object]) -> impl Iterator<Item = &Object> {
@@ -864,16 +887,10 @@ fn under_environment(object: &Object, environments: &HashSet<String>) -> bool {
 
 fn runtime_class(class: &str) -> bool {
     visual_class(class)
-        || [
-            "custom",
-            "olecontrol",
-            "oleboundcontrol",
-            "dataenvironment",
-            "cursor",
-            "relation",
-        ]
-        .iter()
-        .any(|name| class.eq_ignore_ascii_case(name))
+        || is_ole_control(class)
+        || ["custom", "dataenvironment", "cursor", "relation"]
+            .iter()
+            .any(|name| class.eq_ignore_ascii_case(name))
 }
 
 pub(crate) fn project_source(
@@ -885,18 +902,34 @@ pub(crate) fn project_source(
     let objects = load_pair(path, "scx", "sct", live, Some(root))?;
     let (index, formset) = primary_form(objects.iter())?;
     let form = &objects[index];
-    let path_prefix = object_path(form);
+    let formset_object = formset.map(|index| &objects[index]);
+    let form_names: HashSet<_> = std::iter::once(form)
+        .chain(objects.iter().enumerate().filter_map(|(row, object)| {
+            (live && row != index && formset_object.is_some_and(|set| formset_child(object, set)))
+                .then_some(object)
+        }))
+        .map(|object| object.name.to_ascii_lowercase())
+        .collect();
     let environments = objects
         .iter()
         .filter(|object| standalone_environment(object))
         .map(|object| object.name.to_ascii_lowercase())
         .collect();
     let mut reachable = objects.iter().enumerate().filter_map(|(row, object)| {
+        let mut parents = object.parent.split('.');
+        let head = parents.next().unwrap_or("");
+        let in_formset = formset_object.is_some_and(|set| head.eq_ignore_ascii_case(&set.name));
+        let owner = if in_formset {
+            parents.next().unwrap_or("")
+        } else {
+            head
+        };
         (row == index
             || Some(row) == formset
+            || live && formset_object.is_some_and(|set| formset_child(object, set))
             || runtime_class(&object.base_class)
-                && (child_suffix(&object.parent, &path_prefix).is_some()
-                    || child_suffix(&object.parent, &form.name).is_some()
+                && (form_names.contains(&owner.to_ascii_lowercase())
+                    || live && in_formset && object.parent.eq_ignore_ascii_case(head)
                     || standalone_environment(object)
                     || under_environment(object, &environments)))
         .then_some(object)
@@ -1008,6 +1041,7 @@ impl LibraryDiscovery<'_> {
                 &mut definitions.iter().filter(|object| {
                     runtime_class(&object.base_class)
                         || object.base_class.eq_ignore_ascii_case("form")
+                        || object.base_class.eq_ignore_ascii_case("formset")
                 }),
             )?;
         }
@@ -1255,6 +1289,8 @@ fn resolve_data_file<'a>(
 mod tests {
     use super::*;
     use crate::application::designer::Designer;
+    use crate::form_engine::runtime::Session;
+    use heritage_foxpro::prg::{FormHost, FormObject, FormValue};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct Workspace(PathBuf);
@@ -1279,6 +1315,14 @@ mod tests {
         }
 
         fn objects<const N: usize>(&self, relative: &str, rows: &[[&str; N]]) -> PathBuf {
+            self.platform_objects(relative, rows.iter().map(|row| ("WINDOWS", row)))
+        }
+
+        fn platform_objects<'a, const N: usize>(
+            &self,
+            relative: &str,
+            rows: impl IntoIterator<Item = (&'a str, &'a [&'a str; N])>,
+        ) -> PathBuf {
             let fields = [
                 ("PLATFORM", b'C', 8, 0),
                 ("CLASS", b'M', 4, 0),
@@ -1289,13 +1333,16 @@ mod tests {
                 ("PROPERTIES", b'M', 4, 0),
                 ("METHODS", b'M', 4, 0),
                 ("RESERVED3", b'M', 4, 0),
+                ("RESERVED1", b'M', 4, 0),
             ];
             let (bytes, memo) = dbf::create(&fields).unwrap();
             let mut editor = dbf::Editor::new(bytes).unwrap();
             let mut memo = memo.unwrap();
-            for row in rows {
+            for (platform, row) in rows {
                 let record = editor.append_blank().unwrap();
-                editor.set(record, "PLATFORM", b"WINDOWS", false).unwrap();
+                editor
+                    .set(record, "PLATFORM", platform.as_bytes(), false)
+                    .unwrap();
                 for ((name, ..), value) in fields[1..].iter().zip(row) {
                     if !value.is_empty() {
                         let pointer = dbf::append_memo(&mut memo, value.as_bytes()).unwrap();
@@ -1312,6 +1359,184 @@ mod tests {
             fs::write(path.with_extension(extension), memo).unwrap();
             path
         }
+    }
+
+    #[test]
+    fn inherits_declared_windows_class_and_its_children_when_vcx_has_shadow_rows() {
+        let workspace = Workspace::new();
+        let draft = [
+            "container",
+            "",
+            "container",
+            "Stopwatch",
+            "",
+            "Width = 20",
+            "",
+            "",
+            "",
+        ];
+        let timer = [
+            "timer",
+            "",
+            "timer",
+            "Clock",
+            "Stopwatch",
+            "Interval = 100",
+            "",
+            "",
+            "",
+        ];
+        let library = workspace.platform_objects(
+            "samples.vcx",
+            [
+                ("COMMENT", &draft),
+                ("MAC", &draft),
+                ("WINDOWS", &draft),
+                ("WINDOWS", &timer),
+                (
+                    "WINDOWS",
+                    &[
+                        "timer",
+                        "",
+                        "timer",
+                        "DraftOnly",
+                        "Stopwatch",
+                        "",
+                        "",
+                        "",
+                        "",
+                    ],
+                ),
+                (
+                    "WINDOWS",
+                    &[
+                        "container",
+                        "",
+                        "container",
+                        "Stopwatch",
+                        "",
+                        "Width = 80",
+                        "",
+                        "",
+                        "Class",
+                    ],
+                ),
+                (
+                    "WINDOWS",
+                    &[
+                        "timer",
+                        "",
+                        "timer",
+                        "Clock",
+                        "Stopwatch",
+                        "Interval = 500",
+                        "",
+                        "",
+                        "",
+                    ],
+                ),
+            ],
+        );
+        let path = workspace.objects(
+            "watch.scx",
+            &[
+                ["form", "", "form", "Watch", "", "", ""],
+                [
+                    "stopwatch",
+                    "samples.vcx",
+                    "container",
+                    "WatchFace",
+                    "Watch",
+                    "",
+                    "",
+                ],
+            ],
+        );
+        let source = project_source(&workspace.0, &path, true, &[]).unwrap();
+        assert_eq!(source.libraries, [library]);
+        let prepared = load(source, true).unwrap();
+        assert_eq!(prepared.controls.len(), 2);
+        assert_eq!(prepared.controls[0].properties["width"], "80");
+        assert_eq!(prepared.controls[1].name, "WatchFace.Clock");
+        assert_eq!(prepared.controls[1].properties["interval"], "500");
+    }
+
+    #[test]
+    fn live_formset_exposes_both_forms_and_inherited_controls_on_sibling_forms() {
+        let workspace = Workspace::new();
+        let library = workspace.objects(
+            "layout.vcx",
+            &[
+                ["form", "", "form", "SideForm", "", "", ""],
+                [
+                    "olecontrol",
+                    "foreign.ocx",
+                    "olecontrol",
+                    "Tree",
+                    "SideForm",
+                    "",
+                    "",
+                ],
+            ],
+        );
+        let path = workspace.objects(
+            "group.scx",
+            &[
+                [
+                    "formset",
+                    "",
+                    "formset",
+                    "Suite",
+                    "",
+                    "",
+                    "PROCEDURE RightPane.Note.Init\nTHIS.Text = 'from FormSet'\nENDPROC",
+                ],
+                ["form", "", "form", "LeftPane", "Suite", "", ""],
+                [
+                    "SideForm",
+                    "layout.vcx",
+                    "form",
+                    "RightPane",
+                    "sUiTe",
+                    "Left = 45",
+                    "",
+                ],
+                [
+                    "textbox",
+                    "",
+                    "textbox",
+                    "Note",
+                    "rightpane",
+                    "Left = 10",
+                    "",
+                ],
+                ["textbox", "", "textbox", "Note", "Suite.LeftPane", "", ""],
+            ],
+        );
+        let source = project_source(&workspace.0, &path, true, &[]).unwrap();
+        assert_eq!(source.libraries, [library]);
+        let session = Session::open(
+            load(source, true).unwrap(),
+            std::rc::Rc::new(std::cell::RefCell::new(Default::default())),
+        )
+        .unwrap();
+        let root = FormObject::ROOT;
+        let sibling = session.child(root, "rightpane").unwrap();
+        assert_eq!(session.child(root, "leftpane"), Some(root));
+        let note = session.child(sibling, "Note").unwrap();
+        assert_ne!(session.child(root, "Note"), Some(note));
+        assert_eq!(session.parent(note), Some(sibling));
+        assert!(matches!(
+            session.property(note, "Left"),
+            Ok(FormValue::Number(10.0))
+        ));
+        assert!(
+            matches!(session.property(note, "Text"), Ok(FormValue::Character(text)) if &*text == "from FormSet")
+        );
+        let tree = session.child(sibling, "Tree").unwrap();
+        assert!(
+            matches!(session.property(tree, "BaseClass"), Ok(FormValue::Character(class)) if &*class == "olecontrol")
+        );
     }
 
     impl Drop for Workspace {

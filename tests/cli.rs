@@ -2753,7 +2753,8 @@ fn prg_opens_database_metadata_and_calls_stored_procedures() {
     let fixture = Fixture::new(
         "start.prg",
         br#"
-OPEN DATABASE ("store.dbc")
+OPEN DATABASE ("store.dbc") SHARED NOUPDATE
+MODIFY DATABASE store NOWAIT NOEDIT
 ? NOT EMPTY(DBC()), markup(4)
 USE store!stock
 ? ALIAS(), id
@@ -3830,4 +3831,63 @@ GO TOP
     let result = script.invoke(&["run"], &["--data-dir", root.to_str().unwrap()]);
     assert!(!result.status.success(), "{result:?}");
     assert!(String::from_utf8_lossy(&result.stderr).contains("outside the scoped workspace"));
+}
+
+#[test]
+fn stage_7a_prg_reopens_shared_tables_and_selects_into_arrays() {
+    let script = Fixture::new(
+        "reopen.prg",
+        br#"
+CREATE TABLE scores (rank I, label V(12), f F, b B, g G, q Q(4), w W, stamp T)
+INSERT INTO scores (rank, label) VALUES (1, "first")
+INSERT INTO scores (rank, label) VALUES (2, "second")
+INDEX ON rank TAG byrank
+USE ( "scores" ) SHARED ORDER TAG byrank OF scores.cdx DESCENDING AGAIN ALIAS duplicate IN 0 NOUPDATE
+USE scores IN 0 AGAIN ORDER 0 SHARED
+? SELECT("duplicate"), NOT EMPTY(ALIAS(3)), FCOUNT("duplicate"), JUSTFNAME(_VFP.FullName)
+SELECT duplicate
+GO TOP
+? SET("ORDER"), rank, ALIAS()
+LOCAL ARRAY results
+SELECT rank, label FROM duplicate ORDER BY rank INTO ARRAY results
+SYS(2333, 0)
+AFIELDS(@schema)
+? _TALLY, ALEN(results, 2), ALLTRIM(results(1,2)), schema(5,2), schema(8,2)
+"#,
+    );
+    let root = script.0.parent().unwrap();
+    let result = script.invoke(&["run"], &["--data-dir", root.to_str().unwrap()]);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        String::from_utf8(result.stdout).unwrap(),
+        format!(
+            "\r\n2 .T. 8 heritage-foxpro{}\r\nBYRANK 2 DUPLICATE\r\n2 2 first M T",
+            std::env::consts::EXE_SUFFIX
+        )
+    );
+}
+
+#[test]
+fn stage_7a_form_init_runs_with_a_formset_receiver_and_inherited_defaults() {
+    let script = Fixture::new("entry.prg", b"DO FORM dialog.scx\nREAD EVENTS");
+    let root = script.0.parent().unwrap();
+    let (table, memo) = object_pair_with_methods(&[[
+        "form",
+        "",
+        "form",
+        "Dialog",
+        "",
+        "Caption = 'Dialog'\nPayload = .NULL.",
+        r#"PROCEDURE Init
+LOCAL ARRAY payload
+THISFORMSET.Payload = m.payload
+THISFORMSET.Caption = "Updated"
+? DODEFAULT(), Form::Activate(), THISFORMSET.Caption, ISNULL(THISFORMSET.Payload), GETCOLOR(16)
+ENDPROC"#,
+    ]]);
+    fs::write(root.join("dialog.scx"), table).unwrap();
+    fs::write(root.join("dialog.sct"), memo).unwrap();
+    let result = script.invoke(&["run"], &["--data-dir", root.to_str().unwrap()]);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(result.stdout, b"\r\n.T. .T. Updated .T. 16");
 }

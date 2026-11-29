@@ -1053,7 +1053,7 @@ impl Workspace {
             return Err("No runtime entry point for this member type.".into());
         };
         let (session, report) = FormSession::start(target, self.command.data_session())?;
-        if report.has_forms {
+        if report.keep_session {
             self.session = Some(session);
         }
         if report.failed_to_start {
@@ -1332,7 +1332,7 @@ enum FormRun {
 }
 
 struct RunReport {
-    has_forms: bool,
+    keep_session: bool,
     failed_to_start: bool,
     body: String,
 }
@@ -1392,13 +1392,13 @@ impl RunPublisher {
             json(&self.output.text()),
         );
         let mut sender = self.sender.lock().unwrap();
-        if urls.is_empty() && sender.is_some() {
+        if urls.is_empty() && !waiting && sender.is_some() {
             return Ok(());
         }
         if let Some(sender) = sender.take() {
             sender
                 .send(RunReport {
-                    has_forms: true,
+                    keep_session: true,
                     failed_to_start: false,
                     body: body.clone(),
                 })
@@ -1615,7 +1615,7 @@ impl FormSession {
                         .err()
                         .filter(|error| !error.is::<prg::Error>());
                     let _ = sender.send(RunReport {
-                        has_forms: false,
+                        keep_session: false,
                         failed_to_start: failure.is_some(),
                         body: failure.map_or(body, |error| error.to_string()),
                     });
@@ -1843,6 +1843,170 @@ mod tests {
     impl Drop for TempDir {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn project_program_runs_mpr_and_qpr_inside_workspace() {
+        let temp = TempDir::new("menu-and-query-programs");
+        let root = temp.0.canonicalize().unwrap().join("workspace");
+        let directory = root.join("project");
+        fs::create_dir_all(&directory).unwrap();
+        fs::create_dir(root.join("Menus")).unwrap();
+        fs::write(
+            root.join("Menus/Menu.MPR"),
+            b"LPARAMETERS caption\n? caption\nDO Listed.qpr",
+        )
+        .unwrap();
+        fs::write(
+            root.join("Menus/Listed.QPR"),
+            b"SELECT id FROM items INTO CURSOR listed",
+        )
+        .unwrap();
+        let main = directory.join("main.prg");
+        fs::write(
+            &main,
+            br#"CREATE CURSOR items (id I)
+APPEND BLANK
+REPLACE id WITH 42
+DO menus\menu.mpr WITH 'Menu started'
+? ALIAS(), id"#,
+        )
+        .unwrap();
+        let mut output = Vec::new();
+        program::run(&root, &directory, main.clone(), &mut output).unwrap();
+        assert_eq!(output, b"\r\nMenu started\r\nLISTED 42");
+
+        fs::write(temp.0.join("outside.mpr"), b"? 'Outside'").unwrap();
+        fs::write(&main, br"DO ..\..\outside.mpr").unwrap();
+        output.clear();
+        let error = program::run(&root, &directory, main, &mut output).unwrap_err();
+        assert!(
+            error.to_string().contains("was not found inside"),
+            "{error}"
+        );
+        assert!(output.is_empty());
+    }
+
+    #[test]
+    fn project_program_loads_relative_and_root_libraries() {
+        let temp = TempDir::new("program-libraries");
+        let root = temp.0.canonicalize().unwrap();
+        let directory = root.join("Project");
+        fs::create_dir(&directory).unwrap();
+        fs::create_dir(root.join("Shared")).unwrap();
+        fs::write(
+            root.join("Shared/Menu.MPR"),
+            b"PROCEDURE MenuProcedure\n? 'Menu procedure'\nENDPROC\nDEFINE CLASS MenuClass AS Custom\nCaption = 'Menu class'\nENDDEFINE",
+        )
+        .unwrap();
+        fs::write(
+            directory.join("Local.PRG"),
+            b"PROCEDURE LocalProcedure\n? 'Local procedure'\nENDPROC",
+        )
+        .unwrap();
+        let (table, memo) = forms::starter_class().unwrap();
+        fs::write(root.join("Controls.VCX"), table).unwrap();
+        fs::write(root.join("Controls.VCT"), memo).unwrap();
+        let main = directory.join("main.prg");
+        fs::write(
+            &main,
+            br#"SET PROCEDURE TO '..\shared\menu.MpR'
+DO MenuProcedure
+SET PROCEDURE TO '..\shared\menu'
+DO MenuProcedure
+SET PROCEDURE TO local
+DO LocalProcedure
+SET CLASSLIB TO controls
+visual = CREATEOBJECT('Class1')
+? visual.Caption
+SET CLASSLIB TO '..\shared\menu'
+menu = CREATEOBJECT('MenuClass')
+? menu.Caption"#,
+        )
+        .unwrap();
+        let mut output = Vec::new();
+        program::run(&root, &directory, main, &mut output).unwrap();
+        assert_eq!(
+            output,
+            b"\r\nMenu procedure\r\nMenu procedure\r\nLocal procedure\r\nClass1\r\nMenu class"
+        );
+    }
+
+    #[test]
+    fn project_read_events_publishes_zero_forms_and_resumes_on_clear() {
+        let temp = TempDir::new("read-events-zero-forms");
+        let (scx, sct) = forms::starter().unwrap();
+        let row = forms::indexed_objects(&scx, &sct, false).unwrap()[0].0;
+        let (scx, sct) = forms::update_methods(&scx, &sct, row, "Init", "RETURN .F.").unwrap();
+        fs::write(temp.0.join("cancelled.scx"), scx).unwrap();
+        fs::write(temp.0.join("cancelled.sct"), sct).unwrap();
+        let (pjx, pjt) = project::empty_project("demo.pjx", "").unwrap();
+        let (pjx, pjt) = project::edit(
+            &pjx,
+            &pjt,
+            project::Edit::Add {
+                name: "main.prg",
+                kind: b'P',
+            },
+        )
+        .unwrap();
+        let (pjx, pjt) = project::edit(&pjx, &pjt, project::Edit::SetMain(0)).unwrap();
+        fs::write(temp.0.join("demo.pjx"), pjx).unwrap();
+        fs::write(temp.0.join("demo.pjt"), pjt).unwrap();
+        let main = temp.0.join("main.prg");
+        fs::write(&main, []).unwrap();
+        let mut workspace = Workspace::open(Args {
+            root: Some(temp.0.clone()),
+            open: None,
+            port: 0,
+        })
+        .unwrap();
+        let server = Server::http((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = server.server_addr().to_ip().unwrap();
+        let origin = format!("http://{address}");
+        let timeout = Duration::from_secs(3);
+        let mut request = |method: &str, path: &str, body: &str| {
+            let mut stream = TcpStream::connect_timeout(&address, timeout).unwrap();
+            stream.set_read_timeout(Some(timeout)).unwrap();
+            write!(
+                stream,
+                "{method} {path} HTTP/1.1\r\nHost: {address}\r\nOrigin: {origin}\r\nContent-Type: text/plain\r\nX-HeritageWare-Event: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+            )
+            .unwrap();
+            let mut request = server.recv_timeout(timeout).unwrap().unwrap();
+            let reply = workspace.route(&mut request, &origin);
+            request.respond(reply.into_http()).unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            response
+        };
+
+        for open_form in ["DO FORM cancelled.scx\n", ""] {
+            fs::write(
+                &main,
+                format!("? 'Before events'\n{open_form}READ EVENTS\n? 'After events'"),
+            )
+            .unwrap();
+            let started = std::time::Instant::now();
+            let run = request("POST", "/api/project/run", "0");
+            assert!(started.elapsed() < timeout, "{run}");
+            assert!(run.contains(r#""forms":[],"waiting":true"#), "{run}");
+            assert!(run.contains("Before events"), "{run}");
+            assert!(!run.contains("After events"), "{run}");
+            request("POST", "/api/run/clear-events", "1");
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                let status = request("GET", "/api/run/status", "");
+                if status.contains(r#""kind":"text""#) {
+                    assert!(status.contains("After events"), "{status}");
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "{status}");
+                thread::sleep(Duration::from_millis(10));
+            }
         }
     }
 

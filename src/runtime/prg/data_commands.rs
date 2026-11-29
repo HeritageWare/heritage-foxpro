@@ -322,8 +322,14 @@ impl Runtime<'_, '_, '_> {
 
     pub(super) fn create_cursor(&mut self, source: &str, line: usize) -> Result<(), Error> {
         let fail = |error: xml_cursor::CursorError| Error::new(line, error.to_string());
-        let spec = xml_cursor::parse_create_cursor_with_nulls(source, self.standard.settings.null)
-            .map_err(fail)?;
+        let mut spec =
+            xml_cursor::parse_create_cursor_with_nulls(source, self.standard.settings.null)
+                .map_err(fail)?;
+        for column in &mut spec.columns {
+            if column.data_type == CursorType::Float {
+                column.data_type = CursorType::Numeric;
+            }
+        }
         let cursor = if let Some(name) = spec.from_array.as_deref() {
             let array = self.array(&name.to_ascii_uppercase(), line)?;
             let length = |attribute| {
@@ -1047,7 +1053,7 @@ impl Runtime<'_, '_, '_> {
                 Some(&path),
                 Some(&super::syntax::AreaSelector::Number(0)),
                 None,
-                false,
+                &super::syntax::UseOptions::default(),
                 line,
             )?;
             self.data
@@ -1093,12 +1099,9 @@ impl Runtime<'_, '_, '_> {
         Ok(())
     }
 
-    pub(super) fn select_cursor(&mut self, source: &str, line: usize) -> Result<(), Error> {
+    pub(super) fn select_sql(&mut self, source: &str, line: usize) -> Result<(), Error> {
         let sql_error = |error: sql::SqlError| Error::new(line, error.to_string());
         let query = sql::Select::parse(source).map_err(sql_error)?;
-        let alias = query
-            .cursor_alias()
-            .ok_or_else(|| Error::new(line, "expected INTO CURSOR"))?;
         let mut catalog = sql::Catalog::default();
         for (database, name) in query.table_sources() {
             if database.is_none()
@@ -1139,7 +1142,18 @@ impl Runtime<'_, '_, '_> {
             .execute_in_session(&catalog, &self.data)
             .map_err(sql_error)?;
         let count = relation.rows.len();
-        materialize(&self.data, alias, relation).map_err(|message| Error::new(line, message))?;
+        match &query.options().destination {
+            Some(sql::Destination::Cursor(alias)) => {
+                materialize(&self.data, alias, relation)
+                    .map_err(|message| Error::new(line, message))?;
+            }
+            Some(sql::Destination::Array(name)) => {
+                if let Some(array) = relation.to_array().map_err(sql_error)? {
+                    self.store(&name.to_ascii_uppercase(), Value::Array(Arc::new(array)));
+                }
+            }
+            _ => return Err(Error::new(line, "expected INTO CURSOR or INTO ARRAY")),
+        }
         self.store("_TALLY", Value::Number(count as f64));
         Ok(())
     }

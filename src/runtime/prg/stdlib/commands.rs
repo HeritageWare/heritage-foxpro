@@ -538,7 +538,10 @@ pub enum SetAction {
     Decimals(u8),
     TalkTarget(TalkTarget),
     UdfParms(UdfParms),
-    Path { value: String, additive: bool },
+    Path {
+        value: String,
+        additive: bool,
+    },
     DefaultDirectory(String),
     EngineBehavior(EngineBehavior),
     ReportBehavior(ReportBehavior),
@@ -552,6 +555,11 @@ pub enum SetAction {
     MemoWidth(u16),
     Hours(Hours),
     StrictDate(StrictDate),
+    Compatibility {
+        name: String,
+        mode: u8,
+        value: String,
+    },
 }
 
 /// Session state for the supported SET registry. Registry updates never change
@@ -608,6 +616,7 @@ pub struct SetEnvironment {
     pub regional_date_order: DateOrder,
     pub regional_calendar: String,
     reference_year: u16,
+    compatibility: std::collections::HashMap<(String, u8), String>,
 }
 
 impl Default for SetEnvironment {
@@ -663,6 +672,7 @@ impl Default for SetEnvironment {
             regional_date_order: DateOrder::Mdy,
             regional_calendar: String::new(),
             reference_year: 2000,
+            compatibility: Default::default(),
         };
         environment.reset_century();
         environment
@@ -773,6 +783,9 @@ impl SetEnvironment {
             SetAction::MemoWidth(width) => self.memo_width = width,
             SetAction::Hours(hours) => self.hours = hours,
             SetAction::StrictDate(strict) => self.strict_date = strict,
+            SetAction::Compatibility { name, mode, value } => {
+                self.compatibility.insert((name, mode), value);
+            }
         }
         Ok(())
     }
@@ -818,6 +831,17 @@ impl SetEnvironment {
                 }
             }
             ("TEXTMERGE", 4) => return self.textmerge_level.to_string(),
+            (
+                "PALETTE" | "CLOCK" | "SCOREBOARD" | "DOHISTORY" | "COMPATIBLE" | "CARRY" | "SKIP"
+                | "FIELDS" | "TOPIC" | "COLOR",
+                _,
+            ) => {
+                return self
+                    .compatibility
+                    .get(&(name, mode))
+                    .cloned()
+                    .unwrap_or_default();
+            }
             (_, 0) => match name.as_str() {
                 "ASSERTS" => return status(self.asserts),
                 "BELL" => return status(self.bell),
@@ -1040,6 +1064,8 @@ pub fn parse_set_command(line: &str) -> CommandResult<SetAction> {
                 _ => return Err("expected UDFPARMS VALUE or REFERENCE".into()),
             })
         }
+        "PALETTE" | "SCOREBOARD" | "DOHISTORY" | "CARRY" | "CLOCK" | "COMPATIBLE" | "SKIP"
+        | "FIELDS" | "TOPIC" | "COLOR" => parse_compatibility_setting(name, &mut parts)?,
         _ => {
             let toggle =
                 Toggle::parse(&name).ok_or_else(|| format!("unknown SET option {name:?}"))?;
@@ -1048,6 +1074,32 @@ pub fn parse_set_command(line: &str) -> CommandResult<SetAction> {
     };
     parts.finish()?;
     Ok(action)
+}
+
+fn parse_compatibility_setting(name: String, parts: &mut Parts<'_>) -> CommandResult<SetAction> {
+    let mut mode = 0;
+    let value = match name.as_str() {
+        "FIELDS" if parts.take("TO") => {
+            mode = 1;
+            parts.until(&[]).to_owned()
+        }
+        "SKIP" | "TOPIC" => {
+            parts.require("TO")?;
+            parts.until(&[]).to_owned()
+        }
+        "COLOR" => parts.until(&[]).to_owned(),
+        _ => {
+            let value = parts.pop().to_ascii_uppercase();
+            if !(matches!(value.as_str(), "ON" | "OFF")
+                || name == "CLOCK" && value == "STATUS"
+                || name == "COMPATIBLE" && matches!(value.as_str(), "FOXPLUS" | "DB4"))
+            {
+                return Err(format!("invalid SET {name} option"));
+            }
+            value
+        }
+    };
+    Ok(SetAction::Compatibility { name, mode, value })
 }
 
 fn validate_set_path(path: &str) -> CommandResult<()> {

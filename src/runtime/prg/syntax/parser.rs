@@ -12,7 +12,7 @@ use super::{
     AreaSelector, Argument, ArrayScope, Catch, Child, Class, Command, DirectoryAction, Expr,
     ExprKind, FieldDefinition, ForLoop, Function, IndexTarget, Located, Mutation, NameSelection,
     Op, Program, Property, Routine, SessionCommand, StandardCommand, StandardStatement, Statement,
-    Target, Transaction, UiAction, Value,
+    Target, Transaction, UiAction, UseOptions, UseOrder, Value,
 };
 
 pub(in crate::runtime::prg) const MAX_NESTING: usize = 64;
@@ -285,8 +285,6 @@ pub(in crate::runtime::prg) fn parse_standard_command(
                     }
                     _ => StandardCommand::SetText(setting, value.to_owned()),
                 }
-            } else if setting == "COLOR" {
-                StandardCommand::SetText(setting, operand.to_owned())
             } else if setting == "ORDER" {
                 let (command, descending) = order_direction(source).unwrap_or((source, false));
                 let lines = super::lexer::lex_command_operands(command)
@@ -354,6 +352,25 @@ pub(in crate::runtime::prg) fn parse_standard_command(
             } else {
                 StandardCommand::Set(commands::parse_set_command(source)?)
             }
+        }
+        "USE" | "MODIFY" => {
+            let lines = super::lexer::lex_command_operands(source)
+                .map_err(|error| error.message().to_owned())?;
+            let [tokens] = lines.as_slice() else {
+                return Err("expected one data command".into());
+            };
+            let routines = HashSet::from([String::new()]);
+            let mut cursor = Cursor::new(tokens, &routines);
+            let command = if keyword == "USE" {
+                cursor.use_command()
+            } else {
+                cursor.modify_database()
+            }
+            .map_err(|error| error.message().to_owned())?;
+            cursor
+                .finish()
+                .map_err(|error| error.message().to_owned())?;
+            command
         }
         "CREATE" => {
             super::super::stdlib::xml_cursor::parse_create_cursor(source)
@@ -557,6 +574,9 @@ impl Parser<'_> {
             return Ok((Vec::new(), true));
         }
         let mut cursor = Cursor::new(&self.lines[self.next], self.routine_names);
+        if cursor.starts_call_statement(false) {
+            return Ok((Vec::new(), true));
+        }
         cursor.next += 1;
         let parameters = cursor.parameters()?;
         cursor.finish()?;
@@ -787,7 +807,10 @@ impl Parser<'_> {
                     self.end_block("ENDWITH", line)?;
                     Command::With(expression, body)
                 }
-                Some("DIMENSION" | "DECLARE" | "LOCAL" | "PRIVATE" | "PUBLIC")
+                _ if cursor.starts_call_statement(false) => {
+                    Command::Evaluate(cursor.expression(0)?)
+                }
+                Some("DIMENSION" | "DECLARE" | "LOCAL" | "PRIVATE" | "PUBLIC" | "EXTERNAL")
                     if !cursor.starts_assignment()
                         && (matches!(keyword, Some("DIMENSION" | "DECLARE"))
                             || matches!(tokens.get(1).map(|token| &token.value), Some(Token::Word(word)) if word == "ARRAY")) =>
@@ -801,10 +824,17 @@ impl Parser<'_> {
                     cursor.next += 1;
                     cursor.take_word("ARRAY");
                     let targets = cursor.targets()?;
-                    if targets.iter().any(|target| target.indices.is_empty()) {
-                        return Err(cursor.error("array declaration requires dimensions"));
+                    if keyword == Some("EXTERNAL") {
+                        // An external declaration leaves the runtime binding untouched.
+                        Command::Dimension(scope, Vec::new())
+                    } else {
+                        if matches!(scope, ArrayScope::Existing)
+                            && targets.iter().any(|target| target.indices.is_empty())
+                        {
+                            return Err(cursor.error("array declaration requires dimensions"));
+                        }
+                        Command::Dimension(scope, targets)
                     }
-                    Command::Dimension(scope, targets)
                 }
                 Some("DO") if do_kind == Some("CASE") => {
                     self.case_block(&mut cursor, depth, in_loop)?
@@ -1193,9 +1223,56 @@ impl<'a> Cursor<'a> {
     }
 
     fn starts_assignment(&self) -> bool {
-        self.tokens
-            .get(self.next + 1)
-            .is_some_and(|token| matches!(token.value, Token::Symbol(Op::Equal)))
+        let target = self.next + usize::from(matches!(self.peek(), Some(Token::MemoryPrefix)));
+        let tail = self.tokens.get(target + 1..).unwrap_or_default();
+        let mut tokens = tail.iter();
+        if matches!(
+            tail.first().map(|token| &token.value),
+            Some(Token::LeftParen | Token::LeftBracket)
+        ) {
+            let mut depth = 0;
+            for token in tokens.by_ref() {
+                match token.value {
+                    Token::LeftParen | Token::LeftBracket => depth += 1,
+                    Token::RightParen | Token::RightBracket => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        matches!(
+            tokens.next().map(|token| &token.value),
+            Some(Token::Symbol(Op::Equal))
+        )
+    }
+
+    fn starts_call_statement(&self, allow_external: bool) -> bool {
+        let Some(name) = self.word() else {
+            return false;
+        };
+        match self.tokens.get(self.next + 1).map(|token| &token.value) {
+            Some(Token::Scope) => true,
+            Some(Token::LeftParen) => {
+                // SELECT (alias) and ERROR (value) also have command forms.
+                let command_operand = matches!(name, "SELECT" | "ERROR")
+                    && !matches!(
+                        self.tokens.get(self.next + 2).map(|token| &token.value),
+                        Some(Token::RightParen)
+                    );
+                !command_operand
+                    && (Function::named(name).is_some()
+                        || standard_functions::arity(name).is_some()
+                        || name == "CAST"
+                        || self.routines.contains(name)
+                        || allow_external && self.routines.contains(""))
+                    && !self.starts_assignment()
+            }
+            _ => false,
+        }
     }
 
     fn comma(&mut self) -> bool {
@@ -1284,8 +1361,11 @@ impl<'a> Cursor<'a> {
         let mut arguments = Vec::new();
         loop {
             let parenthesized = matches!(self.peek(), Some(Token::LeftParen));
-            let expression = self.expression(0)?;
+            let expression = self.call_argument()?;
             arguments.push(match expression.kind {
+                ExprKind::MemoryVariable(name) if name.starts_with('@') => {
+                    Argument::Reference(name[1..].to_owned(), expression.line)
+                }
                 ExprKind::Variable(name) | ExprKind::MemoryVariable(name) if !parenthesized => {
                     Argument::Reference(name, expression.line)
                 }
@@ -1494,14 +1574,13 @@ impl<'a> Cursor<'a> {
             Some("OPEN") if !self.starts_assignment() => {
                 self.next += 1;
                 self.require("DATABASE")?;
-                let path = if matches!(self.peek(), Some(Token::LeftParen)) {
-                    self.expression(0)?
-                } else {
-                    Expr {
-                        line,
-                        kind: ExprKind::Literal(Value::Character(self.filename()?.into())),
-                    }
-                };
+                let path = self.database_path()?;
+                while matches!(
+                    self.word(),
+                    Some("SHARED" | "EXCLUSIVE" | "NOUPDATE" | "VALIDATE" | "RECOVER")
+                ) {
+                    self.next += 1;
+                }
                 Command::OpenDatabase(path)
             }
             Some("REPORT") if !self.starts_assignment() => {
@@ -1520,16 +1599,6 @@ impl<'a> Cursor<'a> {
             Some("INSERT" | "UPDATE" | "ALTER") if !self.starts_assignment() => self.mutation()?,
             Some("DELETE") if matches!(self.tokens.get(1).map(|token| &token.value), Some(Token::Word(word)) if word == "FROM") => {
                 self.mutation()?
-            }
-            Some(
-                "CURSORSETPROP" | "TABLEUPDATE" | "TABLEREVERT" | "ADDPROPERTY" | "REMOVEPROPERTY"
-                | "CURSORTOXML" | "XMLTOCURSOR" | "MESSAGEBOX",
-            ) if matches!(
-                self.tokens.get(1).map(|token| &token.value),
-                Some(Token::LeftParen)
-            ) =>
-            {
-                Command::Evaluate(self.expression(0)?)
             }
             Some("CREATE") if !self.starts_assignment() => self.create_table()?,
             Some("APPEND") if !self.starts_assignment() => {
@@ -1579,7 +1648,27 @@ impl<'a> Cursor<'a> {
                 };
                 Command::Skip(offset)
             }
-            Some("USE") if !self.starts_assignment() => self.use_command()?,
+            Some("USE") if !self.starts_assignment() => {
+                let StandardCommand::Use {
+                    path,
+                    area,
+                    alias,
+                    options,
+                } = self.use_command()?
+                else {
+                    unreachable!("USE command");
+                };
+                if options.again || options.order.is_some() {
+                    return Err(self.error("USE with AGAIN or ORDER requires a standalone command"));
+                }
+                Command::Use {
+                    path,
+                    area,
+                    alias,
+                    noupdate: options.noupdate,
+                }
+            }
+
             Some("SELECT") if !self.starts_assignment() => {
                 self.next += 1;
                 if matches!(self.peek(), Some(Token::LeftParen)) {
@@ -1588,14 +1677,7 @@ impl<'a> Cursor<'a> {
                     Command::SelectArea(self.area()?)
                 }
             }
-            Some("DODEFAULT")
-                if matches!(
-                    self.tokens.get(1).map(|token| &token.value),
-                    Some(Token::LeftParen)
-                ) =>
-            {
-                Command::Evaluate(self.expression(0)?)
-            }
+            _ if self.starts_call_statement(true) => Command::Evaluate(self.expression(0)?),
             _ if self.starts_member() => self.member_statement()?,
             _ => match self.peek() {
                 Some(Token::Dynamic(source)) => {
@@ -1605,8 +1687,13 @@ impl<'a> Cursor<'a> {
                 Some(Token::Sql(source)) => {
                     let query = crate::sql::Select::parse(source)
                         .map_err(|err| self.error(err.to_string()))?;
-                    if query.cursor_alias().is_none() {
-                        return Err(self.error("expected SQL INTO CURSOR"));
+                    if !matches!(
+                        query.options().destination,
+                        Some(
+                            crate::sql::Destination::Cursor(_) | crate::sql::Destination::Array(_)
+                        )
+                    ) {
+                        return Err(self.error("expected SQL INTO CURSOR or INTO ARRAY"));
                     }
                     self.next += 1;
                     Command::Sql(source.clone())
@@ -1810,18 +1897,30 @@ impl<'a> Cursor<'a> {
     fn field_definition(&mut self) -> Result<FieldDefinition, Error> {
         let name = self.variable(false)?;
         let (kind, mut width) = match self.word() {
-            Some("C") => (b'C', 0),
-            Some("N") => (b'N', 0),
+            Some("C" | "V" | "Q") => (b'C', 0),
+            Some("N" | "F") => (b'N', 0),
+            Some("B") => (b'B', 8),
             Some("L") => (b'L', 1),
             Some("D") => (b'D', 8),
-            Some("M") => (b'M', 4),
+            Some("T") => (b'T', 8),
+            Some("M" | "G" | "W") => (b'M', 4),
             Some("I") => (b'I', 4),
             Some("Y") => (b'Y', 8),
-            _ => return Err(self.error("expected field type C, N, L, D, M, I or Y")),
+            _ => return Err(self.error("expected a supported field type")),
         };
+        let float = self.word() == Some("F");
         self.next += 1;
         let mut decimals = 0;
-        if width == 0 || matches!(self.peek(), Some(Token::LeftParen)) {
+        if kind == b'B' && matches!(self.peek(), Some(Token::LeftParen)) {
+            self.next += 1;
+            decimals = self.integer()?;
+            if decimals > 19 {
+                return Err(self.error("double scale must be between 0 and 19"));
+            }
+            self.close_paren()?;
+        } else if float && !matches!(self.peek(), Some(Token::LeftParen)) {
+            width = 10;
+        } else if width == 0 || matches!(self.peek(), Some(Token::LeftParen)) {
             self.open_paren()?;
             let requested = self.integer()?;
             if kind == b'N' && self.comma() {
@@ -1887,7 +1986,32 @@ impl<'a> Cursor<'a> {
         Ok(Command::Index(expr, source, target))
     }
 
-    fn use_command(&mut self) -> Result<Command, Error> {
+    fn database_path(&mut self) -> Result<Expr, Error> {
+        let line = self.line();
+        if matches!(self.peek(), Some(Token::LeftParen)) {
+            return self.expression(0);
+        }
+        Ok(Expr {
+            line,
+            kind: ExprKind::Literal(Value::Character(self.filename()?.into())),
+        })
+    }
+
+    fn modify_database(&mut self) -> Result<StandardCommand, Error> {
+        self.require("MODIFY")?;
+        self.require("DATABASE")?;
+        let path = if self.peek().is_some() && !matches!(self.word(), Some("NOWAIT" | "NOEDIT")) {
+            Some(self.database_path()?)
+        } else {
+            None
+        };
+        while matches!(self.word(), Some("NOWAIT" | "NOEDIT")) {
+            self.next += 1;
+        }
+        Ok(StandardCommand::ModifyDatabase(path))
+    }
+
+    fn use_command(&mut self) -> Result<StandardCommand, Error> {
         let line = self.line();
         self.next += 1;
         let path = match self.peek() {
@@ -1904,6 +2028,9 @@ impl<'a> Cursor<'a> {
         let mut area = None;
         let mut alias = None;
         let mut noupdate = false;
+        let mut again = false;
+        let mut access = false;
+        let mut order = None;
         while self.peek().is_some() {
             match self.word() {
                 Some("IN") if area.is_none() => {
@@ -1918,14 +2045,47 @@ impl<'a> Cursor<'a> {
                     self.next += 1;
                     noupdate = true;
                 }
-                _ => return Err(self.error("expected a supported IN, ALIAS or NOUPDATE clause")),
+                Some("AGAIN") if path.is_some() && !again => {
+                    self.next += 1;
+                    again = true;
+                }
+                Some("SHARED" | "EXCLUSIVE") if path.is_some() && !access => {
+                    access = true;
+                    self.next += 1;
+                }
+                Some("ORDER") if path.is_some() && order.is_none() => {
+                    self.next += 1;
+                    let tag = self.take_word("TAG");
+                    let name =
+                        if !tag && matches!(self.peek(), Some(Token::Value(Value::Number(0.0)))) {
+                            self.next += 1;
+                            None
+                        } else {
+                            Some(self.filename()?)
+                        };
+                    let file = self.take_word("OF").then(|| self.filename()).transpose()?;
+                    let descending = self.take_word("DESCENDING");
+                    if !descending {
+                        self.take_word("ASCENDING");
+                    }
+                    order = Some(UseOrder {
+                        name,
+                        file,
+                        descending,
+                    });
+                }
+                _ => return Err(self.error("expected a USE clause")),
             }
         }
-        Ok(Command::Use {
+        Ok(StandardCommand::Use {
             path,
             area,
             alias,
-            noupdate,
+            options: UseOptions {
+                noupdate,
+                again,
+                order,
+            },
         })
     }
 
@@ -1990,20 +2150,40 @@ impl<'a> Cursor<'a> {
             let name = self.variable(false)?;
             let line = left.line;
             let kind = if matches!(self.peek(), Some(Token::LeftParen)) {
-                self.next += 1;
-                let args = if matches!(self.peek(), Some(Token::RightParen)) {
-                    Vec::new()
-                } else {
-                    self.expressions()?
-                };
-                self.close_paren()?;
-                ExprKind::MemberCall(Box::new(left), name, args)
+                ExprKind::MemberCall(Box::new(left), name, self.call_arguments()?)
             } else {
                 ExprKind::Property(Box::new(left), name)
             };
             left = Expr { line, kind };
         }
         Ok(left)
+    }
+
+    fn call_argument(&mut self) -> Result<Expr, Error> {
+        if !matches!(self.peek(), Some(Token::At)) {
+            return self.expression(0);
+        }
+        let line = self.line();
+        self.next += 1;
+        Ok(Expr {
+            line,
+            kind: ExprKind::MemoryVariable(format!("@{}", self.variable(true)?)),
+        })
+    }
+
+    fn call_arguments(&mut self) -> Result<Vec<Expr>, Error> {
+        self.open_paren()?;
+        let mut arguments = Vec::new();
+        if !matches!(self.peek(), Some(Token::RightParen)) {
+            loop {
+                arguments.push(self.call_argument()?);
+                if !self.comma() {
+                    break;
+                }
+            }
+        }
+        self.close_paren()?;
+        Ok(arguments)
     }
 
     fn expressions(&mut self) -> Result<Vec<Expr>, Error> {
@@ -2058,7 +2238,26 @@ impl<'a> Cursor<'a> {
             Some(Token::Word(_) | Token::MemoryPrefix) => {
                 let qualified = matches!(self.peek(), Some(Token::MemoryPrefix));
                 let name = self.variable(true)?;
-                if !qualified && name == "CAST" && matches!(self.peek(), Some(Token::LeftParen)) {
+                if !qualified && matches!(self.peek(), Some(Token::Scope)) {
+                    self.next += 1;
+                    let method = self.variable(false)?;
+                    let args = self.call_arguments()?;
+                    if args.len() > MAX_PARAMETERS {
+                        return Err(Error::new(line, "method argument limit exceeded"));
+                    }
+                    // Prefix the member selector to preserve the v1 expression format.
+                    ExprKind::MemberCall(
+                        Box::new(Expr {
+                            line,
+                            kind: ExprKind::Variable(name),
+                        }),
+                        format!("::{method}"),
+                        args,
+                    )
+                } else if !qualified
+                    && name == "CAST"
+                    && matches!(self.peek(), Some(Token::LeftParen))
+                {
                     self.next += 1;
                     let value = self.expression(0)?;
                     self.require("AS")?;
@@ -2070,13 +2269,7 @@ impl<'a> Cursor<'a> {
                 {
                     ExprKind::ArrayIndex(name, self.indices()?)
                 } else if !qualified && matches!(self.peek(), Some(Token::LeftParen)) {
-                    self.next += 1;
-                    let args = if matches!(self.peek(), Some(Token::RightParen)) {
-                        Vec::new()
-                    } else {
-                        self.expressions()?
-                    };
-                    self.close_paren()?;
+                    let args = self.call_arguments()?;
                     if let Some((function, arity)) = Function::named(&name)
                         && !(matches!(
                             function,

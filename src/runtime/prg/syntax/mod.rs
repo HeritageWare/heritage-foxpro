@@ -88,6 +88,16 @@ pub(super) struct Expr {
     pub(super) kind: ExprKind,
 }
 
+impl Expr {
+    // The v1 wire format stores a call's explicit reference as a memory operand.
+    pub(super) fn explicit_reference(&self) -> Option<&str> {
+        match &self.kind {
+            ExprKind::MemoryVariable(name) => name.strip_prefix('@'),
+            _ => None,
+        }
+    }
+}
+
 pub(super) enum ExprKind {
     Literal(Value),
     Variable(String),
@@ -359,6 +369,13 @@ pub(super) enum StandardCommand {
     ReleaseVariables(NameSelection),
     Session(SessionCommand),
     CreateCursor,
+    Use {
+        path: Option<Expr>,
+        area: Option<AreaSelector>,
+        alias: Option<String>,
+        options: UseOptions,
+    },
+    ModifyDatabase(Option<Expr>),
     SetText(String, String),
     SetDirectory {
         path: bool,
@@ -539,6 +556,19 @@ pub(super) enum Command {
     },
     ReadEvents,
     ClearEvents,
+}
+
+#[derive(Default)]
+pub(super) struct UseOptions {
+    pub(super) noupdate: bool,
+    pub(super) again: bool,
+    pub(super) order: Option<UseOrder>,
+}
+
+pub(super) struct UseOrder {
+    pub(super) name: Option<String>,
+    pub(super) file: Option<String>,
+    pub(super) descending: bool,
 }
 
 pub(super) struct Catch {

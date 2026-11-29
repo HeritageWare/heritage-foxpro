@@ -30,22 +30,22 @@ pub enum FormValue {
 }
 
 impl FormValue {
-    pub(super) fn from_value(value: Value, line: usize) -> Result<Self, Error> {
+    pub(super) fn from_value(value: Value) -> Self {
         match value {
-            Value::Character(value) => Ok(Self::Character(value)),
-            Value::Number(value) => Ok(Self::Number(value)),
-            Value::Logical(value) => Ok(Self::Logical(value)),
-            Value::Null => Ok(Self::Null),
-            Value::Date(value) => Ok(Self::Character(
-                String::from_utf8_lossy(&value).into_owned().into(),
-            )),
-            Value::Currency(value) => Ok(Self::Number(value as f64 / 10_000.0)),
-            Value::DateTime(_) => Ok(Self::Character(super::report::display_value(&value).into())),
+            Value::Character(value) => Self::Character(value),
+            Value::Number(value) => Self::Number(value),
+            Value::Logical(value) => Self::Logical(value),
+            Value::Null => Self::Null,
+            Value::Date(value) => {
+                Self::Character(String::from_utf8_lossy(&value).into_owned().into())
+            }
+            Value::Currency(value) => Self::Number(value as f64 / 10_000.0),
+            Value::DateTime(_) => Self::Character(super::report::display_value(&value).into()),
             Value::Object(_)
             | Value::FormObject(..)
             | Value::Exception(_)
             | Value::Array(_)
-            | Value::Binary(_) => Err(Error::new(line, "form properties require scalar values")),
+            | Value::Binary(_) => Self::Null,
         }
     }
 

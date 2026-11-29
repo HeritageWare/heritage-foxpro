@@ -5,7 +5,7 @@
 //! all-platform, and unqualified objects in physical record order and decodes
 //! text as Windows-1252. Rows without an object name, including header and
 //! footer records, are omitted. Stored method source is available through the
-//! text memo profile. Binary memo data and other code pages remain unsupported.
+//! text memo profile. OLE and OLE2 payloads are skipped.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -125,11 +125,33 @@ pub fn parse_with_methods(table: &[u8], memo: &[u8]) -> Result<Vec<Object>, Erro
         .collect())
 }
 
+/// Decode a VCX/VCT library, preferring Windows class definitions and
+/// excluding shadowed copies of the same class and their children.
+pub fn parse_class_library(
+    table: &[u8],
+    memo: &[u8],
+    include_methods: bool,
+) -> Result<Vec<Object>, Error> {
+    Ok(read_objects(table, memo, include_methods, true)?
+        .into_iter()
+        .map(|(_, object)| object)
+        .collect())
+}
+
 /// Decode named objects along with their zero-based physical SCX or VCX row.
 pub fn indexed_objects(
     table: &[u8],
     memo: &[u8],
     include_methods: bool,
+) -> Result<Vec<(usize, Object)>, Error> {
+    read_objects(table, memo, include_methods, false)
+}
+
+fn read_objects(
+    table: &[u8],
+    memo: &[u8],
+    include_methods: bool,
+    class_library: bool,
 ) -> Result<Vec<(usize, Object)>, Error> {
     let table = Table::parse(table)?;
     let platform = field(&table, "PLATFORM", b'C')?;
@@ -140,6 +162,11 @@ pub fn indexed_objects(
     let parent = field(&table, "PARENT", b'M')?;
     let properties = field(&table, "PROPERTIES", b'M')?;
     let reserved = optional_field(&table, "RESERVED3", b'M')?;
+    let class_marker = if class_library {
+        optional_field(&table, "RESERVED1", b'M')?
+    } else {
+        None
+    };
     let methods = if include_methods {
         optional_field(&table, "METHODS", b'M')?
     } else {
@@ -147,20 +174,20 @@ pub fn indexed_objects(
     };
     let mut memos = Memos::new(memo)?;
     let mut objects = Vec::new();
+    let mut class_roots = BTreeMap::new();
     let mut assignments_left = MAX_ASSIGNMENTS;
 
     for (row, record) in table.records().enumerate() {
         if record.deleted {
             continue;
         }
-        if let Value::Bytes(value) = record.value(platform)? {
-            let value = value.trim_ascii();
-            if !(value.is_empty()
-                || value.eq_ignore_ascii_case(b"WINDOWS")
-                || value.eq_ignore_ascii_case(b"ALL"))
-            {
-                continue;
-            }
+        let platform = match record.value(platform)? {
+            Value::Bytes(value) => value.trim_ascii(),
+            _ => b"",
+        };
+        let windows = platform.eq_ignore_ascii_case(b"WINDOWS");
+        if !(windows || platform.is_empty() || platform.eq_ignore_ascii_case(b"ALL")) {
+            continue;
         }
 
         let object_name = memos.read(&record, name)?;
@@ -180,6 +207,18 @@ pub fn indexed_objects(
                 &mut assignments_left,
             )?;
         }
+        let parent = memos.read(&record, parent)?.trim().to_owned();
+        if class_library && parent.is_empty() {
+            let declared = if let Some(marker) = class_marker {
+                memos
+                    .read(&record, marker)?
+                    .trim()
+                    .eq_ignore_ascii_case("Class")
+            } else {
+                false
+            };
+            class_roots.insert(row, (windows, declared));
+        }
         objects.push((
             row,
             Object {
@@ -187,7 +226,7 @@ pub fn indexed_objects(
                 class_location: memos.read(&record, class_location)?.trim().to_owned(),
                 base_class: memos.read(&record, base_class)?.trim().to_owned(),
                 name: object_name.to_owned(),
-                parent: memos.read(&record, parent)?.trim().to_owned(),
+                parent,
                 properties: saved,
                 inherited_methods: Vec::new(),
                 methods: methods
@@ -197,7 +236,44 @@ pub fn indexed_objects(
             },
         ));
     }
+    if class_library {
+        retain_class_rows(&mut objects, &class_roots);
+    }
     Ok(objects)
+}
+
+fn retain_class_rows(
+    objects: &mut Vec<(usize, Object)>,
+    class_roots: &BTreeMap<usize, (bool, bool)>,
+) {
+    let mut priorities = BTreeMap::new();
+    for (row, object) in objects.iter() {
+        if let Some(&priority) = class_roots.get(row) {
+            let best = priorities
+                .entry(object.name.to_ascii_lowercase())
+                .or_insert(priority);
+            *best = (*best).max(priority);
+        }
+    }
+    // VCX class members follow their root and refer to it by name. A discarded
+    // copy can have children with the same names as the declared class.
+    let mut shadowed = None;
+    objects.retain(|(row, object)| {
+        if let Some(&priority) = class_roots.get(row) {
+            let name = object.name.to_ascii_lowercase();
+            let keep = priority == priorities[&name];
+            shadowed = (!keep).then_some(name);
+            keep
+        } else {
+            !shadowed.as_ref().is_some_and(|root| {
+                object
+                    .parent
+                    .split('.')
+                    .next()
+                    .is_some_and(|parent| parent.eq_ignore_ascii_case(root))
+            })
+        }
+    });
 }
 
 fn optional_field<'a>(
@@ -980,6 +1056,53 @@ mod tests {
         );
         assert_eq!(objects[1].parent, "Café");
         assert!(objects[1].properties.is_empty());
+    }
+
+    #[test]
+    fn class_library_prefers_windows_over_other_platform_rows_with_the_same_name() {
+        let mut memo = memo();
+        let class = add_memo(&mut memo, b"container");
+        let name = add_memo(&mut memo, b"Stopwatch");
+        let child = add_memo(&mut memo, b"Timer");
+        let caption = add_memo(&mut memo, b"Caption = 'Windows'");
+        let definition = [class, 0, class, name, 0, 0];
+        let table = table(&[
+            (b"COMMENT", false, definition),
+            (b"MAC", false, definition),
+            (b"DOS", false, definition),
+            (b"UNIX", false, definition),
+            (b"ALL", false, definition),
+            (b"ALL", false, [class, 0, class, child, name, 0]),
+            (b"windows", false, [class, 0, class, name, 0, caption]),
+        ]);
+        for methods in [false, true] {
+            let objects = parse_class_library(&table, &memo, methods).unwrap();
+            assert_eq!(objects.len(), 1);
+            assert_eq!(objects[0].name, "Stopwatch");
+            assert_eq!(objects[0].properties["caption"], "'Windows'");
+        }
+    }
+
+    #[test]
+    fn form_metadata_skips_ole_and_ole2_binary_memo_payloads() {
+        let (table, memo) = starter().unwrap();
+        let (table, mut memo, row) =
+            append_object(table, memo, "olecontrol", "Editor", "Form1", "Top = 10").unwrap();
+        let mut editor = dbf::Editor::new(table).unwrap();
+        for (field, kind) in [("OLE", 0_u32), ("OLE2", 1)] {
+            let pointer = dbf::append_memo(&mut memo, b"\xd0\xcf\x11\xe0\0\xff").unwrap();
+            let block_size = usize::from(u16::from_be_bytes([memo[6], memo[7]]));
+            let offset = u32::from_le_bytes(pointer) as usize * block_size;
+            memo[offset..offset + 4].copy_from_slice(&kind.to_be_bytes());
+            editor.set(row, field, &pointer, false).unwrap();
+        }
+        let method = dbf::append_memo(&mut memo, b"PROCEDURE Init\nRETURN\nENDPROC").unwrap();
+        editor.set(row, "METHODS", &method, false).unwrap();
+        let objects = parse_with_methods(&editor.finish(), &memo).unwrap();
+        assert_eq!(objects[1].name, "Editor");
+        assert_eq!(objects[1].base_class, "olecontrol");
+        assert_eq!(objects[1].properties["top"], "10");
+        assert_eq!(objects[1].methods, "PROCEDURE Init\nRETURN\nENDPROC");
     }
 
     #[test]

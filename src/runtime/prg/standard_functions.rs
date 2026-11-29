@@ -69,7 +69,8 @@ pub(super) fn arity(name: &str) -> Option<Library> {
         .or_else(|| {
             Some(match name {
                 "PARAMETERS" | "PCOUNT" => (0, 0),
-                "DBF" => (0, 1),
+                "DBF" | "GETCOLOR" => (0, 1),
+                "BINDEVENT" => (4, 5),
                 "ISBLANK" | "FILETOSTR" | "FSIZE" | "SYSMETRIC" | "GETENV" | "WEXIST"
                 | "WVISIBLE" => (1, 1),
                 "ON" | "WFONT" => (1, 2),
@@ -421,6 +422,26 @@ impl Runtime<'_, '_, '_> {
                 }
             }
             "FONTMETRIC" => return self.font_metric(args),
+            "GETCOLOR" => match values.first() {
+                Some(Value::Number(value)) => Value::Number(*value),
+                Some(Value::Currency(value)) => Value::Number(*value as f64 / 10_000.0),
+                _ => Value::Number(0.0),
+            },
+            "BINDEVENT" => {
+                let valid_source = matches!(
+                    (&values[0], &values[1]),
+                    (
+                        Value::Object(_) | Value::FormObject(..),
+                        Value::Character(_)
+                    ) | (Value::Number(_), Value::Number(_))
+                );
+                if !valid_source || !matches!(values[2], Value::Object(_) | Value::FormObject(..)) {
+                    return Err(args.invalid());
+                }
+                args.text(3)?;
+                args.optional::<u8>(4)?;
+                Value::Number(0.0)
+            }
             "SYSMETRIC" => {
                 const METRICS: [u16; 34] = [
                     1280, 800, 4, 4, 17, 17, 17, 17, 22, 1, 1, 4, 4, 17, 17, 1280, 778, 0, 1, 19,
@@ -707,7 +728,7 @@ impl Runtime<'_, '_, '_> {
                 .and_then(|options| options.filter.as_ref().map(|(source, _)| source.as_ref()))
                 .unwrap_or_default()
                 .into(),
-            ("MESSAGE" | "COLOR" | "LIBRARY", 0) => self
+            ("MESSAGE" | "LIBRARY", 0) => self
                 .standard
                 .extra_settings
                 .get(&name)
@@ -810,6 +831,20 @@ impl Runtime<'_, '_, '_> {
                     path_value(std::env::temp_dir())
                 }
             }
+            2333 if len <= 2 => {
+                let key = "SYS(2333)";
+                if let Some(value) = args.optional::<u32>(1)? {
+                    self.standard
+                        .extra_settings
+                        .insert(key.into(), value.to_string());
+                }
+                character(
+                    self.standard
+                        .extra_settings
+                        .get(key)
+                        .map_or("0", String::as_str),
+                )
+            }
             2029 if len == 1 => {
                 let data = self.data.lock();
                 character(filesys::sys_2029(
@@ -903,7 +938,11 @@ impl Runtime<'_, '_, '_> {
         line: usize,
     ) -> Result<(), Error> {
         for target in targets {
-            let (rows, cols) = self.indices(&target.indices, line)?;
+            let (rows, cols) = if target.indices.is_empty() {
+                (1, None)
+            } else {
+                self.indices(&target.indices, line)?
+            };
             if cols == Some(0) || rows.saturating_mul(cols.unwrap_or(1)) > MAX_LIVE_CELLS {
                 return Err(array_error(line, ArrayError::InvalidDimensions));
             }
@@ -926,6 +965,9 @@ impl Runtime<'_, '_, '_> {
                 }
                 let mut value = variable.value.borrow_mut();
                 if let Value::Array(array) = &mut *value {
+                    if target.indices.is_empty() {
+                        continue;
+                    }
                     Arc::make_mut(array)
                         .redimension(rows, cols)
                         .map_err(|error| array_error(line, error))?;
@@ -1232,7 +1274,9 @@ impl Runtime<'_, '_, '_> {
 
 fn array_operand(expr: &Expr, line: usize) -> Result<&str, Error> {
     match &expr.kind {
-        ExprKind::Variable(name) | ExprKind::MemoryVariable(name) => Ok(name),
+        ExprKind::Variable(name) | ExprKind::MemoryVariable(name) => {
+            Ok(expr.explicit_reference().unwrap_or(name))
+        }
         _ => Err(array_error(line, ArrayError::InvalidArgument)),
     }
 }

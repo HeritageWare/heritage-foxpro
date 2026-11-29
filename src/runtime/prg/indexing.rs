@@ -117,36 +117,14 @@ impl Runtime<'_, '_, '_> {
             return Ok(());
         };
         let (number, area, _) = self.index_area(line)?;
-        let uppercase = name.to_ascii_uppercase();
-        let order = path_order(&uppercase);
-        let indexes = if area.indexes.iter().any(|index| index.name == order) {
-            Arc::clone(&area.indexes)
-        } else if uppercase.ends_with(".IDX") {
-            let path = self
-                .data_path(name, "idx", false, line)?
-                .ok_or_else(|| Error::new(line, "IDX file requires a scoped data directory"))?;
-            let bytes = storage::read(&path).map_err(|message| Error::new(line, message))?;
-            let expression =
-                index::idx_expression(&bytes).map_err(|message| Error::new(line, message))?;
-            let mut indexes = area.indexes.to_vec();
-            if indexes.len() == index::MAX_TAGS {
-                return Err(Error::new(line, "too many indexes in this work area"));
-            }
-            indexes.push(Index {
-                name: order.clone(),
-                path,
-                expression: expression.to_owned(),
-                compound: false,
-                kind: KeyKind::Number,
-                width: 0,
-                entries: Vec::new(),
-                ranks: Vec::new(),
-            });
-            self.rebuild_indexes(number, Arc::clone(&area), &indexes, line)?
-                .into()
-        } else {
-            return Err(Error::new(line, format!("unknown index order {name}")));
-        };
+        let (indexes, order) = self.resolve_order(
+            number,
+            Arc::clone(&area),
+            Arc::clone(&area.indexes),
+            name,
+            None,
+            line,
+        )?;
         let mut data = self.data.lock();
         let selected = data
             .areas
@@ -246,14 +224,92 @@ impl Runtime<'_, '_, '_> {
         let path = storage::sibling(&target)
             .map_err(fail)?
             .ok_or_else(|| Error::new(line, "missing structural CDX index"))?;
-        let bytes = storage::read(&path).map_err(fail)?;
+        self.load_cdx(number, area, &path, line).map(Arc::from)
+    }
+
+    pub(super) fn resolve_order(
+        &mut self,
+        number: u16,
+        area: Arc<WorkArea>,
+        indexes: Arc<[Index]>,
+        name: &str,
+        file: Option<&str>,
+        line: usize,
+    ) -> Result<(Arc<[Index]>, String), Error> {
+        let uppercase = name.to_ascii_uppercase();
+        let tag = path_order(&uppercase);
+        let fail = |message| Error::new(line, message);
+        let indexes = if let Some(file) = file {
+            let path = self
+                .data_path(file, "cdx", false, line)?
+                .ok_or_else(|| Error::new(line, "CDX file requires a scoped data directory"))?;
+            let extra = self.load_cdx(number, Arc::clone(&area), &path, line)?;
+            if !extra.iter().any(|index| index.name == tag) {
+                return Err(Error::new(
+                    line,
+                    format!("unknown index order {name} in {file}"),
+                ));
+            }
+            let mut combined = indexes
+                .iter()
+                .filter(|index| !extra.iter().any(|new| new.name == index.name))
+                .cloned()
+                .collect::<Vec<_>>();
+            combined.extend(extra);
+            if combined.len() > index::MAX_TAGS {
+                return Err(Error::new(line, "too many indexes in this work area"));
+            }
+            Arc::from(combined)
+        } else if indexes.iter().any(|index| index.name == tag) {
+            indexes
+        } else if uppercase.ends_with(".IDX") {
+            let path = self
+                .data_path(name, "idx", false, line)?
+                .ok_or_else(|| Error::new(line, "IDX file requires a scoped data directory"))?;
+            let bytes = storage::read(&path).map_err(fail)?;
+            let expression = index::idx_expression(&bytes).map_err(fail)?;
+            let mut indexes = indexes.to_vec();
+            if indexes.len() == index::MAX_TAGS {
+                return Err(Error::new(line, "too many indexes in this work area"));
+            }
+            indexes.extend(self.rebuild_indexes(
+                number,
+                area,
+                &[Index {
+                    name: tag.clone(),
+                    path,
+                    expression: expression.to_owned(),
+                    compound: false,
+                    kind: KeyKind::Number,
+                    width: 0,
+                    entries: Vec::new(),
+                    ranks: Vec::new(),
+                }],
+                line,
+            )?);
+            indexes.into()
+        } else {
+            return Err(Error::new(line, format!("unknown index order {name}")));
+        };
+        Ok((indexes, tag))
+    }
+
+    fn load_cdx(
+        &mut self,
+        number: u16,
+        area: Arc<WorkArea>,
+        path: &Path,
+        line: usize,
+    ) -> Result<Vec<Index>, Error> {
+        let fail = |message| Error::new(line, message);
+        let bytes = storage::read(path).map_err(fail)?;
         let tags = index::cdx_expressions(&bytes).map_err(fail)?;
         let indexes = tags
             .into_iter()
             .map(|(name, expression)| Index {
                 name,
                 expression,
-                path: path.clone(),
+                path: path.to_owned(),
                 compound: true,
                 kind: KeyKind::Number,
                 width: 0,
@@ -262,7 +318,6 @@ impl Runtime<'_, '_, '_> {
             })
             .collect::<Vec<_>>();
         self.rebuild_indexes(number, area, &indexes, line)
-            .map(Arc::from)
     }
 
     pub(super) fn rebuild_indexes(

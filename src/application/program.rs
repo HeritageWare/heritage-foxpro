@@ -17,11 +17,13 @@ use heritage_foxpro::{
     prg::{self, ir::HeritageIrV1},
 };
 
-use super::paths::{MAX_DBF_BYTES, has_extension, read_input, resolve, sidecar};
+use super::paths::{MAX_DBF_BYTES, has_extension, read_input, resolve, scoped_path, sidecar};
 
 pub(crate) const MAX_PRG_BYTES: usize = 1024 * 1024;
 const MAX_INVOCATIONS: usize = 64;
 const MAX_SOURCE_BYTES: usize = 4 * MAX_PRG_BYTES;
+const PROGRAM_EXTENSIONS: &[&str] = &["prg", "mpr", "qpr"];
+const LIBRARY_EXTENSIONS: &[&str] = &["prg", "vcx", "mpr"];
 pub(crate) const MAX_ACTIVE_FORMS: usize = 16;
 
 pub(crate) struct LaunchedForms {
@@ -253,7 +255,7 @@ pub(crate) fn run_with_events(
         program.pump = Some(events.pump);
         program.is_modal = Some(events.is_modal);
     }
-    let procedural = program.run(path, output)?;
+    let procedural = program.run(scoped_path(&path, Some(root))?, output)?;
     let paths = std::mem::take(&mut program.forms);
     Ok(
         (!paths.is_empty() || program.keep_modal_group).then(|| LaunchedForms {
@@ -422,6 +424,12 @@ impl ProjectProgram {
     }
 
     fn open(&mut self, path: PathBuf) -> Result<prg::ProjectSource, Box<dyn Error>> {
+        if !PROGRAM_EXTENSIONS
+            .iter()
+            .any(|extension| has_extension(&path, extension))
+        {
+            return Err("Expected a .prg, .mpr, or .qpr project file.".into());
+        }
         let (name, source) = self.open_input(&path, MAX_PRG_BYTES)?;
         let source = decode_source(&source)?;
         self.stack.push(path);
@@ -470,20 +478,56 @@ impl ProjectProgram {
         extension: &str,
         source: &str,
     ) -> Result<PathBuf, String> {
+        self.resolve_asset(operand, source, &[extension], &[extension], false)
+    }
+
+    fn resolve_program(&self, operand: &str, source: &str) -> Result<PathBuf, String> {
+        self.resolve_asset(operand, source, PROGRAM_EXTENSIONS, &["prg"], true)
+    }
+
+    fn resolve_asset(
+        &self,
+        operand: &str,
+        source: &str,
+        allowed: &[&str],
+        defaults: &[&str],
+        search_root: bool,
+    ) -> Result<PathBuf, String> {
         let name = operand.rsplit(['\\', '/']).next().unwrap_or("");
         if name.is_empty() || matches!(name, "." | "..") || operand.len() > 1024 {
             return Err("Invalid project file name.".into());
         }
-        let mut file = operand.to_owned();
-        if Path::new(name).extension().is_none() {
-            file.push('.');
-            file.push_str(extension);
-        } else if !has_extension(Path::new(name), extension) {
-            return Err(format!("Expected a .{extension} project file."));
-        }
-        if self.compiled && extension == "prg" {
-            file.push_str(".hwir");
-        }
+        let name = Path::new(name);
+        let lookup = |mut file: String, extension| {
+            if self.compiled && PROGRAM_EXTENSIONS.contains(&extension) {
+                file.push_str(".hwir");
+            }
+            self.find_file(&file, source, search_root)
+        };
+        let path = if name.extension().is_some() {
+            let extension = allowed
+                .iter()
+                .copied()
+                .find(|extension| has_extension(name, extension))
+                .ok_or_else(|| match allowed {
+                    [extension] => format!("Expected a .{extension} project file."),
+                    _ => format!(
+                        "Expected a project file ending in .{}.",
+                        allowed.join(", .")
+                    ),
+                })?;
+            lookup(operand.to_owned(), extension)
+        } else {
+            defaults
+                .iter()
+                .find_map(|extension| lookup(format!("{operand}.{extension}"), extension))
+        };
+        path.ok_or_else(|| {
+            format!("Project file {operand} was not found inside the selected folder.")
+        })
+    }
+
+    fn find_file(&self, file: &str, source: &str, search_root: bool) -> Option<PathBuf> {
         let caller = self
             .stack
             .last()
@@ -491,17 +535,20 @@ impl ProjectProgram {
             .unwrap_or(&self.directory);
         let source = Path::new(source);
         let source_path = self.root.join(source);
-        let declaring = source_path
-            .parent()
-            .filter(|_| has_extension(source, "prg") || has_extension(source, "vcx"));
+        let declaring = source_path.parent().filter(|_| {
+            has_extension(source, "vcx")
+                || PROGRAM_EXTENSIONS
+                    .iter()
+                    .any(|extension| has_extension(source, extension))
+        });
         [
             self.directory.as_path(),
             declaring.unwrap_or(caller),
             caller,
         ]
         .into_iter()
-        .find_map(|directory| resolve(&self.root, directory, &file).filter(|path| path.is_file()))
-        .ok_or_else(|| format!("Project file {file} was not found inside the selected folder."))
+        .chain(search_root.then_some(self.root.as_path()))
+        .find_map(|directory| resolve(&self.root, directory, file).filter(|path| path.is_file()))
     }
 
     fn pump_events(
@@ -525,9 +572,9 @@ impl ProjectProgram {
         output: &mut dyn Write,
     ) -> Result<(), Box<dyn Error>> {
         match command {
-            prg::ProjectCommand::Do(target) => {
-                self.run(self.resolve(target, "prg")?, output).map(drop)
-            }
+            prg::ProjectCommand::Do(target) => self
+                .run(self.resolve_program(target, "")?, output)
+                .map(drop),
             prg::ProjectCommand::DoForm(target) => {
                 if self.forms.len() >= self.form_slots {
                     return Err("Project supports up to 16 simultaneous forms.".into());
@@ -565,7 +612,7 @@ impl prg::ProjectHost for ProjectProgram {
         if self.interactive {
             return Ok(());
         }
-        if self.pump.is_none() || self.forms.is_empty() && !self.pumped {
+        if self.pump.is_none() || self.forms.is_empty() && !self.pumped && self.clear.is_none() {
             return self.execute_with_diagnostic(prg::ProjectCommand::ReadEvents, output, line);
         }
         self.pump_events(state, false, line)
@@ -602,7 +649,7 @@ impl prg::ProjectHost for ProjectProgram {
         line: usize,
     ) -> Result<Option<prg::ProjectSource>, prg::Error> {
         let path = self
-            .resolve_from(target, "prg", source)
+            .resolve_program(target, source)
             .map_err(|error| prg::Error::host(line, error))?;
         self.open(path)
             .map(Some)
@@ -619,7 +666,7 @@ impl prg::ProjectHost for ProjectProgram {
             return Ok(None);
         }
         let path = self
-            .resolve_from(target, "prg", source)
+            .resolve_program(target, source)
             .map_err(|error| prg::Error::host(line, error))?;
         self.open_compiled(path)
             .map(Some)
@@ -683,21 +730,13 @@ impl prg::ProjectHost for ProjectProgram {
         source: &str,
     ) -> Result<prg::ClassLibrary, String> {
         const MAX_CLASS_FILE: usize = 32 * 1024 * 1024;
-        let path = match Path::new(operand)
-            .extension()
-            .and_then(|value| value.to_str())
-        {
-            Some(extension) if extension.eq_ignore_ascii_case("vcx") => {
-                self.resolve_from(operand, "vcx", source)?
-            }
-            Some(extension) if extension.eq_ignore_ascii_case("prg") => {
-                self.resolve_from(operand, "prg", source)?
-            }
-            None => self
-                .resolve_from(operand, "prg", source)
-                .or_else(|_| self.resolve_from(operand, "vcx", source))?,
-            _ => return Err("Expected a .prg or .vcx class library.".into()),
-        };
+        let path = self.resolve_asset(
+            operand,
+            source,
+            LIBRARY_EXTENSIONS,
+            LIBRARY_EXTENSIONS,
+            true,
+        )?;
         let name = path
             .strip_prefix(&self.root)
             .map_err(|error| error.to_string())?

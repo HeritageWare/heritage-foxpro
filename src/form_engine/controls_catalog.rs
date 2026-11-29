@@ -378,6 +378,24 @@ control_catalog! {
     }, &[("Interval", Integer(0))], &["Destroy", "Error", "Init", "Timer"];
 }
 
+pub(super) fn is_text_editor(base_class: &str) -> bool {
+    matches!(
+        BaseControlClass::from_name(base_class),
+        Some(
+            BaseControlClass::TextBox
+                | BaseControlClass::EditBox
+                | BaseControlClass::ComboBox
+                | BaseControlClass::Spinner
+        )
+    )
+}
+
+pub(crate) fn is_ole_control(base_class: &str) -> bool {
+    ["olecontrol", "oleboundcontrol"]
+        .iter()
+        .any(|name| base_class.eq_ignore_ascii_case(name))
+}
+
 /// Defaults for additional scalar members exposed by the live form host.
 pub(super) fn runtime_default(base_class: &str, property: &str) -> Option<PropertyDefault> {
     let class = BaseControlClass::from_name(base_class);
@@ -385,8 +403,7 @@ pub(super) fn runtime_default(base_class: &str, property: &str) -> Option<Proper
         return Some(value);
     }
     use BaseControlClass::*;
-    let ole = base_class.eq_ignore_ascii_case("olecontrol")
-        || base_class.eq_ignore_ascii_case("oleboundcontrol");
+    let ole = is_ole_control(base_class);
     let visual = ole || class.is_some_and(|class| class.metadata().is_visual);
     let form = class == Some(Form);
     let text = matches!(
@@ -482,6 +499,7 @@ pub(super) fn runtime_default(base_class: &str, property: &str) -> Option<Proper
         "readonly" if editor || list || ole => Boolean(false),
         "multiselect" if list => Boolean(false),
         "listcount" | "topindex" if list => Integer(0),
+        "text" | "displayvalue" if editor => Text(""),
         "displayvalue" if list => Text(""),
         "initialselectedalias" if base_class.eq_ignore_ascii_case("dataenvironment") => Text(""),
         "autoopentables" | "autoclosetables"

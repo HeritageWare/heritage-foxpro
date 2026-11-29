@@ -23,8 +23,8 @@
 //! declaration. Missing parameters default to false. Routine expressions pass
 //! scalars by value unless SET UDFPARMS TO REFERENCE applies to a bare variable.
 //! [DO] WITH passes bare memory variables by reference and expressions,
-//! including parenthesized variables, by value. Typed parameters and explicit
-//! `@` references remain outside this profile. Low-level file functions
+//! including parenthesized variables, by value. An explicit `@` binds a
+//! memory variable by reference. Low-level file functions
 //! require an explicitly supplied file directory.
 //! FOR accepts a scalar counter and a nonzero numeric STEP. Its bounds and
 //! increment are evaluated once. ENDFOR and NEXT both terminate the loop.
@@ -728,7 +728,7 @@ impl<'form> Runtime<'_, '_, 'form> {
         path: Option<&Expr>,
         area: Option<&AreaSelector>,
         alias: Option<&str>,
-        noupdate: bool,
+        options: &syntax::UseOptions,
         line: usize,
     ) -> Result<(), Error> {
         if self.scan.is_some() {
@@ -762,10 +762,7 @@ impl<'form> Runtime<'_, '_, 'form> {
         let Value::Character(path) = self.eval(path)? else {
             return Err(Error::new(line, "USE file name must be character data"));
         };
-        let alias = alias.map_or_else(
-            || file_alias(path.rsplit('!').next().unwrap_or(&path)),
-            str::to_owned,
-        );
+        let default_alias = file_alias(path.rsplit('!').next().unwrap_or(&path));
         let data_commands::TablePath {
             database,
             file: disk_path,
@@ -800,11 +797,13 @@ impl<'form> Runtime<'_, '_, 'form> {
             .into_owned();
         let disk = match pending {
             Some(disk) => Some(super::data_session::storage::DiskTable {
-                writable: !noupdate,
+                writable: !options.noupdate,
                 ..disk
             }),
             None => disk_path
-                .map(|path| super::data_session::storage::DiskTable::open(path, bytes, !noupdate))
+                .map(|path| {
+                    super::data_session::storage::DiskTable::open(path, bytes, !options.noupdate)
+                })
                 .transpose()
                 .map_err(|message| Error::new(line, message))?,
         };
@@ -816,11 +815,16 @@ impl<'form> Runtime<'_, '_, 'form> {
                 number
             }
         };
-        let mut image = WorkArea::new(Some(alias.clone()), table.clone(), self.data.deleted());
+        let mut image = WorkArea::new(
+            Some(alias.unwrap_or(&default_alias).to_owned()),
+            table.clone(),
+            self.data.deleted(),
+        );
         image.disk = disk.clone();
-        let indexes = self.open_indexes(number, Arc::new(image), line)?;
-        let mut data = self.data.lock();
-        let indexes = if let Some(disk) = &disk {
+        let image = Arc::new(image);
+        let indexes = self.open_indexes(number, Arc::clone(&image), line)?;
+        let cached_indexes = disk.as_ref().and_then(|disk| {
+            let data = self.data.lock();
             data.areas
                 .values()
                 .find(|area| {
@@ -828,16 +832,61 @@ impl<'form> Runtime<'_, '_, 'form> {
                         .as_ref()
                         .is_some_and(|open| open.path == disk.path && open.bytes == disk.bytes)
                 })
-                .map_or(indexes, |area| Arc::clone(&area.indexes))
-        } else {
-            indexes
+                .map(|area| Arc::clone(&area.indexes))
+        });
+        let indexes = cached_indexes.unwrap_or(indexes);
+        let (indexes, order, descending) = match &options.order {
+            Some(spec) if let Some(name) = &spec.name => {
+                let (indexes, order) =
+                    self.resolve_order(number, image, indexes, name, spec.file.as_deref(), line)?;
+                (indexes, Some(order), spec.descending)
+            }
+            _ => (indexes, None, false),
         };
+        let mut data = self.data.lock();
+        let alias = alias.map(str::to_owned).unwrap_or_else(|| {
+            if options.again
+                && data
+                    .alias_number(&default_alias)
+                    .is_some_and(|open| open != number)
+            {
+                let mut suffix = u32::from(number);
+                loop {
+                    let candidate = match suffix {
+                        1..=10 => char::from(b'A' + suffix as u8 - 1).to_string(),
+                        _ => format!("W{suffix}"),
+                    };
+                    if data
+                        .alias_number(&candidate)
+                        .is_none_or(|open| open == number)
+                    {
+                        break candidate;
+                    }
+                    suffix += 1;
+                }
+            } else {
+                default_alias
+            }
+        });
         data.insert(number, Some(alias), table, Some(path))
             .map_err(|message| Error::new(line, message))?;
         let opened = data.areas.get_mut(&number).expect("open table");
         opened.disk = disk;
         opened.database = database;
         opened.indexes = indexes;
+        opened.order = order.clone();
+        if descending && order.is_some() {
+            self.standard.area_options.insert(
+                number,
+                standard_functions::AreaOptions {
+                    open_order: opened.open_order,
+                    descending_order: order,
+                    ..Default::default()
+                },
+            );
+        } else {
+            self.standard.area_options.remove(&number);
+        }
         Ok(())
     }
 
@@ -1011,7 +1060,7 @@ impl<'form> Runtime<'_, '_, 'form> {
                 if let Value::Character(value) = &value {
                     self.string_work(value.len(), line)?;
                 }
-                let value = FormValue::from_value(value, line)?;
+                let value = FormValue::from_value(value);
                 self.form_host(line)?
                     .host
                     .set_property(object, name, value)
@@ -1137,7 +1186,7 @@ impl<'form> Runtime<'_, '_, 'form> {
                 self.edit_table(Edit::Mark(*deleted, condition.as_ref()), line)?
             }
             Command::Pack => self.edit_table(Edit::Pack, line)?,
-            Command::Sql(source) => self.select_cursor(source, line)?,
+            Command::Sql(source) => self.select_sql(source, line)?,
             Command::Dynamic(source) => return self.dynamic_command(source, line),
             Command::Index(expr, source, target) => {
                 let data = self.data.lock();
@@ -1163,11 +1212,15 @@ impl<'form> Runtime<'_, '_, 'form> {
                 alias,
                 noupdate,
             } => {
+                let options = syntax::UseOptions {
+                    noupdate: *noupdate,
+                    ..Default::default()
+                };
                 self.use_table(
                     path.as_ref(),
                     area.as_ref(),
                     alias.as_deref(),
-                    *noupdate,
+                    &options,
                     line,
                 )?;
             }
@@ -1357,24 +1410,56 @@ impl<'form> Runtime<'_, '_, 'form> {
             .execute_with_diagnostic(command, self.output, line)
     }
 
+    fn reference_argument(&self, name: &str, line: usize) -> Result<Variable, Error> {
+        self.variable(name)
+            .map(|var| Variable {
+                reservation: None,
+                local: true,
+                value: Rc::clone(&var.value),
+            })
+            .ok_or_else(|| {
+                Error::vfp(
+                    line,
+                    VARIABLE_NOT_FOUND,
+                    format!("undefined memory variable {name}"),
+                )
+            })
+    }
+
     fn bind_arguments(&mut self, args: &[Argument]) -> Result<Vec<Variable>, Error> {
         args.iter()
             .map(|arg| match arg {
                 Argument::Value(expr) => Ok(Variable::new(true, self.eval(expr)?)),
-                Argument::Reference(name, line) => self
-                    .variable(name)
-                    .map(|var| Variable {
-                        reservation: None,
-                        local: true,
-                        value: Rc::clone(&var.value),
-                    })
-                    .ok_or_else(|| {
-                        Error::vfp(
-                            *line,
-                            VARIABLE_NOT_FOUND,
-                            format!("undefined memory variable {name}"),
-                        )
-                    }),
+                Argument::Reference(name, line) => self.reference_argument(name, *line),
+            })
+            .collect()
+    }
+
+    fn bind_call_arguments(
+        &mut self,
+        args: &[Expr],
+        implicit_reference: bool,
+    ) -> Result<Vec<Variable>, Error> {
+        args.iter()
+            .map(|expr| {
+                if let Some(name) = expr.explicit_reference() {
+                    return self.reference_argument(name, expr.line);
+                }
+                let name = match &expr.kind {
+                    ExprKind::MemoryVariable(name) if implicit_reference => Some(name),
+                    ExprKind::Variable(name)
+                        if implicit_reference && self.field(None, name, expr.line)?.is_none() =>
+                    {
+                        Some(name)
+                    }
+                    _ => None,
+                };
+                if let Some(name) = name
+                    && self.variable(name).is_some()
+                {
+                    return self.reference_argument(name, expr.line);
+                }
+                Ok(Variable::new(true, self.eval(expr)?))
             })
             .collect()
     }
@@ -1677,24 +1762,29 @@ impl<'form> Runtime<'_, '_, 'form> {
         expressions: &[Expr],
         line: usize,
     ) -> Result<Value, Error> {
-        if matches!(&receiver.kind, ExprKind::Variable(root) if root == "THISFORMSET") {
-            return Err(Error::new(
-                line,
-                "form sets are outside the session profile",
-            ));
+        if let Some(method) = name.strip_prefix("::")
+            && let ExprKind::Variable(class) = &receiver.kind
+        {
+            return self.call_scoped_method(class, method, expressions, line);
         }
         let value = self.eval(receiver)?;
         if let Value::Object(id) = value {
-            let arguments = self.object_arguments(expressions)?;
+            let arguments = self.bind_call_arguments(expressions, false)?;
             return self.invoke_object(id, name, arguments, line);
         }
         let receiver = self.form_receiver(value, receiver.line)?;
+        if matches!(name, "PAGES" | "COLUMNS" | "CONTROLS" | "BUTTONS")
+            && let Some(index) = expressions.first().filter(|_| expressions.len() == 1)
+        {
+            let value = self.eval(index)?;
+            return self.form_collection_item(receiver, name, value, line);
+        }
         if self.callers.len() >= MAX_CALL_DEPTH {
             return Err(Error::new(line, "form method call depth limit exceeded"));
         }
-        let arguments = self.object_arguments(expressions)?;
-        let form = self.form_host(line)?;
-        if let Some(method) = form
+        let arguments = self.bind_call_arguments(expressions, false)?;
+        if let Some(method) = self
+            .form_host(line)?
             .host
             .method(receiver, name)
             .map_err(|message| Error::new(line, message))?
@@ -1716,20 +1806,18 @@ impl<'form> Runtime<'_, '_, 'form> {
                 &program.parameters,
                 program.parameters_local,
                 &program.main,
-                arguments
-                    .into_iter()
-                    .map(|value| Variable::new(true, value))
-                    .collect(),
+                arguments,
             );
             self.program = caller;
             self.form_host(line)?.receiver = previous;
             return result;
         }
         let arguments = arguments
-            .into_iter()
-            .map(|value| FormValue::from_value(value, line))
-            .collect::<Result<Vec<_>, _>>()?;
-        if !form
+            .iter()
+            .map(|argument| FormValue::from_value(argument.value.borrow().clone()))
+            .collect::<Vec<_>>();
+        if !self
+            .form_host(line)?
             .host
             .native_method(receiver, name, &arguments)
             .map_err(|message| Error::new(line, message))?
@@ -1737,6 +1825,41 @@ impl<'form> Runtime<'_, '_, 'form> {
             return Err(Error::new(line, format!("missing form method {name}")));
         }
         Ok(Value::Logical(true))
+    }
+
+    fn form_collection_item(
+        &mut self,
+        object: FormObject,
+        name: &str,
+        value: Value,
+        line: usize,
+    ) -> Result<Value, Error> {
+        let Value::Number(index) = value else {
+            return Err(Error::vfp(
+                line,
+                DATA_TYPE_MISMATCH,
+                "collection index must be numeric",
+            ));
+        };
+        if index.fract() != 0.0 || !(1.0..=f64::from(u32::MAX)).contains(&index) {
+            return Err(Error::new(line, "invalid form collection index"));
+        }
+        let host = &self.form_host(line)?.host;
+        let key = format!("__index_{}_{index}", name.to_ascii_lowercase());
+        let child = host.child(object, &key).or_else(|| {
+            let prefixes: &[_] = match name {
+                "PAGES" => &["Page"],
+                "COLUMNS" => &["Column"],
+                "BUTTONS" => &["Option", "Command"],
+                _ => &["Control", "Command"],
+            };
+            prefixes
+                .iter()
+                .find_map(|prefix| host.child(object, &format!("{prefix}{index}")))
+        });
+        child
+            .map(|child| Value::FormObject(child, Arc::clone(host.identity())))
+            .ok_or_else(|| Error::new(line, format!("no {name} item at index {index}")))
     }
 
     fn field(&self, alias: Option<&str>, name: &str, line: usize) -> Result<Option<Value>, Error> {
@@ -1821,13 +1944,17 @@ impl<'form> Runtime<'_, '_, 'form> {
                     Arc::clone(form.host.identity()),
                 ))
             }
-            ExprKind::Variable(name) if self.form_method.is_some() && name == "THISFORM" => {
+            ExprKind::Variable(name)
+                if self.form_method.is_some()
+                    && matches!(name.as_str(), "THISFORM" | "THISFORMSET") =>
+            {
                 Ok(Value::FormObject(
                     FormObject::ROOT,
                     Arc::clone(self.form_host(line)?.host.identity()),
                 ))
             }
             ExprKind::Variable(name) | ExprKind::MemoryVariable(name) => {
+                let name = expr.explicit_reference().unwrap_or(name);
                 if matches!(expr.kind, ExprKind::Variable(_))
                     && let Some(value) = self.field(None, name, line)?
                 {
@@ -1883,7 +2010,7 @@ impl<'form> Runtime<'_, '_, 'form> {
                             )
                         });
                     }
-                    if !matches!(alias.as_str(), "THIS" | "THISFORM")
+                    if !matches!(alias.as_str(), "THIS" | "THISFORM" | "THISFORMSET")
                         && let Some(value) = self.field(Some(alias), name, line)?
                     {
                         return Ok(value);
@@ -1918,34 +2045,9 @@ impl<'form> Runtime<'_, '_, 'form> {
                     .contains_key(name)
                     .then(|| self.resolve_routine(name, args.len(), line))
                     .transpose()?;
-                let mut bound = Vec::with_capacity(args.len());
-                for expr in args {
-                    let reference = if self.standard.settings.udf_parms
-                        == stdlib::commands::UdfParms::Reference
-                    {
-                        match &expr.kind {
-                            ExprKind::MemoryVariable(name) => self.variable(name),
-                            ExprKind::Variable(name)
-                                if self.field(None, name, expr.line)?.is_none() =>
-                            {
-                                self.variable(name)
-                            }
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    };
-                    let argument = if let Some(variable) = reference {
-                        Variable {
-                            reservation: None,
-                            local: true,
-                            value: Rc::clone(&variable.value),
-                        }
-                    } else {
-                        Variable::new(true, self.eval(expr)?)
-                    };
-                    bound.push(argument);
-                }
+                let implicit_reference =
+                    self.standard.settings.udf_parms == stdlib::commands::UdfParms::Reference;
+                let bound = self.bind_call_arguments(args, implicit_reference)?;
                 if let Some(routine) = routine {
                     self.run_routine(name, &routine, bound)
                 } else {
@@ -3186,7 +3288,8 @@ ENDFUNC
             ("? 1\nEXIT", 2, "enclosing DO WHILE"),
             ("? 1\n? 2 ;", 2, "unfinished line continuation"),
             ("? 1 ; ? 2", 1, "continuation marker"),
-            ("? 1 ;\n + @", 2, "unsupported character"),
+            ("? 1 ;\n + ~", 2, "unsupported character"),
+            ("? 1 ;\n + @", 2, "expected expression"),
             ("LOCAL var AS Character", 1, "unexpected token"),
             ("? LEN('a', 'b')", 1, "requires 1 argument"),
             ("? 'café'", 1, "must use ASCII"),

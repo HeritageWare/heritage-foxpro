@@ -123,6 +123,28 @@ impl Runtime<'_, '_, '_> {
             StandardCommand::ReleaseVariables(names) => self.release_variables(names),
             StandardCommand::Session(command) => self.run_session_command(command, line)?,
             StandardCommand::CreateCursor => self.create_cursor(&statement.source, line)?,
+            StandardCommand::Use {
+                path,
+                area,
+                alias,
+                options,
+            } => {
+                self.use_table(
+                    path.as_ref(),
+                    area.as_ref(),
+                    alias.as_deref(),
+                    options,
+                    line,
+                )?;
+            }
+            StandardCommand::ModifyDatabase(path) => {
+                if let Some(path) = path {
+                    let Value::Character(path) = self.eval(path)? else {
+                        return Err(Error::new(line, "database path must be character data"));
+                    };
+                    self.open_database(&path, line)?;
+                }
+            }
             StandardCommand::SetText(setting, value) => {
                 self.standard
                     .extra_settings
