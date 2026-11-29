@@ -28,6 +28,8 @@
   const fieldHelp = "_5wn12pbhl";
   const classes = new Map();
   let memberRequest;
+  // Last project object index from a source open; reused to complete VCX classes inside stored methods.
+  let projectObjects = null;
   let documentClasses = new Map();
   let catalogRequest;
   const dialog = document.getElementById("code-editor");
@@ -46,6 +48,7 @@
   const suggestions = document.getElementById("code-suggestions");
   const info = document.getElementById("code-info");
   const help = document.getElementById("code-help");
+  const titleIcon = dialog.querySelector(".mdi-titlebar use");
 
   let state;
   let opening = false;
@@ -249,8 +252,9 @@
         scope.set(name, { type: constructorType(assignment[2]) });
       }
     }
-    if (receiver === "THIS") return currentClass;
-    if (receiver === "THISFORM" && classLineage(currentClass).includes("FORM")) return currentClass;
+    // Inside a stored SCX method, THIS and THISFORM resolve to the edited object and its form.
+    if (receiver === "THIS") return currentClass ?? state.scope?.this;
+    if (receiver === "THISFORM") return classLineage(currentClass).includes("FORM") ? currentClass : state.scope?.thisform;
     return scope.get(receiver)?.type;
   }
 
@@ -676,8 +680,8 @@
     }
   }
 
-  async function request(action, body) {
-    const response = await fetch(`/api/source/${action}`, {
+  async function request(action, body, base = "/api/source") {
+    const response = await fetch(`${base}/${action}`, {
       method: "POST", redirect: "error",
       headers: { "Content-Type": "text/plain", "X-HeritageWare-Event": "1" },
       body,
@@ -691,6 +695,8 @@
     opening = true;
     try {
       const result = await request("open", `${project}:${member.id}`);
+      projectObjects = result.objects;
+      titleIcon?.setAttribute("href", "#icon-program-prg");
       state = { ...result, objectIndex: indexObjects(result.objects), baseline: result.text, lastText: result.text, bookmarks: new Set(), notify, refresh, project, member, code: !/\.txt$/i.test(member.name), focus: document.activeElement };
       title.textContent = member.name;
       input.value = result.text;
@@ -711,13 +717,89 @@
     }
   }
 
+  // Stored SCX methods: the designer's objects form the completion index for THIS, THISFORM and children.
+  function methodIndex(context) {
+    const [form, ...controls] = context.objects;
+    const path = context.member.name.replaceAll("\\", "/");
+    const record = (object, parent) => ({
+      name: object.name, parent, base: object.class, class: object.class, library: null,
+      properties: [], methods: [...(object.methods ?? [])],
+    });
+    const records = form ? [record(form, ""), ...controls.map((object) => record(object, form.name))] : [];
+    const files = (projectObjects?.files ?? []).filter((file) => file.path.toUpperCase() !== path.toUpperCase());
+    const index = indexObjects({ directory: projectObjects?.directory ?? "", source: path, files: [...files, { path, records }] });
+    const at = Math.max(0, context.objects.findIndex((object) => object.row === context.row));
+    return { index, scope: { thisform: records[0], this: records[at] } };
+  }
+
+  function sameMethod(key) {
+    const method = state?.method;
+    return Boolean(method && key && method.designer === key.designer && method.row === key.row &&
+      method.name.toUpperCase() === key.name.toUpperCase());
+  }
+
+  async function openMethod(load, context) {
+    if (opening) return false;
+    if (sameMethod(context.key)) {
+      window.workspaceWindows?.activate(dialog);
+      input.focus();
+      return true;
+    }
+    if (state) {
+      close();
+      if (state) return false;
+    }
+    opening = true;
+    try {
+      const [result, workAreas] = await Promise.all([load(), fetch("/api/source/work-areas", { redirect: "error" })
+        .then((response) => response.ok ? response.json() : []).catch(() => [])]);
+      const { index, scope } = methodIndex({ ...context, row: result.row });
+      titleIcon?.setAttribute("href", "#icon-method-box");
+      state = {
+        method: { designer: result.designer, row: result.row, name: result.method, object: result.object },
+        objectIndex: index, scope, workAreas, baseline: result.body, lastText: result.body, bookmarks: new Set(),
+        notify: context.notify, refresh: context.refresh ?? (() => {}), saved: false, onSaved: context.onSaved,
+        project: context.project, member: context.member, code: true, focus: document.activeElement,
+      };
+      title.textContent = `${context.formName} - ${result.object}.${result.method}`;
+      input.value = result.body;
+      input.setSelectionRange(0, 0);
+      search.value = goto.value = "";
+      note("");
+      hideBars();
+      dialog.show();
+      window.workspaceWindows?.activate(dialog);
+      input.focus();
+      hideSuggestions();
+      changed();
+      loadCatalog();
+      loadMembers();
+      return true;
+    } catch (error) {
+      note(error.message, true);
+      return false;
+    } finally {
+      opening = false;
+    }
+  }
+
   async function save() {
     if (!dirty() || state.saving) return;
     const draft = input.value;
+    const owner = state;
     state.saving = true;
     input.readOnly = true;
     sync();
     try {
+      if (owner.method) {
+        const { designer, row, name } = owner.method;
+        const result = await request("save", `${designer}\n${row}\n${name}\n${draft}`, "/api/designer/method");
+        owner.baseline = draft;
+        owner.saved = true;
+        owner.onSaved?.(result);
+        if (state === owner) note("Method saved.");
+        return;
+      }
       await request("save", `${state.id}\n${draft}`);
       state.baseline = draft;
       state.saved = true;
@@ -732,7 +814,7 @@
   }
 
   function revert() {
-    if (!dirty() || state.saving || !window.confirm("Discard unsaved source changes?")) return;
+    if (!dirty() || state.saving || !window.confirm(`Discard unsaved ${state.method ? "method" : "source"} changes?`)) return;
     input.value = state.baseline;
     changed();
     hideSuggestions();
@@ -740,7 +822,7 @@
 
   function close() {
     if (!state || state.saving) return;
-    if (dirty() && !window.confirm("Discard unsaved source changes?")) return;
+    if (dirty() && !window.confirm(`Discard unsaved ${state.method ? "method" : "source"} changes?`)) return;
     const previous = state;
     state = null;
     hideSuggestions();
@@ -897,7 +979,8 @@
   window.addEventListener("beforeunload", (event) => {
     if (dirty()) { event.preventDefault(); event.returnValue = ""; }
   });
-  window.codeEditor = { open, close, save, revert, preview, focusFind, bookmark,
+  window.codeEditor = { open, openMethod, close, save, revert, preview, focusFind, bookmark,
+    get method() { return state?.method ? { ...state.method } : null; },
     focusLine() { showBar(lineBar, goto); }, members() { input.focus(); complete(true); refreshWorkAreas(true); },
     quickInfo() { input.focus(); hideSuggestions(); }, get active() { return Boolean(state); }, get dirty() { return dirty(); },
     get member() { return state?.member ?? null; }, get project() { return state?.project ?? null; } };

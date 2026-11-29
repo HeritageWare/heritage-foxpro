@@ -41,6 +41,39 @@ pub struct WorkAreaInfo {
     pub table: Arc<Table<'static>>,
 }
 
+/// Cursor metadata captured together with the active alias and visibility setting.
+pub struct DataSessionSnapshot {
+    pub deleted: bool,
+    pub selected: Option<String>,
+    pub areas: Vec<CursorInfo>,
+}
+
+pub struct CursorInfo {
+    pub area: u16,
+    pub alias: String,
+    pub path: Option<String>,
+    pub recno: usize,
+    pub reccount: usize,
+    pub bof: bool,
+    pub eof: bool,
+    pub deleted: bool,
+    pub fields: usize,
+}
+
+pub(super) fn file_alias(path: &str) -> String {
+    let file = path.rsplit(['/', '\\']).next().unwrap_or_default();
+    file.rsplit_once('.')
+        .map_or(file, |(stem, _)| stem)
+        .to_ascii_uppercase()
+}
+
+/// Work area information used to undo an abandoned form binding.
+pub struct FormBinding {
+    previous_area: u16,
+    area: u16,
+    opened: Option<Arc<Table<'static>>>,
+}
+
 impl DataSession {
     pub(super) fn lock(&self) -> MutexGuard<'_, State> {
         self.0.lock().expect("data session lock")
@@ -71,6 +104,54 @@ impl DataSession {
             .collect()
     }
 
+    pub fn snapshot(&self) -> DataSessionSnapshot {
+        let data = self.lock();
+        let mut areas: Vec<_> = data
+            .areas
+            .iter()
+            .filter_map(|(&number, area)| {
+                Some(CursorInfo {
+                    area: number,
+                    alias: area.alias.clone()?,
+                    path: area.path.clone(),
+                    recno: area.position + 1,
+                    reccount: area.table.record_count,
+                    bof: area.before_first,
+                    eof: area.eof(),
+                    deleted: area.deleted(),
+                    fields: area.table.fields.len(),
+                })
+            })
+            .collect();
+        areas.sort_by_key(|area| area.area);
+        DataSessionSnapshot {
+            deleted: data.deleted,
+            selected: data
+                .areas
+                .get(&data.active)
+                .and_then(|area| area.alias.clone()),
+            areas,
+        }
+    }
+
+    /// Open a read-only table in the first free area, retaining the selection.
+    pub fn open_free(&self, path: &str, bytes: &[u8]) -> Result<(), String> {
+        let table = Table::parse(bytes).map_err(|error| format!("invalid DBF: {error}"))?;
+        let mut data = self.lock();
+        let number = data.free_number();
+        data.insert(number, Some(file_alias(path)), table, Some(path.to_owned()))
+            .map(drop)
+    }
+
+    pub fn close(&self, alias: &str) -> Result<(), String> {
+        let mut data = self.lock();
+        let number = data
+            .alias_number(alias)
+            .ok_or_else(|| format!("unknown table alias {alias}"))?;
+        data.areas.remove(&number);
+        Ok(())
+    }
+
     /// Return a table by its open alias, independently of its record pointer.
     pub fn table(&self, alias: &str) -> Option<Arc<Table<'static>>> {
         let data = self.lock();
@@ -81,22 +162,56 @@ impl DataSession {
     /// Open a form binding or reuse its existing work area and physical cursor.
     /// An open alias cannot be silently redirected to a different table.
     pub fn bind(&self, alias: &str, table: Table<'_>) -> Result<(), String> {
+        self.bind_for_form(alias, table, None).map(drop)
+    }
+
+    pub fn bind_for_form(
+        &self,
+        alias: &str,
+        table: Table<'_>,
+        path: Option<String>,
+    ) -> Result<FormBinding, String> {
         let mut data = self.lock();
-        if let Some(number) = data.alias_number(alias) {
-            if !data.areas[&number].table.same_records(&table) {
+        let previous_area = data.active;
+        if let Some(area) = data.alias_number(alias) {
+            if !data.areas[&area].table.same_records(&table) {
                 return Err(format!("table alias {alias} is already in use"));
             }
-            data.active = number;
-            return Ok(());
+            data.active = area;
+            return Ok(FormBinding {
+                previous_area,
+                area,
+                opened: None,
+            });
         }
-        let number = if data.areas.contains_key(&data.active) {
+        let area = if data.areas.contains_key(&previous_area) {
             data.free_number()
         } else {
-            data.active
+            previous_area
         };
-        data.insert(number, Some(alias.to_ascii_uppercase()), table)?;
-        data.active = number;
-        Ok(())
+        let bound = data.insert(area, Some(alias.to_ascii_uppercase()), table, path)?;
+        let opened = Some(Arc::clone(&bound.table));
+        data.active = area;
+        Ok(FormBinding {
+            previous_area,
+            area,
+            opened,
+        })
+    }
+
+    pub fn cancel_form_binding(&self, binding: FormBinding) {
+        let mut data = self.lock();
+        if let Some(opened) = binding.opened
+            && data
+                .areas
+                .get(&binding.area)
+                .is_some_and(|area| Arc::ptr_eq(&opened, &area.table))
+        {
+            data.areas.remove(&binding.area);
+        }
+        if data.active == binding.area {
+            data.active = binding.previous_area;
+        }
     }
 
     /// Select the named open form cursor for a method's unqualified record commands.
@@ -180,7 +295,8 @@ impl State {
         number: u16,
         alias: Option<String>,
         table: Table<'_>,
-    ) -> Result<(), String> {
+        path: Option<String>,
+    ) -> Result<&WorkArea, String> {
         if self.areas.len() == MAX_OPEN_AREAS && !self.areas.contains_key(&number) {
             return Err("open work area limit exceeded".into());
         }
@@ -215,17 +331,17 @@ impl State {
         if bytes > MAX_TABLE_INPUT_BYTES {
             return Err("open table byte limit exceeded".into());
         }
-        self.areas.insert(
-            number,
-            WorkArea::new(alias, table.into_owned(), self.deleted),
-        );
-        Ok(())
+        let mut area = WorkArea::new(alias, table.into_owned(), self.deleted);
+        area.path = path;
+        self.areas.insert(number, area);
+        Ok(&self.areas[&number])
     }
 }
 
 #[derive(Debug)]
 pub(super) struct WorkArea {
     pub(super) alias: Option<String>,
+    pub(super) path: Option<String>,
     pub(super) table: Arc<Table<'static>>,
     undeleted_count: Option<usize>,
     first_undeleted: Option<usize>,
@@ -240,6 +356,7 @@ impl WorkArea {
         let count = table.record_count;
         let mut area = Self {
             alias,
+            path: None,
             table: Arc::new(table),
             undeleted_count: None,
             first_undeleted: None,

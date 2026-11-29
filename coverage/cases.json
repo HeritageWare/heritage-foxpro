@@ -1,6 +1,81 @@
 {
   "cases": [
     {
+      "id": "prg-classes-and-vcx-instances",
+      "packet": "OBJ-01",
+      "title": "Create PRG and VCX objects with reference identity",
+      "status": "partial",
+      "evidence_class": "implemented-unverified",
+      "topics": [
+        "_5wn12pd8k",
+        "_5wn12pd9r",
+        "_5wn12pq04",
+        "_5wn12prok",
+        "_5wn12pqcu"
+      ],
+      "expected": "Apply inherited properties, ADD OBJECT overrides and NOINIT. Dispatch methods and DODEFAULT through the class chain, retain object identity through assignment, and return NULL if Init returns false.",
+      "evidence": "Independently authored PRG and VCX/VCT fixtures exercised by Rust unit and CLI tests."
+    },
+    {
+      "id": "form-lifecycle-order-and-cancellation",
+      "packet": "OBJ-02",
+      "title": "Dispatch LISA-G and form teardown in order",
+      "status": "partial",
+      "evidence_class": "implemented-unverified",
+      "topics": [
+        "_5wn12por7",
+        "_5wn12poqa",
+        "_5wn12pnnl",
+        "_5wn12pnsg",
+        "_5wn12popy",
+        "_5wn12poyq",
+        "_5wn12ponn",
+        "_5wn12pp2d"
+      ],
+      "expected": "Run Load, control Init bottom up, form Init, Show, Activate and GotFocus. Cancel on a false Load or form Init. Dispatch QueryUnload, form Destroy, control Destroy and Unload during interactive close.",
+      "evidence": "Synthetic stored methods record event order, cancellation, and programmatic release in Rust tests."
+    },
+    {
+      "id": "form-modal-project-execution",
+      "packet": "OBJ-02",
+      "title": "Suspend an IDE project caller for a modal form",
+      "status": "partial",
+      "evidence_class": "implemented-unverified",
+      "topics": [
+        "_5wn12pmlw",
+        "_5wn12pp2d"
+      ],
+      "expected": "WindowType 1 pauses the project PRG and blocks background form actions. Closing runs Unload before the caller resumes. A WindowType 0 form stays available afterward.",
+      "evidence": "Synthetic SCX/SCT forms and PRG executed through loopback HTTP."
+    },
+    {
+      "id": "ide-data-session-snapshot-and-actions",
+      "packet": "IDE-13",
+      "title": "Inspect and change the shared Data Session",
+      "status": "partial",
+      "evidence_class": "implemented-unverified",
+      "topics": [
+        "_5wn12q0mo",
+        "_5wn12pdp7",
+        "_5wn12pf1r"
+      ],
+      "expected": "Open, select, and close read-only work areas. Inspect the selected alias, physical record metadata and shared SET DELETED setting before and after Command Window statements.",
+      "evidence": "Independently authored DBF fixtures exercised through loopback HTTP."
+    },
+    {
+      "id": "designer-stored-method-round-trip",
+      "packet": "IDE-01",
+      "title": "Read and edit stored SCX methods alongside properties",
+      "status": "partial",
+      "evidence_class": "implemented-unverified",
+      "topics": [
+        "_5wn12py3r",
+        "_5wn12q0qg"
+      ],
+      "expected": "List methods, open their bodies, append a replacement or new method, remove an empty method, and reopen after a property save. Preserve unrelated blocks and reject stale writers.",
+      "evidence": "Synthetic SCX/SCT records verified through loopback HTTP and the on-disk reader."
+    },
+    {
       "id": "source-editor-opens-edits-and-runs",
       "packet": "IDE-09",
       "title": "Project > Modify File for a source member",
@@ -38,7 +113,7 @@
       "evidence_class": "spec-backed",
       "topics": ["_5wn12pecc", "_5wn12pcwd"],
       "expected": "Keep the caller suspended during form events. Share private variables while keeping form state independent. Open a third form from an event and release another independently. Resume the PRG after CLEAR EVENTS, then reuse the remaining form instances in a second READ EVENTS.",
-      "evidence": "Documentation and synthetic loopback and Chromium tests. Synchronous initialization inside the calling event, modal activation and original-runtime verification remain pending."
+      "evidence": "Documentation and synthetic loopback and Chromium tests. Synchronous initialization inside the calling event and original-runtime verification remain pending."
     },
     {
       "id": "error-project-handler-in-live-form",

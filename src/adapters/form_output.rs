@@ -62,6 +62,7 @@ pub fn html_with_lists(
 }
 
 pub struct Live<'a> {
+    pub window_type: u8,
     pub record: Option<(usize, usize)>,
     pub revision: u64,
     pub click_targets: Vec<&'a str>,
@@ -118,7 +119,14 @@ fn render(
         "</title></head><body>\n<main class=\"window\" aria-labelledby=\"form-title\" style=\"width:{width}px\""
     )?;
     if let Some(live) = &live {
-        write!(output, " data-revision=\"{}\"", live.revision)?;
+        write!(
+            output,
+            " data-revision=\"{}\" data-window-type=\"{}\"",
+            live.revision, live.window_type
+        )?;
+        if live.window_type == 1 {
+            write!(output, " role=\"dialog\" aria-modal=\"true\"")?;
+        }
     }
     write!(output, "><h1 class=\"titlebar\" id=\"form-title\">")?;
     escape(title, output)?;

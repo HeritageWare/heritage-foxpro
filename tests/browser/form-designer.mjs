@@ -290,7 +290,8 @@ try {
   await expect(formTools.locator("button.tool")).toHaveCount(9);
   await expect(formTools.getByRole("button", { name: "Run Form" })).toHaveCount(0);
   await expect(formControls.getByRole("button", { name: "Text Box", exact: true })).toBeDisabled();
-  await expect(propertyCategories.getByRole("tab", { name: "Methods" })).toBeDisabled();
+  await expect(propertyCategories.getByRole("tab", { name: "Methods" })).toBeEnabled();
+  await expect(formTools.getByRole("button", { name: "Code Window" })).toBeEnabled();
   await expect(standard.getByRole("button", { name: "Properties Window" })).toHaveAttribute("aria-pressed", "true");
   await expect(toolbarSave).toBeDisabled();
   await menu("View", /^Toolbars/);
@@ -364,6 +365,54 @@ try {
   await expect(label).toHaveText("After");
   await expect(label).toHaveCSS("left", "56px");
   await expect(label).toHaveCSS("top", "40px");
+
+  // Properties → Methods lists VFP 9 events and methods; stored code opens in the non-modal Code Editor.
+  const methodsTab = propertyCategories.getByRole("tab", { name: "Methods" });
+  const methodList = properties.getByRole("listbox", { name: "Methods and events" });
+  const clickMethod = methodList.getByRole("option", { name: /^Click\b/ });
+  const methodEditor = page.getByRole("dialog", { name: "demo - SummaryLabel.Click", exact: true });
+  const methodCode = methodEditor.getByRole("textbox", { name: "Source code" });
+  const codeStatusBar = page.locator("#code-status");
+  await methodsTab.click();
+  await expect(methodsTab).toHaveAttribute("aria-selected", "true");
+  await expect(left).toBeHidden();
+  for (const name of ["Click", "DblClick", "Destroy", "Error", "Init", "Refresh"]) {
+    await expect(methodList.getByRole("option", { name: new RegExp(`^${name}\\b`) })).toHaveCount(1);
+  }
+  await expect(clickMethod).toContainText("[Default]");
+  await expect(clickMethod.locator("use[href='#icon-event-bolt']")).toHaveCount(1);
+  await expect(methodList.getByRole("option", { name: /^Refresh\b/ }).locator("use[href='#icon-method-box']")).toHaveCount(1);
+  await clickMethod.dblclick();
+  await expect(methodEditor).toBeVisible();
+  await expect(page.locator("dialog[open]:modal")).toHaveCount(0);
+  await expect(methodCode).toBeFocused();
+  await expect(methodCode).toHaveValue("");
+  await methodCode.fill("THISFORM.Summ");
+  await expect(methodEditor.getByRole("option", { name: "SummaryLabel Object", exact: true })).toBeVisible();
+  await methodCode.fill("THIS.Capt");
+  await expect(methodEditor.getByRole("option", { name: "Caption Property", exact: true })).toBeVisible();
+  await methodCode.fill("THIS.Caption = 'Clicked'");
+  await expect(codeStatusBar).toHaveText("Unsaved changes.");
+  await methodCode.press("Control+s");
+  await expect(codeStatusBar).toHaveText("Method saved.");
+  await expect(clickMethod).toContainText("[User Procedure]");
+  await expect(clickMethod).toHaveClass(/is-user/);
+  await expect(clickMethod.locator(".prop-name")).toHaveCSS("font-weight", /^(600|700)$/);
+  await methodEditor.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(methodEditor).toBeHidden();
+  await menu("File", /^Close\s*(?:⌘|Ctrl\+)W$/);
+  await expect(designer).toBeHidden();
+  await openForm();
+  await object.selectOption({ label: "SummaryLabel (label)" });
+  await methodsTab.click();
+  await expect(clickMethod).toContainText("[User Procedure]");
+  await expect(methodList.getByRole("option", { name: /^Init\b/ })).toContainText("[Default]");
+  await clickMethod.click();
+  await formTools.getByRole("button", { name: "Code Window" }).click();
+  await expect(methodEditor).toBeVisible();
+  await expect(methodCode).toHaveValue("THIS.Caption = 'Clicked'");
+  await methodEditor.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(methodEditor).toBeHidden();
   await menu("File", /^Close\s*(?:⌘|Ctrl\+)W$/);
   await expect(designer).toBeHidden();
 
@@ -434,6 +483,38 @@ try {
   const loadTable = page.waitForResponse((response) => response.url().endsWith("/api/command"));
   await command("USE customers ALIAS Clients");
   expect((await (await loadTable).json()).error).toBeNull();
+
+  // Data Session: Standard toolbar toggle and Window → Data Session share the Command Window's work areas.
+  const dataSessionTool = standard.getByRole("button", { name: "Data Session Window" });
+  const dataSession = page.getByRole("dialog", { name: "Data Session", exact: true });
+  const aliases = dataSession.getByRole("listbox", { name: "Aliases" });
+  const setDeleted = dataSession.getByRole("checkbox", { name: "Set Deleted" });
+  const workArea = dataSession.getByRole("group", { name: "Work area details" });
+  await expect(dataSessionTool).toBeEnabled();
+  await expect(dataSessionTool).toHaveAttribute("aria-pressed", "false");
+  await dataSessionTool.click();
+  await expect(dataSession).toBeVisible();
+  await expect(dataSessionTool).toHaveAttribute("aria-pressed", "true");
+  await expect(aliases.getByRole("option", { name: /^clients$/i })).toHaveCount(1);
+  await expect(aliases).toHaveValue(/^clients$/i);
+  await expect(workArea).toContainText(/Record: \d+\/\d+ · BOF: \.[TF]\. · EOF: \.[TF]\. · Fields: \d+/);
+  await expect(setDeleted).not.toBeChecked();
+  await command("SET DELETED ON");
+  await expect(setDeleted).toBeChecked();
+  const deletedOff = page.waitForResponse((response) => response.url().endsWith("/api/data-session/action"));
+  await setDeleted.uncheck();
+  expect((await (await deletedOff).json()).deleted).toBe(false);
+  await expect(setDeleted).not.toBeChecked();
+  await dataSessionTool.click();
+  await expect(dataSession).toBeHidden();
+  await expect(dataSessionTool).toHaveAttribute("aria-pressed", "false");
+  await menu("Window", "Data Session");
+  await expect(dataSession).toBeVisible();
+  await expect(aliases).toBeFocused();
+  await expect(aliases.getByRole("option", { name: /^clients$/i })).toHaveCount(1);
+  await expect(dataSession.getByRole("button", { name: "Browse", exact: true })).toBeDisabled();
+  await dataSession.getByRole("button", { name: "Close Data Session" }).click();
+  await expect(dataSession).toBeHidden();
   await commandWindow.getByRole("button", { name: "Close Command Window" }).click();
   await menu("Project", "Modify File");
   const codeEditor = page.getByRole("dialog", { name: "launch.prg", exact: true });

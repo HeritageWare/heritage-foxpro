@@ -104,6 +104,14 @@ fn command_path<'a>(tokens: &[Located<Token<'_>>], rest: &'a str) -> Option<&'a 
         _ => tokens,
     };
     let expecting_path = match tokens {
+        [define, class, _, as_word, _, of]
+            if keyword(define, "DEFINE")
+                && keyword(class, "CLASS")
+                && keyword(as_word, "AS")
+                && keyword(of, "OF") =>
+        {
+            true
+        }
         [verb] if keyword(verb, "DO") => !["CASE", "FORM", "WHILE"]
             .iter()
             .any(|word| operand.eq_ignore_ascii_case(word)),

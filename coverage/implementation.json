@@ -86,7 +86,7 @@
     {
       "status": "partial",
       "evidence": "Synthetic browser workflow",
-      "note": "Open and save supported properties of an existing SCX/SCT pair, and run selected form events. Broader designer and runtime behavior remain pending.",
+      "note": "Open and save supported properties and stored methods of an existing SCX/SCT pair, and run supported form events. Broader designer and runtime behavior remain pending.",
       "topics": [
         "_5wn12py3r",
         "_5wn12p47a",
@@ -327,7 +327,7 @@
         "PRG-02"
       ],
       "acceptance": "Validate TRY/CATCH/FINALLY, handler precedence, error numbers, propagation and failed-call cleanup.",
-      "baseline": "Typed diagnostics, a numeric error inventory, ON ERROR and bounded RETRY across project PRGs, structured exceptions, and form Error dispatch with inheritance and explicit parent calls are available. Init, InteractiveChange, Click and Error run through the PRG AST with a live receiver and cursor, and inherit the project handler. READ EVENTS suspends active call frames and runs a group of modeless forms until CLEAR EVENTS. Dynamic modeless forms and successive event loops retain form state. Modal activation and original-runtime gates remain pending."
+      "baseline": "Typed diagnostics, a numeric error inventory, ON ERROR and bounded RETRY across project PRGs, structured exceptions, and form Error dispatch with inheritance and explicit parent calls are available. Init, InteractiveChange, Click and Error run through the PRG AST with a live receiver and cursor, and inherit the project handler. READ EVENTS suspends active call frames and runs a group of modeless forms until CLEAR EVENTS. Dynamic modeless forms and successive event loops retain form state. IDE project DO FORM suspends the caller for a modal form. Original-runtime comparison remains pending."
     },
     {
       "id": "DATA-01",
@@ -434,13 +434,16 @@
       "topics": [
         "_5wn12pd8k",
         "_5wn12pq04",
-        "_5wn12pdit"
+        "_5wn12pdit",
+        "_5wn12pd9r",
+        "_5wn12prok",
+        "_5wn12pqcu"
       ],
       "depends": [
         "PRG-02"
       ],
       "acceptance": "Instantiate PRG/VCX classes, resolve inheritance and member overrides, and check object identity and lifecycle.",
-      "baseline": "The form loader resolves supported VCX inheritance. The PRG AST handles selected stored methods with THIS, THISFORM, parent and child receivers and live properties."
+      "baseline": "DEFINE CLASS, ADD OBJECT, CREATEOBJECT, NEWOBJECT with scoped PRG or VCX/VCT libraries, reference identity, inherited method dispatch, DODEFAULT, and Init cancellation have synthetic implementation coverage. The form loader resolves supported VCX inheritance."
     },
     {
       "id": "IDE-01",
@@ -456,7 +459,7 @@
         "OBJ-01"
       ],
       "acceptance": "Create a form, add controls, edit properties and tab order, save SCX/SCT, and open the output in VFP.",
-      "baseline": "Existing SCX/SCT pairs open and supported geometry and captions can be edited and saved."
+      "baseline": "Existing SCX/SCT pairs open and supported geometry, captions and stored method bodies can be edited and saved. Synthetic round-trips cover preservation of old memo pointers and stale-write rejection."
     },
     {
       "id": "IDE-02",
@@ -900,7 +903,7 @@
       "id": "OBJ-02",
       "area": "Object model",
       "title": "Form lifecycle, data environments and window modes",
-      "status": "pending",
+      "status": "partial",
       "topics": [
         "_5wn12p991",
         "_5wn12pg4v",
@@ -915,7 +918,8 @@
         "DATA-01",
         "PRG-03"
       ],
-      "acceptance": "Verify the Load, Init, Show, Activate and GotFocus sequence (LISA-G) and shutdown ordering. Compare DataEnvironment and FormSet creation, data session selection, ShowWindow 0/1/2, modal WindowType and _SCREEN behavior."
+      "acceptance": "Verify the Load, Init, Show, Activate and GotFocus sequence (LISA-G) and shutdown ordering. Compare DataEnvironment and FormSet creation, data session selection, ShowWindow 0/1/2, modal WindowType and _SCREEN behavior.",
+      "baseline": "Synthetic tests cover LISA-G, Load and Init cancellation, interactive and programmatic teardown, and modal WindowType during IDE project execution."
     },
     {
       "id": "SQL-03",
@@ -961,7 +965,7 @@
       "id": "IDE-13",
       "area": "Designers and IDE",
       "title": "Data Session, Toolbox, Code References, IntelliSense Manager and Document View",
-      "status": "pending",
+      "status": "partial",
       "topics": [
         "_5wn12q0mo",
         "_5wn12q0s3",
@@ -976,7 +980,8 @@
         "IDE-01",
         "IDE-09"
       ],
-      "acceptance": "Verify live data session and alias selection, Toolbox registration, Code References search and navigation, IntelliSense Manager updates to FoxCode.dbf, and Document View outline navigation."
+      "acceptance": "Verify live data session and alias selection, Toolbox registration, Code References search and navigation, IntelliSense Manager updates to FoxCode.dbf, and Document View outline navigation.",
+      "baseline": "Synthetic HTTP tests cover a shared Data Session snapshot and read-only table open, selection, close and SET DELETED actions."
     }
   ]
 }

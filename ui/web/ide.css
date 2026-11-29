@@ -702,6 +702,36 @@ li[aria-selected="true"] > .tree-row .tree-label { background: var(--btn-face); 
 }
 .props-description strong { display: block; }
 
+/* Properties window: Methods tab (VFP 9 lists events and methods with [Default] or [User Procedure]). */
+.props-methods { outline: 0; }
+.props-methods:focus-visible { outline: 1px dotted #000; outline-offset: -2px; }
+.props-methods [role="option"] {
+  display: grid;
+  grid-template-columns: minmax(84px, 46%) minmax(0, 1fr);
+  height: 17px;
+  border-bottom: 1px solid var(--grid-line);
+  user-select: none;
+}
+.prop-value { min-width: 0; padding: 0 3px; overflow: hidden; color: var(--gray-text); line-height: 16px; white-space: nowrap; text-overflow: ellipsis; }
+.props-methods .is-user :is(.prop-name, .prop-value) { color: var(--window-text); font-weight: bold; }
+.props-methods [aria-selected="true"] .prop-name { background: var(--highlight); color: var(--highlight-text); }
+.props-methods:empty::after { display: block; padding: 2px 4px; color: var(--gray-text); content: "No methods"; }
+
+/* Data Session window */
+.ds-body { gap: 6px; padding: 6px 6px 4px; background: var(--btn-face); }
+.ds-session { display: flex; flex: none; align-items: center; gap: 6px; }
+.ds-session .win-combo { flex: 1; min-width: 0; }
+.ds-main { display: flex; flex: 1; gap: 8px; min-height: 0; }
+.ds-aliases { display: flex; flex: 1; flex-direction: column; gap: 2px; min-width: 0; }
+.ds-caption { flex: none; }
+.ds-aliases .win-list { flex: 1; width: 100%; min-height: 0; }
+.ds-aliases .win-list option { font-weight: normal; }
+.ds-buttons { display: flex; flex: none; flex-direction: column; gap: 5px; padding-top: 16px; }
+.ds-deleted { display: flex; align-items: center; gap: 4px; margin-top: 6px; white-space: nowrap; }
+.ds-deleted input { margin: 0; }
+.ds-details { display: grid; flex: none; gap: 2px; }
+.ds-details .sunken-field:empty::before { content: "\00a0"; }
+
 /* Code Editor: layout, font metrics, and scroll-sync buffer are theme-invariant so switching themes never shifts lines or carets. */
 .code-body { position: relative; }
 .code-area {
@@ -1501,6 +1531,25 @@ li[aria-selected="true"] > .tree-row .tree-label { background: var(--btn-face); 
   box-shadow: none;
 }
 :root[data-theme="modern"] .props-description strong { color: var(--text); font-weight: 600; }
+:root[data-theme="modern"] .props-methods { border-radius: 6px; }
+:root[data-theme="modern"] .props-methods:focus-visible { outline: 0; box-shadow: var(--field-ring), var(--focus-ring); }
+:root[data-theme="modern"] .props-methods [role="option"] { height: 21px; }
+:root[data-theme="modern"] .props-methods .prop-value { padding: 0 7px; line-height: 20px; }
+:root[data-theme="modern"] .props-methods .is-user :is(.prop-name, .prop-value) { color: var(--text); font-weight: 600; }
+:root[data-theme="modern"] .props-methods .is-user .prop-value { color: var(--accent-strong); }
+:root[data-theme="modern"] .props-methods [aria-selected="true"] .prop-name { background: var(--accent); color: #ffffff; }
+
+/* Data Session */
+:root[data-theme="modern"] .ds-body { gap: 8px; padding: 8px 10px; background: transparent; }
+:root[data-theme="modern"] .ds-session { gap: 8px; color: var(--text-2); }
+:root[data-theme="modern"] .ds-main { gap: 10px; }
+:root[data-theme="modern"] .ds-aliases { gap: 4px; }
+:root[data-theme="modern"] .ds-caption { color: var(--text-2); font-size: 10.5px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; }
+:root[data-theme="modern"] .ds-buttons { gap: 6px; padding: 19px 3px 3px; margin: 0 -3px; }
+:root[data-theme="modern"] .ds-deleted { gap: 6px; margin-top: 4px; color: var(--text); }
+:root[data-theme="modern"] .ds-deleted input { accent-color: var(--accent); }
+:root[data-theme="modern"] .ds-details { gap: 4px; padding-top: 8px; box-shadow: inset 0 1px var(--hairline); }
+:root[data-theme="modern"] .ds-details .sunken-field:last-child { color: var(--text-2); }
 
 /* Code Editor: color-only styling in Modern theme (metrics and syntax transparency stay invariant). */
 :root[data-theme="modern"] .code-area { padding: 0; background: var(--surface); box-shadow: none; }

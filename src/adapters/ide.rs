@@ -17,7 +17,7 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use heritage_foxpro::{dbf, prg, project};
+use heritage_foxpro::{dbf, forms, prg, project};
 use tiny_http::{Header, Method, Request, Response, Server};
 
 use super::{dbf_output, form_output, form_web};
@@ -180,6 +180,12 @@ impl Workspace {
             (&Method::Get, "/") => {
                 return Reply::new("text/html", include_str!("../../ui/web/ide.html"));
             }
+            (&Method::Get, "/theme-init.js") => {
+                return Reply::new(
+                    "text/javascript",
+                    include_str!("../../ui/web/theme-init.js"),
+                );
+            }
             (&Method::Get, "/designer.js") => {
                 return Reply::new("text/javascript", include_str!("../../ui/web/designer.js"));
             }
@@ -269,6 +275,12 @@ impl Workspace {
                 };
                 self.describe_build_plan(id)
             }
+            (&Method::Get, "/api/data-session") => return self.data_session_reply(),
+            (&Method::Post, "/api/data-session/action") => match action_body(request, origin, 4096)
+            {
+                Ok(body) => self.data_session_action(&body),
+                Err(reply) => return reply,
+            },
             (&Method::Get, "/api/source/work-areas") => {
                 return Reply::new("application/json", self.work_areas_json());
             }
@@ -290,6 +302,13 @@ impl Workspace {
                 Ok(body) => self.save_designer(&body),
                 Err(reply) => return reply,
             },
+            (&Method::Post, "/api/designer/method/open" | "/api/designer/method/save") => {
+                let save = route.ends_with("/save");
+                match action_body(request, origin, if save { 1024 * 1024 + 256 } else { 256 }) {
+                    Ok(body) => self.designer_method(&body, save),
+                    Err(reply) => return reply,
+                }
+            }
             (&Method::Get, "/api/run/status") => {
                 let body = self.session.as_ref().map_or_else(
                     || r#"{"kind":"idle"}"#.to_owned(),
@@ -350,6 +369,55 @@ impl Workspace {
             _ => return Reply::error(404, "Unknown workspace route."),
         };
         result.unwrap_or_else(|error| Reply::error(422, error.to_string()))
+    }
+
+    fn data_session_reply(&self) -> Reply {
+        let snapshot = self.command.data_session().snapshot();
+        let selected = snapshot
+            .selected
+            .as_deref()
+            .map_or_else(|| "null".to_owned(), json);
+        let mut out = format!(
+            r#"{{"deleted":{},"selected":{selected},"areas":["#,
+            snapshot.deleted
+        );
+        for (index, area) in snapshot.areas.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            write!(
+                out,
+                r#"{{"area":{},"alias":{},"path":{},"recno":{},"reccount":{},"bof":{},"eof":{},"deleted":{},"fields":{}}}"#,
+                area.area, json(&area.alias), json(area.path.as_deref().unwrap_or_default()),
+                area.recno, area.reccount, area.bof, area.eof, area.deleted, area.fields,
+            ).expect("String writes cannot fail");
+        }
+        out.push_str("]}");
+        Reply::new("application/json", out)
+    }
+
+    fn data_session_action(&self, body: &str) -> Result<Reply, Box<dyn Error>> {
+        let data = self.command.data_session();
+        let (action, argument) = body
+            .split_once('\n')
+            .ok_or("Expected a data session action and argument.")?;
+        if argument.is_empty() || argument.contains(['\r', '\n']) {
+            return Err("Invalid data session action argument.".into());
+        }
+        match (action, argument) {
+            ("select", alias) => data.select(alias)?,
+            ("close", alias) => data.close(alias)?,
+            ("deleted", "on") => data.set_deleted(true),
+            ("deleted", "off") => data.set_deleted(false),
+            ("open", relative) if has_extension(Path::new(relative), "dbf") => {
+                let path = resolve(&self.root, &self.root, relative)
+                    .ok_or("Expected a .dbf file within the workspace.")?;
+                let bytes = read_input(&path, MAX_DBF_BYTES)?;
+                data.open_free(&path.strip_prefix(&self.root)?.to_string_lossy(), &bytes)?;
+            }
+            _ => return Err("Invalid data session action.".into()),
+        }
+        Ok(self.data_session_reply())
     }
 
     fn work_areas_json(&self) -> String {
@@ -490,6 +558,44 @@ impl Workspace {
         }
         designer.save(&self.root, &changes)?;
         Ok(Reply::new("application/json", describe_designer(designer)?))
+    }
+
+    fn designer_method(&mut self, body: &str, save: bool) -> Result<Reply, Box<dyn Error>> {
+        let designer = self
+            .designer
+            .as_mut()
+            .ok_or("No form is open in the designer.")?;
+        let mut fields = body.splitn(4, '\n');
+        let (Some(id), Some(row), Some(method)) = (fields.next(), fields.next(), fields.next())
+        else {
+            return Err("Expected a designer ID, object row, and method name.".into());
+        };
+        if id.parse::<u64>().ok() != Some(designer.id()) {
+            return Err("The designer is out of date. Reopen the form.".into());
+        }
+        if !forms::method_identifier(method) {
+            return Err("Invalid method name.".into());
+        }
+        let row = row.parse()?;
+        let body = match (save, fields.next()) {
+            (true, Some(body)) => {
+                designer.save_method(&self.root, row, method, body)?;
+                String::new()
+            }
+            (false, None) => format!(r#","body":{}"#, json(&designer.method_body(row, method)?)),
+            _ => return Err("Invalid method action body.".into()),
+        };
+        let object = designer.object(row)?;
+        Ok(Reply::new(
+            "application/json",
+            format!(
+                r#"{{"designer":"{}","row":{row},"object":{},"method":{},"methods":{}{body}}}"#,
+                designer.id(),
+                json(&object.name),
+                json(method),
+                describe_methods(&object)?,
+            ),
+        ))
     }
 
     fn command(&mut self, source: &str) -> Result<Reply, Box<dyn Error>> {
@@ -898,6 +1004,15 @@ fn describe_error_catalog() -> String {
     out
 }
 
+fn describe_methods(object: &forms::Object) -> Result<String, String> {
+    let names = forms::stored_methods(&object.methods)?
+        .iter()
+        .map(|method| json(method.name))
+        .collect::<Vec<_>>()
+        .join(",");
+    Ok(format!("[{names}]"))
+}
+
 fn describe_designer(designer: &Designer) -> Result<String, Box<dyn Error>> {
     let objects = designer.objects()?;
     let mut out = format!(r#"{{"id":"{}","objects":["#, designer.id());
@@ -907,9 +1022,10 @@ fn describe_designer(designer: &Designer) -> Result<String, Box<dyn Error>> {
         }
         write!(
             out,
-            r#"{{"row":{row},"name":{},"class":{},"properties":{{"#,
+            r#"{{"row":{row},"name":{},"class":{},"methods":{},"properties":{{"#,
             json(&object.name),
-            json(&object.base_class)
+            json(&object.base_class),
+            describe_methods(object)?
         )?;
         for (i, key) in ["left", "top", "width", "height", "caption"]
             .into_iter()
@@ -1159,7 +1275,11 @@ impl RunPublisher {
             json(first),
             json(&self.output.text()),
         );
-        if let Some(sender) = self.sender.lock().unwrap().take() {
+        let mut sender = self.sender.lock().unwrap();
+        if urls.is_empty() && sender.is_some() {
+            return Ok(());
+        }
+        if let Some(sender) = sender.take() {
             sender
                 .send(RunReport {
                     has_forms: true,
@@ -1208,6 +1328,7 @@ fn run_forms(
     let control = form_web::LoopControl {
         stop: Some(&stop),
         clear: None,
+        modal: false,
     };
     match target {
         FormRun::Direct(source) => form_web::FormGroup::new(0)?
@@ -1232,7 +1353,16 @@ fn run_forms(
             let pump_publisher = publisher.clone();
             let pump_stop = Arc::clone(&stop);
             let pump_clear = Arc::clone(&clear);
-            let pump: program::PumpForms = Box::new(move |paths, execution| {
+            let modal_root = root.clone();
+            let modal_members = members.clone();
+            let is_modal = Box::new(move |path: &Path| {
+                let members: Vec<_> = modal_members.iter().map(PathBuf::as_path).collect();
+                let form = form_app::project_source(&modal_root, path, false, &members)
+                    .and_then(|source| form_app::load(source, false))
+                    .map_err(|error| error.to_string())?;
+                Ok(form_app::window_type(&form.form) == 1)
+            });
+            let pump: program::PumpForms = Box::new(move |paths, execution, modal| {
                 let mut group = pump_group.borrow_mut();
                 let result = (|| {
                     if group.is_none() {
@@ -1242,7 +1372,8 @@ fn run_forms(
                     let sources = project_form_sources(&pump_root, &pump_members, paths)?;
                     let control = form_web::LoopControl {
                         stop: Some(&pump_stop),
-                        clear: Some(&pump_clear),
+                        clear: (!modal).then_some(&*pump_clear),
+                        modal,
                     };
                     let state = forms.pump(
                         sources,
@@ -1251,6 +1382,9 @@ fn run_forms(
                         &mut |path| project_form_source(&pump_root, &pump_members, &path),
                         &mut |urls| pump_publisher.forms_ready(urls, true),
                     )?;
+                    if modal {
+                        pump_clear.store(false, Ordering::Release);
+                    }
                     pump_publisher.forms_ready(forms.urls(), false)?;
                     Ok(state)
                 })();
@@ -1261,7 +1395,11 @@ fn run_forms(
                 &directory,
                 path,
                 output,
-                Some((pump, clear)),
+                Some(program::ProjectEvents {
+                    pump,
+                    clear,
+                    is_modal,
+                }),
                 data,
             )?
             else {

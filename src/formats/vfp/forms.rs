@@ -4,11 +4,12 @@
 //! with implementation coverage from synthetic fixtures. It reads Windows,
 //! all-platform, and unqualified objects in physical record order and decodes
 //! text as Windows-1252. Rows without an object name, including header and
-//! footer records, are omitted. Other code pages, method and binary memos,
-//! class resolution, and expression evaluation are outside this profile.
+//! footer records, are omitted. Stored method source is available through the
+//! text memo profile. Binary memo data and other code pages remain unsupported.
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::ops::Range;
 
 use crate::dbf::{self, Field, Record, Table, Value};
 use crate::text::{decode_windows_1252, encode_windows_1252};
@@ -211,7 +212,159 @@ impl<'a> Memos<'a> {
     }
 }
 
-/// Editable properties for one physical SCX object record.
+/// A stored procedure or function and its unmodified body.
+pub struct StoredMethod<'a> {
+    pub name: &'a str,
+    pub body: &'a str,
+    pub source: &'a str,
+    range: Range<usize>,
+}
+
+/// Whether a name is a supported ASCII method identifier.
+pub fn method_identifier(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    name.len() <= 128
+        && bytes
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+/// Read declarations and body spans without changing the surrounding memo text.
+pub fn stored_methods(mut source: &str) -> Result<Vec<StoredMethod<'_>>, String> {
+    let original = source;
+    let mut methods = Vec::new();
+    let mut active = None;
+    while !source.is_empty() {
+        let start = original.len() - source.len();
+        let end = source.find(['\r', '\n']).unwrap_or(source.len());
+        let line = source[..end].trim_ascii();
+        let newline = if source[end..].starts_with("\r\n") {
+            2
+        } else {
+            usize::from(end < source.len())
+        };
+        source = &source[end + newline..];
+        let (verb, arguments) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        if arguments.trim_ascii_start().starts_with('=') {
+            continue;
+        }
+        let kind = verb.to_ascii_uppercase();
+        match kind.as_str() {
+            "PROCEDURE" | "FUNCTION" => {
+                if active.is_some() {
+                    return Err("Expected the end of the previous stored method.".into());
+                }
+                let name = arguments
+                    .trim_ascii_start()
+                    .split(|ch: char| ch.is_ascii_whitespace() || ch == '(')
+                    .next()
+                    .filter(|name| method_identifier(name))
+                    .ok_or("Invalid stored method name.")?;
+                let terminator = if kind == "PROCEDURE" {
+                    "ENDPROC"
+                } else {
+                    "ENDFUNC"
+                };
+                active = Some((name, terminator, start, original.len() - source.len()));
+            }
+            "ENDPROC" | "ENDFUNC" => {
+                let (name, terminator, declaration, body_start) = active
+                    .take()
+                    .ok_or("Stored method terminator has no declaration.")?;
+                if kind != terminator {
+                    return Err("Mismatched stored method terminator.".into());
+                }
+                let raw_body = &original[body_start..start];
+                let body = raw_body
+                    .strip_suffix("\r\n")
+                    .or_else(|| raw_body.strip_suffix(['\r', '\n']))
+                    .unwrap_or(raw_body);
+                let range = declaration..original.len() - source.len();
+                methods.push(StoredMethod {
+                    name,
+                    body,
+                    source: &original[range.clone()],
+                    range,
+                });
+            }
+            _ => {}
+        }
+    }
+    if active.is_some() {
+        return Err("Stored method is missing its terminator.".into());
+    }
+    Ok(methods)
+}
+
+/// Replace, add, or remove a named method in one editable object record.
+pub fn update_methods(
+    table: &[u8],
+    memo: &[u8],
+    row: usize,
+    method_name: &str,
+    new_body: &str,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    if !method_identifier(method_name) {
+        return Err("Invalid method name.".into());
+    }
+    if new_body.len() > MAX_MEMO_TEXT_BYTES {
+        return Err("Edited form exceeds the memo size limit.".into());
+    }
+    let objects = indexed_objects(table, memo, true).map_err(|error| error.to_string())?;
+    let index = objects
+        .binary_search_by_key(&row, |(index, _)| *index)
+        .map_err(|_| "The object record is not editable.")?;
+    let mut updated = objects[index].1.methods.clone();
+    let methods = stored_methods(&updated)?;
+    let mut matching = methods
+        .iter()
+        .filter(|method| method.name.eq_ignore_ascii_case(method_name));
+    let range = matching.next().map(|method| method.range.clone());
+    if matching.next().is_some() {
+        return Err("Duplicate stored method name.".into());
+    }
+    let mut block = String::new();
+    if !new_body.trim().is_empty() {
+        let body = new_body
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .replace('\n', "\r\n");
+        block = format!("PROCEDURE {method_name}\r\n{body}\r\nENDPROC\r\n");
+        if stored_methods(&block)?.len() != 1 {
+            return Err("Expected a single stored method body.".into());
+        }
+    }
+    if let Some(range) = range {
+        updated.replace_range(range, &block);
+    } else if !block.is_empty() {
+        if !updated.is_empty() && !updated.ends_with(['\r', '\n']) {
+            updated.push_str("\r\n");
+        }
+        updated.push_str(&block);
+    }
+    let layout = editable_layout(table)?;
+    let methods = field(&layout, "METHODS", b'M').map_err(|error| error.to_string())?;
+    let memos = Memos::new(memo).map_err(|error| error.to_string())?;
+    let record = layout.record(row).ok_or("Unknown form object record.")?;
+    let (pointer, raw) = edit_memo(&record, methods, &memos)?;
+    let updated = encode_windows_1252(&updated).ok_or("Methods require Windows-1252 text.")?;
+    let mut scx = table.to_vec();
+    let mut sct = memo.to_vec();
+    if updated != raw {
+        append_memo(
+            table,
+            pointer,
+            &updated,
+            memos.blocks.block_size,
+            &mut scx,
+            &mut sct,
+        )?;
+    }
+    Ok((scx, sct))
+}
+
+/// Editable properties keyed by physical SCX object record.
 pub type PropertyEdits = BTreeMap<usize, BTreeMap<String, String>>;
 
 /// Patch stored properties while preserving every original memo block and
@@ -221,17 +374,8 @@ pub fn update_properties(
     memo: &[u8],
     changes: &PropertyEdits,
 ) -> Result<(Vec<u8>, Vec<u8>), String> {
-    const MAX_PAIR_FILE: usize = 32 * 1024 * 1024;
     let objects = indexed_objects(table, memo, false).map_err(|error| error.to_string())?;
-    let layout = Table::parse(table).map_err(|error| error.to_string())?;
-    if (layout.code_page_mark != 0 && layout.code_page() != Some(1252))
-        || layout.table_flags & 1 != 0
-    {
-        return Err(
-            "Form editing requires Windows-1252 or an unmarked form without a structural index."
-                .into(),
-        );
-    }
+    let layout = editable_layout(table)?;
     let property = field(&layout, "PROPERTIES", b'M').map_err(|error| error.to_string())?;
     let memos = Memos::new(memo).map_err(|error| error.to_string())?;
     let mut scx = table.to_vec();
@@ -245,20 +389,7 @@ pub fn update_properties(
             .ok()
             .map(|index| &objects[index])
             .ok_or("The object record is not editable.")?;
-        let Value::Bytes(pointer) = record.value(property).map_err(|error| error.to_string())?
-        else {
-            return Err("The object has a null properties field.".into());
-        };
-        let block = u32::from_le_bytes(
-            pointer
-                .try_into()
-                .map_err(|_| "Invalid properties pointer.")?,
-        );
-        let raw = if block == 0 {
-            &[]
-        } else {
-            memos.payload(block).map_err(|error| error.to_string())?
-        };
+        let (pointer, raw) = edit_memo(&record, property, &memos)?;
         let mut updated = decode_windows_1252(raw);
         for (key, value) in properties {
             let value = property_value(key, value, object)?;
@@ -269,26 +400,74 @@ pub fn update_properties(
         if updated == raw {
             continue;
         }
-        let offset = sct.len().div_ceil(memos.blocks.block_size) * memos.blocks.block_size;
-        let capacity = (offset + 8 + updated.len()).div_ceil(memos.blocks.block_size)
-            * memos.blocks.block_size;
-        if capacity > MAX_PAIR_FILE || updated.len() > MAX_MEMO_TEXT_BYTES {
-            return Err("Edited form exceeds the memo size limit.".into());
-        }
-        sct.resize(offset, 0);
-        sct.extend_from_slice(&1_u32.to_be_bytes());
-        sct.extend_from_slice(&(updated.len() as u32).to_be_bytes());
-        sct.extend_from_slice(&updated);
-        sct.resize(capacity, 0);
-        sct[..4].copy_from_slice(&((capacity / memos.blocks.block_size) as u32).to_be_bytes());
-        let slot = pointer.as_ptr().addr() - table.as_ptr().addr();
-        scx[slot..slot + 4]
-            .copy_from_slice(&((offset / memos.blocks.block_size) as u32).to_le_bytes());
+        append_memo(
+            table,
+            pointer,
+            &updated,
+            memos.blocks.block_size,
+            &mut scx,
+            &mut sct,
+        )?;
     }
     if changes.keys().any(|&row| row >= layout.record_count) {
         return Err("Unknown form object record.".into());
     }
     Ok((scx, sct))
+}
+
+fn editable_layout(table: &[u8]) -> Result<Table<'_>, String> {
+    let layout = Table::parse(table).map_err(|error| error.to_string())?;
+    if (layout.code_page_mark != 0 && layout.code_page() != Some(1252))
+        || layout.table_flags & 1 != 0
+    {
+        return Err(
+            "Form editing requires Windows-1252 or an unmarked form without a structural index."
+                .into(),
+        );
+    }
+    Ok(layout)
+}
+
+fn edit_memo<'a, 'b>(
+    record: &Record<'a>,
+    field: &Field,
+    memos: &Memos<'b>,
+) -> Result<(&'a [u8], &'b [u8]), String> {
+    let Value::Bytes(pointer) = record.value(field).map_err(|error| error.to_string())? else {
+        return Err(format!("The object has a null {} field.", field.name));
+    };
+    let block = u32::from_le_bytes(pointer.try_into().map_err(|_| "Invalid memo pointer.")?);
+    let raw = if block == 0 {
+        &[]
+    } else {
+        memos.payload(block).map_err(|error| error.to_string())?
+    };
+    Ok((pointer, raw))
+}
+
+fn append_memo(
+    table: &[u8],
+    pointer: &[u8],
+    updated: &[u8],
+    block_size: usize,
+    scx: &mut [u8],
+    sct: &mut Vec<u8>,
+) -> Result<(), String> {
+    const MAX_PAIR_FILE: usize = 32 * 1024 * 1024;
+    let offset = sct.len().div_ceil(block_size) * block_size;
+    let capacity = (offset + 8 + updated.len()).div_ceil(block_size) * block_size;
+    if capacity > MAX_PAIR_FILE || updated.len() > MAX_MEMO_TEXT_BYTES {
+        return Err("Edited form exceeds the memo size limit.".into());
+    }
+    sct.resize(offset, 0);
+    sct.extend_from_slice(&1_u32.to_be_bytes());
+    sct.extend_from_slice(&(updated.len() as u32).to_be_bytes());
+    sct.extend_from_slice(updated);
+    sct.resize(capacity, 0);
+    sct[..4].copy_from_slice(&((capacity / block_size) as u32).to_be_bytes());
+    let slot = pointer.as_ptr().addr() - table.as_ptr().addr();
+    scx[slot..slot + 4].copy_from_slice(&((offset / block_size) as u32).to_le_bytes());
+    Ok(())
 }
 
 fn property_value(key: &str, value: &str, object: &Object) -> Result<String, String> {

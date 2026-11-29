@@ -1,4 +1,4 @@
-//! Extract named procedures from Visual FoxPro 9.0 SP2 SCX METHODS memos.
+//! Extract named procedures and functions from Visual FoxPro 9.0 SP2 SCX METHODS memos.
 //! The parser's implementation coverage comes from synthetic inputs.
 
 use heritage_foxpro::prg::FormMethod;
@@ -66,29 +66,43 @@ pub fn method<'a>(source: &'a str, event: &str) -> Result<Option<Method<'a>>, St
         }
 
         let error = |reason: &str| format!("METHODS line {line_number}: {reason}");
-        if first.eq_ignore_ascii_case("PROCEDURE") {
-            if active.is_some() {
-                return Err(error("expected ENDPROC before the next PROCEDURE"));
+        let procedure = first.eq_ignore_ascii_case("PROCEDURE");
+        let function = first.eq_ignore_ascii_case("FUNCTION");
+        if procedure || function {
+            if let Some((_, end, _)) = active {
+                return Err(error(&format!("expected {end} before the next {first}")));
             }
             let mut rest = rest.trim_ascii_start();
             let name = take_identifier(&mut rest)
-                .filter(|_| rest.is_empty())
-                .ok_or_else(|| error("expected PROCEDURE followed by a single identifier"))?;
+                .ok_or_else(|| error("expected a method declaration followed by an identifier"))?;
             let selected = name.eq_ignore_ascii_case(event);
+            if !(rest.is_empty() || rest.starts_with("&&") || !selected && rest.starts_with('(')) {
+                return Err(error(
+                    "expected a method declaration followed by a single identifier",
+                ));
+            }
             if selected && instructions.is_some() {
                 return Err(error("duplicate event handler"));
             }
-            active = Some((line_number, selected.then(Vec::new)));
-        } else if first.eq_ignore_ascii_case("ENDPROC") {
+            let end = if procedure { "ENDPROC" } else { "ENDFUNC" };
+            active = Some((line_number, end, selected.then(Vec::new)));
+        } else if first.eq_ignore_ascii_case("ENDPROC") || first.eq_ignore_ascii_case("ENDFUNC") {
             match active.take() {
-                Some((declaration, body)) if rest.is_empty() => {
+                Some((declaration, end, body))
+                    if first.eq_ignore_ascii_case(end)
+                        && (rest.is_empty() || rest.trim_ascii_start().starts_with("&&")) =>
+                {
                     if let Some(lines) = body {
                         instructions = Some(Method { declaration, lines });
                     }
                 }
-                _ => return Err(error("expected a standalone ENDPROC inside a procedure")),
+                _ => {
+                    return Err(error(&format!(
+                        "expected a standalone {first} inside a matching method"
+                    )));
+                }
             }
-        } else if let Some((_, body)) = &mut active {
+        } else if let Some((_, _, body)) = &mut active {
             if let Some(instructions) = body {
                 if instructions.len() == MAX_INSTRUCTIONS {
                     return Err(error("event handler exceeds the instruction limit"));
@@ -99,9 +113,9 @@ pub fn method<'a>(source: &'a str, event: &str) -> Result<Option<Method<'a>>, St
             return Err(error("expected a PROCEDURE declaration"));
         }
     }
-    if let Some((line_number, _)) = active {
+    if let Some((line_number, end, _)) = active {
         return Err(format!(
-            "METHODS line {line_number}: PROCEDURE is missing ENDPROC"
+            "METHODS line {line_number}: stored method is missing {end}"
         ));
     }
     Ok(instructions)

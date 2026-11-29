@@ -241,6 +241,7 @@
     "designer-properties": (s) => ({ x: Math.max(8, s.w - 296), y: 48, w: 288, h: Math.min(420, s.h - 64) }),
     "code-editor": (s) => ({ x: 88, y: 32, w: Math.min(720, s.w - 112), h: Math.min(460, s.h - 48) }),
     "browse-window": (s) => ({ x: 120, y: 72, w: Math.min(620, s.w - 144), h: Math.min(320, s.h - 96) }),
+    "data-session": (s) => ({ x: Math.max(8, s.w - 372), y: Math.max(8, Math.min(190, s.h - 268)), w: 360, h: 260 }),
   };
 
   function defaultBounds(win) {

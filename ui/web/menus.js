@@ -130,7 +130,8 @@
       case "browse": return state.table;
       case "properties": case "properties-toggle": return state.designer;
       case "toggle-form-controls": return state.designer;
-      case "command-toggle": return true;
+      case "command-toggle": case "data-session": case "data-session-toggle": return true;
+      case "code-window": return state.designer;
       case "window-cascade": case "window-cycle": return state.windows;
       case "window-clear": case "help": case "coverage": case "about": case "command": case "toolbars": return true;
       default: return false;
@@ -142,7 +143,8 @@
       case "command-toggle": return state.commandOpen;
       case "properties-toggle": return state.propertiesOpen;
       case "toggle-form-controls": return state.formControls;
-      case "data-session": case "toolbox": return false;
+      case "data-session-toggle": return state.dataSessionOpen;
+      case "toolbox": return false;
       default: return null;
     }
   }

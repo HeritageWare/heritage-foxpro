@@ -1813,3 +1813,329 @@ fn object_pair_with_methods(rows: &[[&str; 7]]) -> (Vec<u8>, Vec<u8>) {
     memo[..4].copy_from_slice(&next_block.to_be_bytes());
     (table, memo)
 }
+
+#[test]
+fn prg_cli_loads_prg_and_vcx_classes_from_the_workspace() {
+    let program = Fixture::new(
+        "objects.prg",
+        br#"
+one = NEWOBJECT('Derived', 'objects.vcx', 5)
+two = one
+two.Entry.Caption = 'Updated'
+? one.Score(), one.Entry.Caption, one == two, one.Entry.Parent == one
+? ISNULL(NEWOBJECT('Cancelled', 'objects.vcx'))
+three = CREATEOBJECT('FromPrg', 4)
+? three.Score(), NEWOBJECT('Parent', 'library.prg', 2).Score()
+
+DEFINE CLASS FromPrg AS Parent OF library.prg
+    FUNCTION Score
+        RETURN DODEFAULT() + 4
+    ENDFUNC
+ENDDEFINE
+"#,
+    );
+    let root = program.0.parent().unwrap();
+    fs::write(root.join("library.prg"), b"DEFINE CLASS Parent AS Custom\nTotal = 0\nPROCEDURE Init(value)\nTHIS.Total = value\nENDPROC\nFUNCTION Score\nRETURN THIS.Total\nENDFUNC\nENDDEFINE").unwrap();
+    let (vcx, vct) = object_pair_with_methods(&[
+        [
+            "custom",
+            "",
+            "custom",
+            "Base",
+            "",
+            "Total = 0",
+            "PROCEDURE Init(value)\nTHIS.Total = value\nENDPROC\nFUNCTION Score\nRETURN THIS.Total\nENDFUNC",
+        ],
+        [
+            "base",
+            "objects.vcx",
+            "custom",
+            "Derived",
+            "",
+            "",
+            "FUNCTION Score\nRETURN DODEFAULT() + THIS.Entry.Value\nENDFUNC",
+        ],
+        [
+            "textbox",
+            "",
+            "textbox",
+            "Entry",
+            "Derived",
+            "Value = 3\nCaption = 'Initial'",
+            "",
+        ],
+        [
+            "custom",
+            "",
+            "custom",
+            "Cancelled",
+            "",
+            "",
+            "PROCEDURE Init\nRETURN .F.\nENDPROC",
+        ],
+    ]);
+    fs::write(root.join("objects.vcx"), &vcx).unwrap();
+    fs::write(root.join("objects.vct"), &vct).unwrap();
+    let result = program.invoke(&["run"], &["--data-dir", root.to_str().unwrap()]);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(result.stdout, b"\r\n8 Updated .T. .T.\r\n.T.\r\n8 2");
+    assert_eq!(fs::read(root.join("objects.vcx")).unwrap(), vcx);
+    assert_eq!(fs::read(root.join("objects.vct")).unwrap(), vct);
+}
+
+fn get_local(origin: &str, endpoint: &str) -> String {
+    let host = origin.strip_prefix("http://").unwrap();
+    http(
+        host,
+        &format!("GET {endpoint} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"),
+    )
+}
+
+fn json_response(response: &str) -> &str {
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(
+        headers
+            .to_ascii_lowercase()
+            .contains("content-type: application/json"),
+        "{headers}"
+    );
+    body
+}
+
+#[test]
+fn ide_data_session_actions_share_command_window_state() {
+    let first = Fixture::new("customers.dbf", &synthetic_table());
+    let folder = first.0.parent().unwrap();
+    fs::create_dir(folder.join("Data")).unwrap();
+    fs::write(folder.join("Data/Inventory.DBF"), synthetic_table()).unwrap();
+    let (_server, origin) = start_project_ide(folder);
+    let read = || get_local(&origin, "/api/data-session");
+    let action = |body| post_local(&origin, "/api/data-session/action", body);
+    assert_eq!(
+        json_response(&read()),
+        r#"{"deleted":false,"selected":null,"areas":[]}"#
+    );
+    let host = origin.strip_prefix("http://").unwrap();
+    let forbidden = http(
+        host,
+        &format!(
+            "POST /api/data-session/action HTTP/1.1\r\nHost: {host}\r\nContent-Type: text/plain\r\nContent-Length: 10\r\nConnection: close\r\n\r\ndeleted\non"
+        ),
+    );
+    assert!(forbidden.starts_with("HTTP/1.1 403"), "{forbidden}");
+    assert!(action("open\n../outside.dbf").starts_with("HTTP/1.1 422"));
+    assert_eq!(
+        json_response(&action("open\ncustomers.dbf")),
+        r#"{"deleted":false,"selected":"CUSTOMERS","areas":[{"area":1,"alias":"CUSTOMERS","path":"customers.dbf","recno":1,"reccount":2,"bof":false,"eof":false,"deleted":false,"fields":2}]}"#
+    );
+    let opened = action("open\ndata/inventory.dbf");
+    assert!(json_response(&opened).contains(r#""selected":"CUSTOMERS""#));
+    assert!(
+        opened.contains(r#"{"area":2,"alias":"INVENTORY","path":"Data/Inventory.DBF","recno":1"#)
+    );
+    let selected = action("select\ninventory");
+    assert!(json_response(&selected).contains(r#""selected":"INVENTORY""#));
+    let advanced = post_local(
+        &origin,
+        "/api/command",
+        "SKIP\n? ALIAS(), RECNO(), DELETED()",
+    );
+    assert_eq!(
+        json_response(&advanced),
+        r#"{"output":"\r\nINVENTORY 2 .T.","error":null}"#
+    );
+    let visibility = action("deleted\non");
+    assert!(json_response(&visibility).starts_with(r#"{"deleted":true,"selected":"INVENTORY""#));
+    assert!(
+        visibility.contains(r#""recno":2,"reccount":2,"bof":false,"eof":false,"deleted":true"#)
+    );
+    assert_eq!(
+        json_response(&post_local(&origin, "/api/command", "SET DELETED OFF")),
+        r#"{"output":"","error":null}"#
+    );
+    assert!(json_response(&read()).starts_with(r#"{"deleted":false"#));
+    assert!(json_response(&action("deleted\noff")).starts_with(r#"{"deleted":false"#));
+    let closed = action("close\nInventory");
+    assert!(json_response(&closed).contains(r#""selected":null"#));
+    assert!(!closed.contains("INVENTORY"), "{closed}");
+    assert!(json_response(&action("select\ncustomers")).contains(r#""selected":"CUSTOMERS""#));
+    assert_eq!(
+        json_response(&action("close\ncustomers")),
+        r#"{"deleted":false,"selected":null,"areas":[]}"#
+    );
+    assert_eq!(
+        json_response(&post_local(
+            &origin,
+            "/api/command",
+            "USE customers ALIAS client"
+        )),
+        r#"{"output":"","error":null}"#
+    );
+    assert!(json_response(&read()).contains(r#""alias":"CLIENT","path":"customers.dbf""#));
+    let theme = get_local(&origin, "/theme-init.js");
+    assert!(theme.starts_with("HTTP/1.1 200"));
+    assert!(
+        theme
+            .to_ascii_lowercase()
+            .contains("content-type: text/javascript")
+    );
+    assert_eq!(
+        theme.split_once("\r\n\r\n").unwrap().1,
+        include_str!("../ui/web/theme-init.js")
+    );
+}
+
+#[test]
+fn ide_designer_method_actions_round_trip_with_property_edits() {
+    use heritage_foxpro::forms::{parse_with_methods, stored_methods};
+    let form = designer_project_fixture();
+    let root = form.0.parent().unwrap();
+    let (scx, sct) = object_pair_with_methods(&[
+        [
+            "form",
+            "",
+            "form",
+            "Demo",
+            "",
+            "Caption = 'Before'",
+            "PROCEDURE Init\n? 'original'\nENDPROC\nFUNCTION Existing\nRETURN 1\nENDFUNC\n",
+        ],
+        [
+            "commandbutton",
+            "",
+            "commandbutton",
+            "Button",
+            "Demo",
+            "",
+            "",
+        ],
+    ]);
+    fs::write(&form.0, &scx).unwrap();
+    fs::write(form.0.with_extension("sct"), &sct).unwrap();
+    let (_server, origin) = start_project_ide(root);
+    let opened = designer_request(&origin, "open", "0:0");
+    assert!(json_response(&opened).contains(r#""methods":["Init","Existing"]"#));
+    assert!(opened.contains(r#""name":"Button","class":"commandbutton","methods":[]"#));
+    let original = designer_request(&origin, "method/open", "1\n0\ninit");
+    assert_eq!(
+        json_response(&original),
+        r#"{"designer":"1","row":0,"object":"Demo","method":"init","methods":["Init","Existing"],"body":"? 'original'"}"#
+    );
+    let missing = designer_request(&origin, "method/open", "1\n1\nClick");
+    assert!(json_response(&missing).contains(r#""body":"""#));
+    let update = designer_request(
+        &origin,
+        "method/save",
+        "1\n0\nInit\n* preserve indentation\n  ? 'café'",
+    );
+    assert_eq!(
+        json_response(&update),
+        r#"{"designer":"1","row":0,"object":"Demo","method":"Init","methods":["Init","Existing"]}"#
+    );
+    let after_memo = fs::read(form.0.with_extension("sct")).unwrap();
+    assert_eq!(
+        parse_with_methods(&scx, &after_memo).unwrap(),
+        parse_with_methods(&scx, &sct).unwrap()
+    );
+    assert!(
+        designer_request(&origin, "save", "1\n0\tcaption\tRevised").starts_with("HTTP/1.1 200")
+    );
+    assert!(
+        designer_request(&origin, "method/save", "1\n1\nClick\nTHIS.Caption = 'Done'")
+            .contains(r#""methods":["Click"]"#)
+    );
+    let (_peer, peer_origin) = start_project_ide(root);
+    assert!(designer_request(&peer_origin, "open", "0:0").starts_with("HTTP/1.1 200"));
+    let reopened = designer_request(&peer_origin, "method/open", "1\n0\nInit");
+    assert!(json_response(&reopened).contains(r#""body":"* preserve indentation\r\n  ? 'café'""#));
+    let removed = designer_request(&origin, "method/save", "1\n0\nInit\n \t");
+    assert!(json_response(&removed).contains(r#""methods":["Existing"]"#));
+    let stale = designer_request(&peer_origin, "method/save", "1\n0\nExisting\nRETURN 2");
+    assert!(
+        stale.starts_with("HTTP/1.1 422") && stale.contains("changed on disk"),
+        "{stale}"
+    );
+    let updated = parse_with_methods(
+        &fs::read(&form.0).unwrap(),
+        &fs::read(form.0.with_extension("sct")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(updated[0].properties["caption"], "\"Revised\"");
+    assert_eq!(updated[0].methods, "FUNCTION Existing\nRETURN 1\nENDFUNC\n");
+    assert_eq!(
+        stored_methods(&updated[1].methods).unwrap()[0].body,
+        "THIS.Caption = 'Done'"
+    );
+}
+
+#[test]
+fn ide_modal_form_suspends_the_prg_and_blocks_background_actions() {
+    use heritage_foxpro::project::{Edit, edit, empty_project};
+    let startup = Fixture::new("main.prg", b"counter = 1\n? 'Before modal'\nDO FORM cancelled.scx\nDO FORM base.scx\nDO FORM modal.scx\n? 'After modal', counter");
+    let root = startup.0.parent().unwrap();
+    for (name, window_type, load) in [
+        ("base", 0, ""),
+        ("cancelled", 1, "PROCEDURE Load\nRETURN .F.\nENDPROC"),
+        (
+            "modal",
+            1,
+            "PROCEDURE Load\n? 'Modal Load'\nENDPROC\nPROCEDURE Unload\ncounter = counter + 2\nENDPROC",
+        ),
+    ] {
+        let properties = format!("WindowType = {window_type}");
+        let (table, memo) =
+            object_pair_with_methods(&[["form", "", "form", name, "", &properties, load]]);
+        fs::write(root.join(format!("{name}.scx")), table).unwrap();
+        fs::write(root.join(format!("{name}.sct")), memo).unwrap();
+    }
+    let (table, memo) = empty_project("demo.pjx", "").unwrap();
+    let (table, memo) = edit(
+        &table,
+        &memo,
+        Edit::Add {
+            name: "main.prg",
+            kind: b'P',
+        },
+    )
+    .unwrap();
+    let (table, memo) = edit(&table, &memo, Edit::SetMain(0)).unwrap();
+    fs::write(root.join("demo.pjx"), table).unwrap();
+    fs::write(root.join("demo.pjt"), memo).unwrap();
+    let (_server, ide) = start_project_ide(root);
+    let run = post_local(&ide, "/api/project/run", "0");
+    let result = json_response(&run);
+    assert!(result.contains(r#""waiting":true"#), "{result}");
+    assert!(result.contains("Before modal"));
+    assert!(!result.contains("After modal"));
+    assert!(!result.contains("/forms/3"), "{result}");
+    let forms_origin = result
+        .split_once(r#""output":""#)
+        .unwrap()
+        .1
+        .split('"')
+        .next()
+        .unwrap()
+        .trim_end_matches('/');
+    let page = get_local(forms_origin, "/forms/2/");
+    assert!(
+        page.contains(r#"data-window-type="1" role="dialog" aria-modal="true""#),
+        "{page}"
+    );
+    assert!(page.contains("Modal Load"));
+    let refused = post_local(forms_origin, "/event", "close");
+    assert!(refused.starts_with("HTTP/1.1 409"), "{refused}");
+    let closed = post_local(forms_origin, "/forms/2/event", "close");
+    assert!(closed.contains("data-form-closed"), "{closed}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let status = get_local(&ide, "/api/run/status");
+        if json_response(&status).contains("After modal 3") {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{status}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(get_local(forms_origin, "/").contains(r#"data-window-type="0""#));
+    assert!(post_local(forms_origin, "/event", "close").contains("data-form-closed"));
+}

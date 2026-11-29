@@ -12,13 +12,14 @@ pub(super) use lexer::numeric_prefix;
 pub(super) use lexer::{MAX_LINE_TOKENS, MAX_SOURCE_BYTES};
 #[cfg(test)]
 pub(super) use parser::MAX_NESTING;
-pub(super) use parser::{parse, parse_method};
+pub(super) use parser::{parse, parse_method, parse_property, parse_stored_routine};
 
 #[derive(Clone, Debug)]
 pub(super) enum Value {
     Character(Arc<str>),
     Exception(Arc<super::Error>),
-    Object(super::FormObject, Arc<()>),
+    Object(super::objects::ObjectId),
+    FormObject(super::FormObject, Arc<()>),
     Number(f64),
     Logical(bool),
     Null,
@@ -116,6 +117,9 @@ pub(super) enum Function {
     Message,
     LineNumber,
     ProgramName,
+    CreateObject,
+    NewObject,
+    DoDefault,
     File(FileFunction),
     Table(TableFunction),
 }
@@ -171,6 +175,9 @@ impl Function {
             "MESSAGE" => return Some((Self::Message, 0..=1)),
             "LINENO" => return Some((Self::LineNumber, 0..=1)),
             "PROGRAM" => (Self::ProgramName, 0),
+            "CREATEOBJECT" => return Some((Self::CreateObject, 1..=27)),
+            "NEWOBJECT" => return Some((Self::NewObject, 2..=28)),
+            "DODEFAULT" => return Some((Self::DoDefault, 0..=26)),
             "RECCOUNT" => (Self::Table(TableFunction::Reccount), 0),
             "FCOUNT" => (Self::Table(TableFunction::Fcount), 0),
             "CPDBF" => (Self::Table(TableFunction::Cpdbf), 0),
@@ -202,6 +209,29 @@ pub(super) struct Program {
     pub(super) parameters: Vec<String>,
     pub(super) parameters_local: bool,
     pub(super) routines: HashMap<String, Arc<Routine>>,
+    pub(super) classes: HashMap<String, Arc<Class>>,
+}
+
+pub(super) struct Class {
+    pub(super) line: usize,
+    pub(super) parent: String,
+    pub(super) library: Option<String>,
+    pub(super) properties: Vec<Property>,
+    pub(super) children: Vec<Child>,
+    pub(super) methods: HashMap<String, Result<Arc<Routine>, super::Error>>,
+}
+
+pub(super) struct Property {
+    pub(super) path: Vec<String>,
+    pub(super) value: Expr,
+}
+
+pub(super) struct Child {
+    pub(super) name: String,
+    pub(super) class: String,
+    pub(super) initialize: bool,
+    pub(super) properties: Vec<Property>,
+    pub(super) definition: Option<Arc<Class>>,
 }
 
 pub(super) struct Routine {
@@ -233,6 +263,7 @@ pub(super) enum Command {
     Store(Vec<String>, Expr),
     SetProperty(Expr, String, Expr),
     CallMember(Expr, String, Vec<Expr>),
+    Evaluate(Expr),
     Print(bool, Vec<Expr>),
     If(Expr, Vec<Statement>, Vec<Statement>),
     While(Expr, Vec<Statement>),

@@ -40,6 +40,7 @@ pub(crate) struct LoadedForm {
 
 pub(crate) struct LoadedBinding {
     pub alias: String,
+    pub path: Option<String>,
     bytes: Vec<u8>,
 }
 
@@ -82,23 +83,26 @@ pub(crate) fn load(input: FormSource, live: bool) -> Result<LoadedForm, Box<dyn 
     }
     let mut form = objects.remove(index);
     inherit(&mut form, &libraries, 0)?;
-    let mut controls = Vec::new();
-    for mut object in objects {
-        if object.parent.eq_ignore_ascii_case(&form.name) && visual_class(&object.base_class) {
-            let children = if live && object.base_class.eq_ignore_ascii_case("container") {
-                inherited_buttons(&object, &libraries)?
-            } else {
-                Vec::new()
-            };
-            inherit(&mut object, &libraries, 0)?;
-            let mut children = children;
-            for child in &mut children {
-                place_child(&object, child)?;
-            }
-            controls.push(object);
-            controls.extend(children);
-        }
+    let mut by_parent: HashMap<String, Vec<Object>> = HashMap::new();
+    for object in objects
+        .into_iter()
+        .filter(|object| visual_class(&object.base_class))
+    {
+        by_parent
+            .entry(object.parent.to_ascii_lowercase())
+            .or_default()
+            .push(object);
     }
+    let mut controls = Vec::new();
+    collect_controls(
+        &form,
+        &form.name,
+        0,
+        live,
+        &mut by_parent,
+        &libraries,
+        &mut controls,
+    )?;
     let binding = input
         .binding
         .map(|binding| {
@@ -106,6 +110,12 @@ pub(crate) fn load(input: FormSource, live: bool) -> Result<LoadedForm, Box<dyn 
             let bytes = read_input(&path, MAX_FORM_BYTES)?;
             Ok::<_, std::io::Error>(LoadedBinding {
                 alias: binding.alias,
+                path: input
+                    .project_root
+                    .as_deref()
+                    .and_then(|root| path.strip_prefix(root).ok())
+                    .or_else(|| path.file_name().map(Path::new))
+                    .map(|path| path.to_string_lossy().into_owned()),
                 bytes,
             })
         })
@@ -116,6 +126,62 @@ pub(crate) fn load(input: FormSource, live: bool) -> Result<LoadedForm, Box<dyn 
         binding,
         initializers: input.initializers,
     })
+}
+
+fn collect_controls(
+    parent: &Object,
+    path: &str,
+    depth: usize,
+    live: bool,
+    by_parent: &mut HashMap<String, Vec<Object>>,
+    libraries: &HashMap<String, Vec<Object>>,
+    controls: &mut Vec<Object>,
+) -> Result<(), String> {
+    if depth == MAX_CLASS_DEPTH {
+        return Err("form control nesting limit exceeded".into());
+    }
+    let children = by_parent
+        .remove(&path.to_ascii_lowercase())
+        .unwrap_or_default();
+    for mut object in children {
+        let path = format!("{path}.{}", object.name);
+        let is_container = object.base_class.eq_ignore_ascii_case("container");
+        let mut inherited = if live && is_container {
+            inherited_buttons(&object, libraries)?
+        } else {
+            Vec::new()
+        };
+        inherit(&mut object, libraries, 0)?;
+        if depth > 0 {
+            place_child(parent, &mut object)?;
+        }
+        for child in &mut inherited {
+            place_child(&object, child)?;
+        }
+        controls.push(object.clone());
+        if is_container {
+            controls.append(&mut inherited);
+            collect_controls(
+                &object,
+                &path,
+                depth + 1,
+                live,
+                by_parent,
+                libraries,
+                controls,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn window_type(form: &Object) -> u8 {
+    u8::from(
+        form.properties
+            .get("windowtype")
+            .and_then(|value| value.trim_ascii().parse::<f64>().ok())
+            == Some(1.0),
+    )
 }
 
 pub fn identifier(value: &str) -> bool {

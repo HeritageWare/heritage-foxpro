@@ -6,7 +6,7 @@ use std::io::Write;
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
-use heritage_foxpro::data_session::{DataSession, RecordMove};
+use heritage_foxpro::data_session::{DataSession, FormBinding, RecordMove};
 use heritage_foxpro::dbf::{Table, Value};
 use heritage_foxpro::forms::Object;
 use heritage_foxpro::prg::{FormErrorEvent, FormHost, FormMethod, FormObject, FormValue};
@@ -116,6 +116,8 @@ pub struct Session {
     alias: Option<String>,
     clicks: HashMap<usize, Rc<FormMethod>>,
     closed: bool,
+    closing: bool,
+    release_requested: bool,
     execution: Rc<RefCell<FormExecution>>,
     output: String,
     method_lookup_left: usize,
@@ -132,53 +134,116 @@ impl Session {
             binding,
             initializers,
         } = prepared;
-        let mut session = Self::new(form, controls, binding, execution)?;
+        let (mut session, binding) = Self::new(form, controls, binding, execution)?;
         session.execution.borrow_mut().begin_action();
-        session.refresh()?;
-        for name in &initializers {
-            if name.eq_ignore_ascii_case(&session.form.name) {
-                let program = compile_method(&session.form, "Init")?
-                    .ok_or("Form has no stored Init handler")?;
-                session.execute_method(None, "Init", &program)?;
-            } else {
-                let index = session.index(name)?;
-                session.dispatch(index, "Init")?;
+        let result = session.open_lifecycle(&initializers);
+        if !matches!(result, Ok(true)) {
+            if let Some(binding) = binding {
+                session.data.cancel_form_binding(binding);
             }
+            session.closed = true;
+            session.alias = None;
         }
-        let navigator_parents = if session.alias.is_some() {
-            session.navigator_parents()
-        } else {
-            Vec::new()
-        };
-        for &index in &navigator_parents {
-            if !initializers
-                .iter()
-                .any(|name| name.eq_ignore_ascii_case(&session.controls[index].name))
-                && let Some(program) = compile_method(&session.controls[index], "Init")?
-            {
-                session.execute_method(Some(index), "Init", &program)?;
-            }
-        }
-        for index in 0..session.controls.len() {
-            let object = &session.controls[index];
-            if !navigator_parents.contains(&index)
-                && !initializers
-                    .iter()
-                    .any(|name| name.eq_ignore_ascii_case(&object.name))
-                && let Ok(Some(program)) = compile_method(object, "Init")
-            {
-                session.execute_method(Some(index), "Init", &program)?;
-            }
-        }
-        if !initializers
-            .iter()
-            .any(|name| name.eq_ignore_ascii_case(&session.form.name))
-            && let Ok(Some(program)) = compile_method(&session.form, "Init")
-        {
-            session.execute_method(None, "Init", &program)?;
-        }
+        result?;
         session.output = session.execution.borrow().output().into_owned();
         Ok(session)
+    }
+
+    fn open_lifecycle(&mut self, required: &[String]) -> Result<bool, String> {
+        self.refresh()?;
+        if !self.lifecycle(None, "Load")? || self.release_requested {
+            return Ok(false);
+        }
+        for name in required {
+            let index = if name.eq_ignore_ascii_case(&self.form.name) {
+                None
+            } else {
+                Some(self.index(name)?)
+            };
+            if compile_method(self.object(FormObject(index)), "Init")?.is_none() {
+                return Err(format!("{name}.Init has no stored handler"));
+            }
+        }
+        for index in self.control_order(true) {
+            self.lifecycle(Some(index), "Init")?;
+            if self.release_requested {
+                return Ok(false);
+            }
+        }
+        if !self.lifecycle(None, "Init")? || self.release_requested {
+            return Ok(false);
+        }
+        for event in ["Show", "Activate", "GotFocus"] {
+            self.lifecycle(None, event)?;
+            if self.release_requested {
+                self.close_lifecycle(false)?;
+                break;
+            }
+        }
+        Ok(true)
+    }
+
+    fn lifecycle(&mut self, index: Option<usize>, event: &str) -> Result<bool, String> {
+        let object = self.object(FormObject(index));
+        let program = compile_method(object, event)
+            .map_err(|error| format!("{}.{event}: {error}", object.name))?;
+        program.map_or(Ok(true), |program| {
+            self.execute_method(index, event, &program)
+        })
+    }
+
+    fn control_order(&self, bottom_up: bool) -> Vec<usize> {
+        let mut children = vec![Vec::new(); self.controls.len() + 1];
+        for index in 0..self.controls.len() {
+            let parent = self.container_parent(index).map_or(0, |parent| parent + 1);
+            children[parent].push(index);
+        }
+        let mut order = Vec::with_capacity(self.controls.len());
+        let mut pending: Vec<_> = children[0]
+            .iter()
+            .rev()
+            .map(|&index| (index, false))
+            .collect();
+        while let Some((index, visited)) = pending.pop() {
+            if visited || !bottom_up {
+                order.push(index);
+            }
+            if !visited {
+                if bottom_up {
+                    pending.push((index, true));
+                }
+                pending.extend(
+                    children[index + 1]
+                        .iter()
+                        .rev()
+                        .map(|&index| (index, false)),
+                );
+            }
+        }
+        order
+    }
+
+    fn close_lifecycle(&mut self, interactive: bool) -> Result<(), String> {
+        if interactive && !self.lifecycle(None, "QueryUnload")? && !self.release_requested {
+            return Ok(());
+        }
+        self.release_requested = false;
+        self.closing = true;
+        let result = (|| {
+            self.lifecycle(None, "Destroy")?;
+            for index in self.control_order(false) {
+                self.lifecycle(Some(index), "Destroy")?;
+            }
+            self.lifecycle(None, "Unload")?;
+            Ok(())
+        })();
+        self.closing = false;
+        self.closed = result.is_ok();
+        result
+    }
+
+    pub fn window_type(&self) -> u8 {
+        crate::application::forms::window_type(&self.form)
     }
 
     pub fn form(&self) -> &Object {
@@ -240,6 +305,9 @@ impl Session {
         let lists = self.lists.clone();
         let closed = self.closed;
         let result = self.apply_action(action).and_then(|name| {
+            if self.release_requested {
+                self.close_lifecycle(false)?;
+            }
             if !self.closed {
                 self.refresh()?;
             }
@@ -253,6 +321,7 @@ impl Session {
             }
             self.lists = lists;
             self.closed = closed;
+            self.release_requested = false;
         }
         self.output = self.execution.borrow().output().into_owned();
         result
@@ -261,7 +330,7 @@ impl Session {
     fn apply_action(&mut self, action: &Action) -> Result<String, String> {
         match action {
             Action::Close => {
-                self.closed = true;
+                self.close_lifecycle(true)?;
                 Ok("close".to_owned())
             }
             Action::Move(direction) => {
@@ -286,7 +355,7 @@ impl Session {
         controls: Vec<Object>,
         binding: Option<LoadedBinding>,
         execution: Rc<RefCell<FormExecution>>,
-    ) -> Result<Self, String> {
+    ) -> Result<(Self, Option<FormBinding>), String> {
         if controls.len() > MAX_CONTROLS {
             return Err("form session control limit exceeded".into());
         }
@@ -357,28 +426,33 @@ impl Session {
             })
             .collect();
         let data = execution.borrow().data_session();
-        let alias = if let Some((binding, table)) = binding.as_ref().zip(table) {
-            data.bind(&binding.alias, table)?;
-            Some(binding.alias.clone())
+        let (alias, binding) = if let Some((binding, table)) = binding.as_ref().zip(table) {
+            let bound = data.bind_for_form(&binding.alias, table, binding.path.clone())?;
+            (Some(binding.alias.clone()), Some(bound))
         } else {
-            None
+            (None, None)
         };
-        Ok(Self {
-            identity: Arc::new(()),
-            form,
-            controls,
-            names,
-            data,
-            bindings,
-            bound_record: None,
-            lists: Lists::new(),
-            alias,
-            clicks,
-            closed: false,
-            execution,
-            output: String::new(),
-            method_lookup_left: MAX_METHOD_LOOKUP_BYTES,
-        })
+        Ok((
+            Self {
+                identity: Arc::new(()),
+                form,
+                controls,
+                names,
+                data,
+                bindings,
+                bound_record: None,
+                lists: Lists::new(),
+                alias,
+                clicks,
+                closed: false,
+                closing: false,
+                release_requested: false,
+                execution,
+                output: String::new(),
+                method_lookup_left: MAX_METHOD_LOOKUP_BYTES,
+            },
+            binding,
+        ))
     }
 
     fn index(&self, name: &str) -> Result<usize, String> {
@@ -487,6 +561,7 @@ impl Session {
         let program = compile_method(object, event)?
             .ok_or_else(|| format!("{}.{event} has no stored handler", object.name))?;
         self.execute_method(Some(control), event, &program)
+            .map(drop)
     }
 
     fn execute_method(
@@ -494,7 +569,7 @@ impl Session {
         index: Option<usize>,
         event: &str,
         program: &FormMethod,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         if let Some(alias) = &self.alias {
             self.data.select(alias)?;
         }
@@ -507,31 +582,33 @@ impl Session {
         let execution = Rc::clone(&self.execution);
         let mut execution = execution.borrow_mut();
         let result = execution.run_method(program, event, None, object_handler, receiver, self);
-        if let Err(error) = result {
-            let Some(code) = error.code().filter(|_| object_handler) else {
-                return Err(format!(
-                    "{object_name}.{event}: {}",
-                    runtime_diagnostic(&error)
-                ));
-            };
-            let handler = compile_method(self.object(receiver), "Error")
-                .map_err(|failure| format!("{object_name}.Error: {failure}"))?
-                .ok_or("missing Error handler")?;
-            let args = FormErrorEvent {
-                code,
-                method: event,
-                line: error.line(),
-            };
-            execution
-                .run_method(&handler, "Error", Some(args), true, receiver, self)
-                .map_err(|failure| {
-                    format!(
-                        "{object_name}.Error failed while handling VFP error {code}: {}",
-                        runtime_diagnostic(&failure)
-                    )
-                })?;
-        }
-        Ok(())
+        let error = match result {
+            Ok(proceed) => return Ok(proceed),
+            Err(error) => error,
+        };
+        let Some(code) = error.code().filter(|_| object_handler) else {
+            return Err(format!(
+                "{object_name}.{event}: {}",
+                runtime_diagnostic(&error)
+            ));
+        };
+        let handler = compile_method(self.object(receiver), "Error")
+            .map_err(|failure| format!("{object_name}.Error: {failure}"))?
+            .ok_or("missing Error handler")?;
+        let args = FormErrorEvent {
+            code,
+            method: event,
+            line: error.line(),
+        };
+        execution
+            .run_method(&handler, "Error", Some(args), true, receiver, self)
+            .map_err(|failure| {
+                format!(
+                    "{object_name}.Error failed while handling VFP error {code}: {}",
+                    runtime_diagnostic(&failure)
+                )
+            })?;
+        Ok(true)
     }
 
     fn snapshot(&self, action: &str, output: &mut Vec<u8>) -> Result<(), String> {
@@ -612,19 +689,12 @@ impl Session {
     }
 
     fn container_parent(&self, index: usize) -> Option<usize> {
-        self.index(&self.controls[index].parent).ok()
-    }
-
-    fn navigator_parents(&self) -> Vec<usize> {
-        let mut parents: Vec<_> = self
-            .clicks
-            .iter()
-            .filter(|(_, program)| program.moves_record())
-            .filter_map(|(&index, _)| self.container_parent(index))
-            .collect();
-        parents.sort_unstable();
-        parents.dedup();
-        parents
+        let parent = &self.controls[index].parent;
+        if parent.eq_ignore_ascii_case(&self.form.name) {
+            None
+        } else {
+            self.index(parent).ok()
+        }
     }
 
     fn click(&mut self, index: usize) -> Result<(), String> {
@@ -638,6 +708,7 @@ impl Session {
             .ok_or_else(|| format!("{} has no supported Click handler", object.name))?
             .clone();
         self.execute_method(Some(index), "Click", &program)
+            .map(drop)
     }
 }
 
@@ -672,6 +743,9 @@ impl FormHost for Session {
         let object = self.object(object);
         let name = name.to_ascii_lowercase();
         let value = match name.as_str() {
+            "windowtype" if object.base_class.eq_ignore_ascii_case("form") => {
+                FormValue::Number(f64::from(crate::application::forms::window_type(object)))
+            }
             "name" => FormValue::Character(object.name.as_str().into()),
             "listindex" => FormValue::Number(
                 self.lists
@@ -787,7 +861,7 @@ impl FormHost for Session {
                 list.items.push(value.to_string());
             }
             ("REFRESH", []) => self.refresh()?,
-            ("RELEASE", []) if object == FormObject::ROOT => self.closed = true,
+            ("RELEASE", []) if object == FormObject::ROOT => self.release_requested = !self.closing,
             ("SETALL", [FormValue::Character(property), FormValue::Logical(enabled)])
                 if property.eq_ignore_ascii_case("enabled") =>
             {
@@ -804,7 +878,7 @@ impl FormHost for Session {
     }
 
     fn released(&self) -> bool {
-        self.closed
+        self.closed || self.release_requested
     }
 }
 
@@ -866,5 +940,153 @@ fn literal(value: &str) -> &str {
         value
     } else {
         value
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn object(name: &str, class: &str, parent: &str, events: &[(&str, &str)]) -> Object {
+        Object {
+            class: class.into(),
+            class_location: String::new(),
+            base_class: class.into(),
+            name: name.into(),
+            parent: parent.into(),
+            properties: BTreeMap::new(),
+            methods: events
+                .iter()
+                .map(|(name, body)| format!("PROCEDURE {name}\n{body}\nENDPROC\n"))
+                .collect(),
+            inherited_methods: Vec::new(),
+        }
+    }
+
+    fn open(form: Object, controls: Vec<Object>) -> Session {
+        Session::open(
+            LoadedForm {
+                form,
+                controls,
+                binding: None,
+                initializers: Vec::new(),
+            },
+            Rc::new(RefCell::new(FormExecution::default())),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn lifecycle_initializes_subtrees_bottom_up_and_destroys_them_after_the_form() {
+        let mut form = object(
+            "Demo",
+            "form",
+            "",
+            &[
+                ("Load", "? 'Load'"),
+                ("Init", "? 'Init'"),
+                ("Show", "? 'Show'"),
+                ("Activate", "? 'Activate'"),
+                ("GotFocus", "? 'GotFocus'"),
+                ("QueryUnload", "? 'QueryUnload'"),
+                ("Destroy", "? 'Destroy'"),
+                ("Unload", "? 'Unload'"),
+            ],
+        );
+        form.properties.insert("windowtype".into(), "1".into());
+        let mut session = open(
+            form,
+            vec![
+                object(
+                    "Group",
+                    "container",
+                    "Demo",
+                    &[("Init", "? 'Group.Init'"), ("Destroy", "? 'Group.Destroy'")],
+                ),
+                object(
+                    "Group.Child",
+                    "textbox",
+                    "Group",
+                    &[("Init", "? 'Child.Init'"), ("Destroy", "? 'Child.Destroy'")],
+                ),
+                object(
+                    "Peer",
+                    "label",
+                    "Demo",
+                    &[("Init", "? 'Peer.Init'"), ("Destroy", "? 'Peer.Destroy'")],
+                ),
+            ],
+        );
+        assert_eq!(session.window_type(), 1);
+        assert_eq!(
+            session.output(),
+            "\r\nLoad\r\nChild.Init\r\nGroup.Init\r\nPeer.Init\r\nInit\r\nShow\r\nActivate\r\nGotFocus"
+        );
+        session.apply(&Action::Close).unwrap();
+        assert!(session.closed());
+        assert_eq!(
+            session.output(),
+            "\r\nQueryUnload\r\nDestroy\r\nGroup.Destroy\r\nChild.Destroy\r\nPeer.Destroy\r\nUnload"
+        );
+    }
+
+    #[test]
+    fn logical_false_cancels_load_or_form_init_before_show() {
+        for (load, init, expected) in [
+            ("? 'Load'\nRETURN .F.", "? 'Init'", "\r\nLoad"),
+            (
+                "? 'Load'",
+                "? 'Init'\nRETURN .F.",
+                "\r\nLoad\r\nChild.Init\r\nInit",
+            ),
+        ] {
+            let form = object(
+                "Demo",
+                "form",
+                "",
+                &[("Load", load), ("Init", init), ("Show", "? 'Show'")],
+            );
+            let session = open(
+                form,
+                vec![object(
+                    "Child",
+                    "textbox",
+                    "Demo",
+                    &[("Init", "? 'Child.Init'")],
+                )],
+            );
+            assert!(session.closed());
+            assert_eq!(session.output(), expected);
+        }
+    }
+
+    #[test]
+    fn a_vetoed_interactive_close_can_be_followed_by_programmatic_release() {
+        let form = object(
+            "Demo",
+            "form",
+            "",
+            &[
+                ("QueryUnload", "? 'Veto'\nRETURN .F."),
+                ("Destroy", "? 'Destroy'"),
+                ("Unload", "? 'Unload'"),
+            ],
+        );
+        let mut session = open(
+            form,
+            vec![object(
+                "CloseButton",
+                "commandbutton",
+                "Demo",
+                &[("Click", "THISFORM.Release()\n? 'Unreachable'")],
+            )],
+        );
+        assert_eq!(session.window_type(), 0);
+        session.apply(&Action::Close).unwrap();
+        assert!(!session.closed());
+        assert_eq!(session.output(), "\r\nVeto");
+        session.apply(&Action::Click("CloseButton".into())).unwrap();
+        assert!(session.closed());
+        assert_eq!(session.output(), "\r\nDestroy\r\nUnload");
     }
 }

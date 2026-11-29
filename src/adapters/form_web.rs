@@ -36,7 +36,11 @@ pub(crate) fn serve_form(
         .pump(
             vec![source],
             execution,
-            LoopControl { stop, clear: None },
+            LoopControl {
+                stop,
+                clear: None,
+                modal: false,
+            },
             &mut |_| Err("This form has no project loader.".into()),
             &mut |urls| {
                 if let Some(output) = writer.take() {
@@ -58,6 +62,7 @@ pub(crate) fn serve_form(
 pub(crate) struct LoopControl<'a> {
     pub stop: Option<&'a AtomicBool>,
     pub clear: Option<&'a AtomicBool>,
+    pub modal: bool,
 }
 
 struct ActiveForm {
@@ -105,6 +110,13 @@ impl FormGroup {
                 }
             })
             .collect()
+    }
+
+    fn modal_form(&self) -> Option<usize> {
+        self.forms
+            .iter()
+            .rev()
+            .find_map(|(&id, form)| (form.session.window_type() == 1).then_some(id))
     }
 
     fn open_pending(
@@ -157,20 +169,23 @@ impl FormGroup {
     ) -> Result<ProceduralState, Box<dyn Error>> {
         *self.execution.borrow_mut() = execution;
         self.open_pending(sources, resolve)?;
-        publish(self.urls())?;
+        if !control.modal || self.modal_form().is_some() {
+            publish(self.urls())?;
+        }
         loop {
             if control
                 .stop
                 .is_some_and(|flag| flag.load(Ordering::Acquire))
             {
-                if control.clear.is_some() {
+                if control.modal || control.clear.is_some() {
                     return Err("Project event processing was cancelled.".into());
                 }
                 break;
             }
-            if control
-                .clear
-                .is_some_and(|flag| flag.swap(false, Ordering::AcqRel))
+            if control.modal && self.modal_form().is_none()
+                || control
+                    .clear
+                    .is_some_and(|flag| flag.swap(false, Ordering::AcqRel))
                 || control.clear.is_none() && self.forms.is_empty()
             {
                 break;
@@ -203,6 +218,7 @@ impl FormGroup {
         let Some((id, path)) = form_route(request.url()) else {
             return Ok(Reply::error(404, "Unknown form route."));
         };
+        let modal = self.modal_form();
         let slots = MAX_ACTIVE_FORMS - self.forms.len();
         let Some(form) = self.forms.get_mut(&id) else {
             return Ok(Reply::error(404, "Unknown form."));
@@ -213,6 +229,9 @@ impl FormGroup {
                 Ok(page(&form.session, form.revision)?)
             }
             (&Method::Post, "event") => {
+                if modal.is_some_and(|active| active != id) {
+                    return Ok(Reply::error(409, "A modal form is active."));
+                }
                 let action = match read_action(request, &self.origin) {
                     Ok(action) => action,
                     Err(reply) => return Ok(reply),
@@ -270,6 +289,7 @@ fn page(session: &Session, revision: u64) -> io::Result<Reply> {
         session.lists(),
         Live {
             record: session.record(),
+            window_type: session.window_type(),
             revision,
             click_targets: session.click_targets(),
             has_record_buttons: session.has_record_buttons(),

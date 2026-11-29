@@ -6,8 +6,8 @@ use std::sync::Arc;
 use super::super::Error;
 use super::lexer::{Line, Token, lex};
 use super::{
-    AreaSelector, Argument, Catch, Command, Expr, ExprKind, ForLoop, Function, Located, Op,
-    Program, Routine, Statement, Value,
+    AreaSelector, Argument, Catch, Child, Class, Command, Expr, ExprKind, ForLoop, Function,
+    Located, Op, Program, Property, Routine, Statement, Value,
 };
 
 pub(in crate::runtime::prg) const MAX_NESTING: usize = 64;
@@ -24,20 +24,26 @@ pub(in crate::runtime::prg) fn parse_method(source: &str) -> Result<Program, Err
 
 fn parse_source(source: &str, form_method: bool) -> Result<Program, Error> {
     let lines = lex(source, form_method)?;
-    let routine_names = lines
-        .iter()
-        .filter_map(|line| match line.as_slice() {
-            [verb, name, ..] => match (&verb.value, &name.value) {
-                (Token::Word(verb), Token::Word(name))
-                    if matches!(verb.as_str(), "PROCEDURE" | "FUNCTION") =>
+    let mut class = false;
+    let mut routine_names = HashSet::new();
+    for line in &lines {
+        match line.as_slice() {
+            [verb, kind, ..] if matches!((&verb.value, &kind.value), (Token::Word(verb), Token::Word(kind)) if verb == "DEFINE" && kind == "CLASS") => {
+                class = true
+            }
+            [verb] if matches!(&verb.value, Token::Word(verb) if verb == "ENDDEFINE") => {
+                class = false
+            }
+            [verb, name, ..] if !class => {
+                if let (Token::Word(verb), Token::Word(name)) = (&verb.value, &name.value)
+                    && matches!(verb.as_str(), "PROCEDURE" | "FUNCTION")
                 {
-                    Some(name.clone())
+                    routine_names.insert(name.clone());
                 }
-                _ => None,
-            },
-            _ => None,
-        })
-        .collect();
+            }
+            _ => {}
+        }
+    }
     let mut parser = Parser {
         lines: &lines,
         next: 0,
@@ -45,12 +51,22 @@ fn parse_source(source: &str, form_method: bool) -> Result<Program, Error> {
         in_try: false,
     };
     let (parameters, parameters_local) = parser.parameter_declaration()?;
-    let main = parser.block(0, false)?;
+    let mut main = parser.block(0, false)?;
     let mut routines = HashMap::new();
+    let mut classes = HashMap::new();
     while parser.next < lines.len() {
-        let (name, routine, line) = parser.routine()?;
-        if routines.insert(name.clone(), Arc::new(routine)).is_some() {
-            return Err(Error::new(line, format!("duplicate routine {name}")));
+        if parser.at_word("DEFINE") {
+            let (name, class) = parser.class()?;
+            let line = class.line;
+            if classes.insert(name.clone(), Arc::new(class)).is_some() {
+                return Err(Error::new(line, format!("duplicate class {name}")));
+            }
+            main.extend(parser.block(0, false)?);
+        } else {
+            let (name, routine, line) = parser.routine(false)?;
+            if routines.insert(name.clone(), Arc::new(routine)).is_some() {
+                return Err(Error::new(line, format!("duplicate routine {name}")));
+            }
         }
     }
     Ok(Program {
@@ -58,7 +74,43 @@ fn parse_source(source: &str, form_method: bool) -> Result<Program, Error> {
         parameters,
         parameters_local,
         routines,
+        classes,
     })
+}
+
+pub(in crate::runtime::prg) fn parse_property(name: &str, value: &str) -> Result<Property, Error> {
+    let source = format!("{name} = {value}");
+    let lines = lex(&source, true)?;
+    let [line] = lines.as_slice() else {
+        return Err(Error::new(
+            1,
+            "expected one stored class property assignment",
+        ));
+    };
+    let names = HashSet::new();
+    let mut cursor = Cursor::new(line, &names);
+    let property = cursor.property()?;
+    cursor.finish()?;
+    Ok(property)
+}
+
+pub(in crate::runtime::prg) fn parse_stored_routine(source: &str) -> Result<Routine, Error> {
+    let lines = lex(source, true)?;
+    if lines.is_empty() {
+        return Err(Error::new(1, "expected stored method source"));
+    }
+    let names = HashSet::new();
+    let mut parser = Parser {
+        lines: &lines,
+        next: 0,
+        routine_names: &names,
+        in_try: false,
+    };
+    let (_, routine, _) = parser.routine(true)?;
+    if parser.next != lines.len() {
+        return Err(Error::new(1, "unexpected source after stored method"));
+    }
+    Ok(routine)
 }
 
 struct Parser<'a> {
@@ -82,7 +134,99 @@ impl Parser<'_> {
         Ok((parameters, local))
     }
 
-    fn routine(&mut self) -> Result<(String, Routine, usize), Error> {
+    fn class(&mut self) -> Result<(String, Class), Error> {
+        let mut cursor = Cursor::new(&self.lines[self.next], self.routine_names);
+        let line = cursor.line();
+        cursor.next += 1;
+        if !cursor.take_word("CLASS") {
+            return Err(cursor.error("expected DEFINE CLASS"));
+        }
+        let name = cursor.variable(false)?;
+        if !cursor.take_word("AS") {
+            return Err(cursor.error("expected AS after class name"));
+        }
+        let parent = cursor.variable(false)?;
+        let library = if cursor.take_word("OF") {
+            match cursor.peek() {
+                Some(Token::Path(path) | Token::Text(path)) => {
+                    cursor.next += 1;
+                    Some((*path).to_owned())
+                }
+                Some(Token::Word(_)) => Some(cursor.variable(false)?),
+                _ => return Err(cursor.error("expected class library after OF")),
+            }
+        } else {
+            None
+        };
+        cursor.finish()?;
+        self.next += 1;
+
+        let mut properties = Vec::new();
+        let mut children = Vec::new();
+        let mut methods = HashMap::new();
+        while let Some(tokens) = self.lines.get(self.next) {
+            let mut cursor = Cursor::new(tokens, self.routine_names);
+            if cursor.word() == Some("ENDDEFINE") && !cursor.starts_assignment() {
+                break;
+            }
+            if matches!(cursor.word(), Some("PROCEDURE" | "FUNCTION"))
+                && !cursor.starts_assignment()
+            {
+                let (name, routine, line) = self.routine(true)?;
+                if methods
+                    .insert(name.clone(), Ok(Arc::new(routine)))
+                    .is_some()
+                {
+                    return Err(Error::new(line, format!("duplicate class method {name}")));
+                }
+                continue;
+            }
+            if cursor.take_word("ADD") && !matches!(cursor.peek(), Some(Token::Symbol(Op::Equal))) {
+                if !cursor.take_word("OBJECT") {
+                    return Err(cursor.error("expected ADD OBJECT"));
+                }
+                let name = cursor.variable(false)?;
+                if !cursor.take_word("AS") {
+                    return Err(cursor.error("expected AS after child object name"));
+                }
+                let class = cursor.variable(false)?;
+                let initialize = !cursor.take_word("NOINIT");
+                let mut properties = Vec::new();
+                if cursor.take_word("WITH") {
+                    properties.push(cursor.property()?);
+                    while cursor.comma() {
+                        properties.push(cursor.property()?);
+                    }
+                }
+                children.push(Child {
+                    name,
+                    class,
+                    initialize,
+                    properties,
+                    definition: None,
+                });
+            } else {
+                cursor.next = 0;
+                properties.push(cursor.property()?);
+            }
+            cursor.finish()?;
+            self.next += 1;
+        }
+        self.end_block("ENDDEFINE", line)?;
+        Ok((
+            name,
+            Class {
+                line,
+                parent,
+                library,
+                properties,
+                children,
+                methods,
+            },
+        ))
+    }
+
+    fn routine(&mut self, class_method: bool) -> Result<(String, Routine, usize), Error> {
         let mut cursor = Cursor::new(&self.lines[self.next], self.routine_names);
         let line = cursor.line();
         let terminator = if cursor.take_word("PROCEDURE") {
@@ -104,18 +248,19 @@ impl Parser<'_> {
         }
         cursor.finish()?;
         self.next += 1;
-        if self.at_word("LPARAMETERS") {
-            let mut declaration = Cursor::new(&self.lines[self.next], self.routine_names);
+        if self.at_word("LPARAMETERS")
+            || class_method && (self.at_word("PARAMETERS") || self.at_word("PARAMETER"))
+        {
             if signature {
-                return Err(declaration.error("LPARAMETERS duplicates the routine signature"));
+                return Err(Error::new(
+                    line,
+                    "LPARAMETERS duplicates the routine signature",
+                ));
             }
-            declaration.next += 1;
-            parameters = declaration.parameters()?;
-            declaration.finish()?;
-            self.next += 1;
+            parameters = self.parameter_declaration()?.0;
         }
         let body = self.block(0, false)?;
-        if self.at_word("ENDPROC") || self.at_word("ENDFUNC") {
+        if class_method || self.at_word("ENDPROC") || self.at_word("ENDFUNC") {
             self.end_block(terminator, line)?;
         }
         Ok((
@@ -134,6 +279,14 @@ impl Parser<'_> {
         while let Some(tokens) = self.lines.get(self.next) {
             let mut cursor = Cursor::new(tokens, self.routine_names);
             let keyword = cursor.word();
+            let defines_class = keyword == Some("DEFINE")
+                && matches!(tokens.get(1).map(|token| &token.value), Some(Token::Word(word)) if word == "CLASS");
+            if defines_class || keyword == Some("ENDDEFINE") && !cursor.starts_assignment() {
+                if depth != 0 {
+                    return Err(cursor.error("class declarations must be outside control blocks"));
+                }
+                break;
+            }
             if matches!(
                 keyword,
                 Some("PROCEDURE" | "FUNCTION" | "ENDPROC" | "ENDFUNC")
@@ -349,9 +502,15 @@ impl Parser<'_> {
                         Command::SelectArea(cursor.area()?)
                     }
                 }
-                Some("THIS" | "THISFORM" | "THISFORMSET" | "_VFP") if cursor.starts_member() => {
-                    cursor.member_statement()?
+                Some("DODEFAULT")
+                    if matches!(
+                        cursor.tokens.get(1).map(|token| &token.value),
+                        Some(Token::LeftParen)
+                    ) =>
+                {
+                    Command::Evaluate(cursor.expression(0)?)
                 }
+                _ if cursor.starts_member() => cursor.member_statement()?,
                 _ => match cursor.peek() {
                     Some(Token::Print(newline)) => {
                         let newline = *newline;
@@ -775,20 +934,42 @@ impl<'a> Cursor<'a> {
         Ok(Command::Use { path, area, alias })
     }
 
+    fn property(&mut self) -> Result<Property, Error> {
+        let mut path = vec![self.variable(false)?];
+        while matches!(self.peek(), Some(Token::Dot)) {
+            self.next += 1;
+            path.push(self.variable(false)?);
+        }
+        if !self.take_symbol(Op::Equal) {
+            return Err(self.error("expected a class property assignment"));
+        }
+        Ok(Property {
+            path,
+            value: self.expression(0)?,
+        })
+    }
+
     fn starts_member(&self) -> bool {
+        let position = self.next + usize::from(matches!(self.peek(), Some(Token::MemoryPrefix)));
         matches!(
-            self.tokens.get(self.next + 1).map(|token| &token.value),
+            self.tokens.get(position).map(|token| &token.value),
+            Some(Token::Word(_))
+        ) && matches!(
+            self.tokens.get(position + 1).map(|token| &token.value),
             Some(Token::Dot)
         )
     }
 
     fn member_statement(&mut self) -> Result<Command, Error> {
         let line = self.line();
-        let root = self.variable(false)?;
-        let target = self.members(Expr {
-            line,
-            kind: ExprKind::Variable(root),
-        })?;
+        let qualified = matches!(self.peek(), Some(Token::MemoryPrefix));
+        let root = self.variable(true)?;
+        let kind = if qualified {
+            ExprKind::MemoryVariable(root)
+        } else {
+            ExprKind::Variable(root)
+        };
+        let target = self.members(Expr { line, kind })?;
         match target.kind {
             ExprKind::Property(object, name) if self.take_symbol(Op::Equal) => {
                 Ok(Command::SetProperty(*object, name, self.expression(0)?))
@@ -875,8 +1056,10 @@ impl<'a> Cursor<'a> {
                         if !arity.contains(&args.len()) {
                             let expected = if arity.start() == arity.end() {
                                 arity.start().to_string()
-                            } else {
+                            } else if arity.start() + 1 == *arity.end() {
                                 format!("{} or {}", arity.start(), arity.end())
+                            } else {
+                                format!("{} to {}", arity.start(), arity.end())
                             };
                             return Err(Error::new(
                                 line,

@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; base-uri 'none'; object-src 'none'; form-action 'none'">
   <title>Heritage FoxPro</title>
+  <script src="/theme-init.js"></script>
   <link rel="stylesheet" href="/ide.css">
   <script src="/workspace-windows.js" defer></script>
   <script src="/designer.js" defer></script>
@@ -59,7 +60,7 @@
         </div>
         <div class="toolbar-group" role="group" aria-label="Window tools">
           <button type="button" class="tool" id="show-command" data-toolbar-action="command-toggle" aria-label="Command Window" title="Command Window"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-command-window"/></svg></button>
-          <button type="button" class="tool" data-toolbar-action="data-session" aria-label="Data Session Window" title="Data Session Window"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-data-session"/></svg></button>
+          <button type="button" class="tool" data-toolbar-action="data-session-toggle" aria-label="Data Session Window" title="Data Session Window"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-data-session"/></svg></button>
           <button type="button" class="tool" data-toolbar-action="properties-toggle" aria-label="Properties Window" title="Properties Window"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-properties"/></svg></button>
           <button type="button" class="tool" data-toolbar-action="code-references" aria-label="Code References" title="Code References"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-code-references"/></svg></button>
         </div>
@@ -205,7 +206,7 @@
           <div class="win-tabs props-tabs" role="tablist" aria-label="Property categories">
             <button type="button" role="tab" data-property-view="all" aria-selected="true">All</button>
             <button type="button" role="tab" disabled title="Data properties are pending">Data</button>
-            <button type="button" role="tab" disabled title="Methods and events editing is pending">Methods</button>
+            <button type="button" role="tab" data-property-view="methods" aria-selected="false" aria-controls="designer-methods" tabindex="-1">Methods</button>
             <button type="button" role="tab" data-property-view="layout" aria-selected="false" tabindex="-1">Layout</button>
             <button type="button" role="tab" disabled title="Other properties are pending">Other</button>
             <button type="button" role="tab" disabled title="Favorites are pending">Favorites</button>
@@ -224,6 +225,7 @@
               <label data-property="top" data-help="Specifies the distance between the top edge of an object and the top edge of its container."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>Top</span><input name="top" type="number" step="1"></label>
               <label data-property="width" data-help="Specifies the width of an object on the screen."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>Width</span><input name="width" type="number" min="1" step="1"></label>
             </div>
+            <div id="designer-methods" class="props-grid props-methods" role="listbox" aria-label="Methods and events" tabindex="0" hidden></div>
           </div>
           <div id="property-description" class="props-description" aria-live="polite"><strong></strong><span></span></div>
         </div>
@@ -282,6 +284,36 @@
             <span id="browse-status" class="sunken-field" role="status"></span>
             <button id="browse-next" type="button" class="win-button">Next</button>
           </footer>
+        </div>
+      </dialog>
+
+      <dialog id="data-session" class="mdi-window tool-window data-session" aria-labelledby="data-session-title">
+        <header class="mdi-titlebar">
+          <svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-data-session"/></svg>
+          <h2 id="data-session-title" class="mdi-title" data-window-handle>Data Session</h2>
+          <div class="mdi-controls">
+            <button type="button" id="data-session-close" class="caption-button" aria-label="Close Data Session"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-close-x"/></svg></button>
+          </div>
+        </header>
+        <div class="mdi-body ds-body">
+          <label class="ds-session">Current session: <select class="win-combo" disabled><option>Default(1)</option></select></label>
+          <div class="ds-main">
+            <div class="ds-aliases">
+              <span id="data-session-aliases-label" class="ds-caption">Aliases</span>
+              <select id="data-session-aliases" class="win-list" size="6" aria-labelledby="data-session-aliases-label"></select>
+            </div>
+            <div class="ds-buttons" role="group" aria-label="Work area actions">
+              <button type="button" id="data-session-browse" class="win-button">Browse</button>
+              <button type="button" id="data-session-open" class="win-button">Open…</button>
+              <button type="button" id="data-session-close-area" class="win-button">Close</button>
+              <label class="ds-deleted" title="SET DELETED ON hides records marked for deletion."><input type="checkbox" id="data-session-deleted"> Set Deleted</label>
+            </div>
+          </div>
+          <div class="ds-details" role="group" aria-label="Work area details">
+            <output id="data-session-record" class="sunken-field" aria-label="Record"></output>
+            <output id="data-session-path" class="sunken-field" aria-label="Table path"></output>
+          </div>
+          <p id="data-session-status" class="sr-only" role="status"></p>
         </div>
       </dialog>
     </main>
@@ -352,6 +384,18 @@
       <div class="dialog-actions">
         <button id="choose-project-directory" type="button" class="win-button" hidden>Choose directory…</button>
         <button type="submit" class="win-button is-default">Save</button>
+        <button type="button" class="win-button" data-dialog-close>Cancel</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="data-session-open-table" class="workspace-dialog compact-dialog" aria-labelledby="data-session-open-title">
+    <header class="dialog-caption"><h2 id="data-session-open-title">Open Table</h2><button type="button" class="caption-button" data-dialog-close aria-label="Close"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-close-x"/></svg></button></header>
+    <form id="data-session-open-form" class="dialog-body">
+      <label class="dialog-row">Table path <input id="data-session-table" class="win-input" list="data-session-tables" required maxlength="512" autocomplete="off" spellcheck="false" placeholder="customers.dbf"></label>
+      <datalist id="data-session-tables"></datalist>
+      <p id="data-session-open-status" class="dialog-note" role="status">Enter a .dbf path relative to the workspace.</p>
+      <div class="dialog-actions">
+        <button type="submit" class="win-button is-default">OK</button>
         <button type="button" class="win-button" data-dialog-close>Cancel</button>
       </div>
     </form>

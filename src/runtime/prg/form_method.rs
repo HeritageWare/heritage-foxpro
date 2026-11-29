@@ -34,7 +34,7 @@ impl FormValue {
             Value::Number(value) => Ok(Self::Number(value)),
             Value::Logical(value) => Ok(Self::Logical(value)),
             Value::Null => Ok(Self::Null),
-            Value::Object(..) | Value::Exception(_) => {
+            Value::Object(_) | Value::FormObject(..) | Value::Exception(_) => {
                 Err(Error::new(line, "form properties require scalar values"))
             }
         }
@@ -125,6 +125,19 @@ impl FormMethod {
         receiver: FormObject,
         execution: FormMethodSession<'_>,
     ) -> Result<(), Error> {
+        self.run_event(method, event, object_handler, receiver, execution)
+            .map(drop)
+    }
+
+    /// Run an event and report whether it returned a value other than logical false.
+    pub fn run_event(
+        &self,
+        method: &str,
+        event: Option<FormErrorEvent<'_>>,
+        object_handler: bool,
+        receiver: FormObject,
+        execution: FormMethodSession<'_>,
+    ) -> Result<bool, Error> {
         let mut session = CommandSession {
             program_name: method.into(),
             data: execution.procedural.data_session(),
@@ -166,7 +179,7 @@ impl FormMethod {
             session.procedural.startup_work_left = Some(session.string_work_left);
         }
         *execution.procedural = session.procedural;
-        result
+        result.map(|value| !matches!(value, Value::Logical(false)))
     }
 }
 

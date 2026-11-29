@@ -15,7 +15,7 @@
 //! read-only table acquisition. A data session shares SET DELETED across
 //! work areas and keeps a separate physical record pointer for each area.
 //! SQL statements in PRG, the shell, macros, preprocessing,
-//! private/public declarations, external procedure lookup, objects, arrays,
+//! private/public declarations, external procedure lookup, arrays,
 //! dates, currency, and display options are outside this subset.
 //!
 //! A routine accepts untyped signature parameters or a leading [LPARAMETERS]
@@ -47,7 +47,7 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
-use super::data_session::{MAX_TABLE_INPUT_BYTES, State, WorkArea};
+use super::data_session::{MAX_TABLE_INPUT_BYTES, State, WorkArea, file_alias};
 use crate::data_session::{DataSession, WorkAreaInfo};
 use crate::dbf::Table;
 use crate::text::{CodePage, decode_windows_1252, encode_windows_1252};
@@ -56,6 +56,7 @@ mod diagnostic;
 mod file_io;
 mod form_method;
 mod handlers;
+mod objects;
 mod syntax;
 
 use diagnostic::{
@@ -72,6 +73,8 @@ pub use form_method::{
     FormErrorEvent, FormHost, FormMethod, FormMethodSession, FormObject, FormValue,
 };
 use handlers::Handlers;
+pub use objects::ClassLibrary;
+use objects::{MethodContext, Objects};
 
 use syntax::{
     AreaSelector, Argument, Command, Expr, ExprKind, ForLoop, Function, Op, Routine, Statement,
@@ -180,6 +183,17 @@ pub trait ProjectHost {
     /// Restore the calling program's workspace location.
     fn leave_program(&mut self) {}
 
+    /// Open a form, allowing the host to suspend the caller for a modal session.
+    fn open_form(
+        &mut self,
+        target: &str,
+        _state: &mut ProceduralState,
+        output: &mut dyn Write,
+        line: usize,
+    ) -> Result<(), Error> {
+        self.execute_with_diagnostic(ProjectCommand::DoForm(target), output, line)
+    }
+
     /// Pump events while the calling PRG is suspended, then return its updated state.
     fn read_events(
         &mut self,
@@ -198,6 +212,17 @@ pub trait ProjectHost {
     /// Read a table relative to the executing source when available.
     fn read_table_from(&mut self, path: &str, _source: &str) -> Result<Vec<u8>, String> {
         self.read_table(path)
+    }
+
+    /// Read a PRG or visual class library from the scoped workspace.
+    fn read_class_library(&mut self, _path: &str, _source: &str) -> Result<ClassLibrary, String> {
+        Err("opening a class library requires a scoped workspace".into())
+    }
+
+    /// Return table bytes and their display path within the host's workspace.
+    fn read_table_asset(&mut self, path: &str, source: &str) -> Result<(String, Vec<u8>), String> {
+        self.read_table_from(path, source)
+            .map(|bytes| (path.to_owned(), bytes))
     }
 }
 
@@ -283,6 +308,7 @@ pub struct ProceduralState {
     last_message: Option<Arc<str>>,
     inherited: HashMap<String, Value>,
     startup_work_left: Option<usize>,
+    objects: Objects,
     data: DataSession,
 }
 
@@ -367,6 +393,7 @@ impl CommandSession {
     ) -> Result<(), Error> {
         let program = syntax::parse(source)?;
         self.run_parsed(source, &program, host, files, output, None)
+            .map(drop)
     }
 
     fn run_parsed(
@@ -377,19 +404,25 @@ impl CommandSession {
         files: Option<FileIo>,
         output: &mut dyn Write,
         form_method: Option<FormContext<'_>>,
-    ) -> Result<(), Error> {
+    ) -> Result<Value, Error> {
         let suppress_on_error = form_method
             .as_ref()
             .is_some_and(|form| form.suppress_on_error);
+        let frame = Arc::new(ProgramFrame::new(
+            source,
+            Arc::clone(&self.program_name),
+            program.routines.clone(),
+        ));
+        self.procedural
+            .objects
+            .register(&frame, program.classes.clone(), true, 1)?;
         let mut runtime = Runtime {
             output,
             host,
             files,
-            program: Arc::new(ProgramFrame::new(
-                source,
-                Arc::clone(&self.program_name),
-                program.routines.clone(),
-            )),
+            program: frame,
+            objects: std::mem::take(&mut self.procedural.objects),
+            object_method: None,
             procedure: Arc::clone(&self.program_name),
             procedure_line: 0,
             handlers: Handlers::new(
@@ -427,7 +460,12 @@ impl CommandSession {
         self.string_work_left = runtime.string_work_left;
         self.procedural.on_error = runtime.handlers.on_error;
         self.procedural.last_message = runtime.handlers.last_message;
-        result.map(|_| ())
+        self.procedural.objects = runtime.objects;
+        result.map(|flow| match flow {
+            Flow::Return(value) => value,
+            Flow::Next => Value::Logical(true),
+            Flow::Loop | Flow::Exit => unreachable!("parser confines LOOP and EXIT to loops"),
+        })
     }
 }
 
@@ -495,6 +533,8 @@ struct Runtime<'out, 'host, 'form> {
     inherited: HashMap<String, Variable>,
     callers: Vec<HashMap<String, Variable>>,
     program: Arc<ProgramFrame>,
+    objects: Objects,
+    object_method: Option<MethodContext>,
     procedure: Arc<str>,
     procedure_line: usize,
     handlers: Handlers,
@@ -570,17 +610,12 @@ impl<'form> Runtime<'_, '_, 'form> {
         let Value::Character(path) = self.eval(path.expect("checked USE operand"))? else {
             return Err(Error::new(line, "USE file name must be character data"));
         };
-        let alias = alias.map(str::to_owned).unwrap_or_else(|| {
-            let file = path.rsplit(['/', '\\']).next().expect("one path component");
-            file.rsplit_once('.')
-                .map_or(file, |(stem, _)| stem)
-                .to_ascii_uppercase()
-        });
-        let bytes = self
+        let alias = alias.map_or_else(|| file_alias(&path), str::to_owned);
+        let (path, bytes) = self
             .host
             .as_deref_mut()
             .ok_or_else(|| Error::new(line, "opening a table requires a scoped table loader"))?
-            .read_table_from(&path, &self.program.name)
+            .read_table_asset(&path, &self.program.name)
             .map_err(|message| Error::new(line, message))?;
         if bytes.len() > MAX_TABLE_INPUT_BYTES {
             return Err(Error::new(line, "table input limit exceeded"));
@@ -593,7 +628,8 @@ impl<'form> Runtime<'_, '_, 'form> {
         } else {
             number
         };
-        data.insert(number, Some(alias), table)
+        data.insert(number, Some(alias), table, Some(path))
+            .map(drop)
             .map_err(|message| Error::new(line, message))
     }
 
@@ -706,8 +742,13 @@ impl<'form> Runtime<'_, '_, 'form> {
                 }
             }
             Command::SetProperty(object, name, expression) => {
-                let object = self.object(object)?;
+                let receiver = self.eval(object)?;
                 let value = self.eval(expression)?;
+                if let Value::Object(id) = receiver {
+                    self.objects.set(id, name, value, line)?;
+                    return Ok(Flow::Next);
+                }
+                let object = self.form_receiver(receiver, object.line)?;
                 if name == "CAPTION" && !matches!(value, Value::Character(_)) {
                     return Err(Error::vfp(
                         line,
@@ -727,6 +768,9 @@ impl<'form> Runtime<'_, '_, 'form> {
             Command::CallMember(object, name, arguments) => {
                 self.call_member(object, name, arguments, line)?;
             }
+            Command::Evaluate(expr) => {
+                self.eval(expr)?;
+            }
             Command::Print(newline, expressions) => {
                 if *newline {
                     self.write("\r\n", line)?;
@@ -742,7 +786,9 @@ impl<'form> Runtime<'_, '_, 'form> {
                         Value::Logical(true) => self.write(".T.", line)?,
                         Value::Logical(false) => self.write(".F.", line)?,
                         Value::Null => self.write(".NULL.", line)?,
-                        Value::Exception(_) | Value::Object(..) => self.write("(Object)", line)?,
+                        Value::Exception(_) | Value::Object(_) | Value::FormObject(..) => {
+                            self.write("(Object)", line)?
+                        }
                     }
                 }
             }
@@ -807,13 +853,13 @@ impl<'form> Runtime<'_, '_, 'form> {
                     return Err(Error::new(line, "project file name must be character data"));
                 };
                 if *form {
-                    self.project_command(ProjectCommand::DoForm(&path), line)?;
+                    self.form_events(Some(&path), line)?;
                 } else {
                     let bound = self.bind_arguments(arguments)?;
                     self.call_program(&path, bound, line)?;
                 }
             }
-            Command::ReadEvents => self.read_events(line)?,
+            Command::ReadEvents => self.form_events(None, line)?,
             Command::ClearEvents => self.project_command(ProjectCommand::ClearEvents, line)?,
             Command::Exact(on) => self.exact = *on,
             Command::Deleted(on) => {
@@ -955,11 +1001,11 @@ impl<'form> Runtime<'_, '_, 'form> {
         self.block(otherwise)
     }
 
-    fn read_events(&mut self, line: usize) -> Result<(), Error> {
+    fn form_events(&mut self, form: Option<&str>, line: usize) -> Result<(), Error> {
         let host = self
             .host
             .as_deref_mut()
-            .ok_or_else(|| Error::new(line, "READ EVENTS requires a project workspace"))?;
+            .ok_or_else(|| Error::new(line, "form events require a project workspace"))?;
         let visible: HashMap<_, _> = self
             .inherited
             .iter()
@@ -980,9 +1026,14 @@ impl<'form> Runtime<'_, '_, 'form> {
                 .map(|(name, variable)| ((*name).clone(), variable.value.borrow().clone()))
                 .collect(),
             startup_work_left: Some(self.string_work_left),
+            objects: std::mem::take(&mut self.objects),
             data: self.data.clone(),
         };
-        let result = host.read_events(&mut state, self.output, line);
+        let result = match form {
+            Some(path) => host.open_form(path, &mut state, self.output, line),
+            None => host.read_events(&mut state, self.output, line),
+        };
+        self.objects = state.objects;
         self.handlers.on_error = state.on_error;
         self.handlers.last_message = state.last_message;
         self.string_work_left = state.startup_work_left.unwrap_or(self.string_work_left);
@@ -1070,6 +1121,7 @@ impl<'form> Runtime<'_, '_, 'form> {
             Arc::clone(&name),
             program.routines,
         ));
+        self.objects.register(&frame, program.classes, true, line)?;
         let previous = std::mem::replace(&mut self.program, frame);
         let result = self.run_frame(
             &name,
@@ -1160,14 +1212,10 @@ impl<'form> Runtime<'_, '_, 'form> {
             .ok_or_else(|| Error::new(line, "object access requires a form method"))
     }
 
-    fn object(&mut self, expr: &Expr) -> Result<FormObject, Error> {
-        match self.eval(expr)? {
-            Value::Object(object, identity) => self.check_receiver(object, &identity, expr.line),
-            _ => Err(Error::vfp(
-                expr.line,
-                DATA_TYPE_MISMATCH,
-                "expected a form or control",
-            )),
+    fn form_receiver(&mut self, receiver: Value, line: usize) -> Result<FormObject, Error> {
+        match receiver {
+            Value::FormObject(object, identity) => self.check_receiver(object, &identity, line),
+            _ => Err(Error::vfp(line, DATA_TYPE_MISMATCH, "expected an object")),
         }
     }
 
@@ -1196,14 +1244,16 @@ impl<'form> Runtime<'_, '_, 'form> {
                 "form sets are outside the session profile",
             ));
         }
-        let receiver = self.object(receiver)?;
+        let value = self.eval(receiver)?;
+        if let Value::Object(id) = value {
+            let arguments = self.object_arguments(expressions)?;
+            return self.invoke_object(id, name, arguments, line);
+        }
+        let receiver = self.form_receiver(value, receiver.line)?;
         if self.callers.len() >= MAX_CALL_DEPTH {
             return Err(Error::new(line, "form method call depth limit exceeded"));
         }
-        let mut arguments = Vec::with_capacity(expressions.len());
-        for expression in expressions {
-            arguments.push(self.eval(expression)?);
-        }
+        let arguments = self.object_arguments(expressions)?;
         let form = self.form_host(line)?;
         if let Some(method) = form
             .host
@@ -1323,11 +1373,11 @@ impl<'form> Runtime<'_, '_, 'form> {
         let host = &self.form_host(line)?.host;
         if name == "PARENT" {
             return Ok(host.parent(object).map_or(Value::Null, |parent| {
-                Value::Object(parent, Arc::clone(host.identity()))
+                Value::FormObject(parent, Arc::clone(host.identity()))
             }));
         }
         if let Some(child) = host.child(object, name) {
-            return Ok(Value::Object(child, Arc::clone(host.identity())));
+            return Ok(Value::FormObject(child, Arc::clone(host.identity())));
         }
         host.property(object, name)
             .map(FormValue::into_value)
@@ -1346,15 +1396,18 @@ impl<'form> Runtime<'_, '_, 'form> {
         let line = expr.line;
         match &expr.kind {
             ExprKind::Literal(value) => Ok(value.clone()),
+            ExprKind::Variable(name) if name == "THIS" && self.object_method.is_some() => Ok(
+                Value::Object(self.object_method.as_ref().expect("object method").receiver),
+            ),
             ExprKind::Variable(name) if self.form_method.is_some() && name == "THIS" => {
                 let form = self.form_host(line)?;
-                Ok(Value::Object(
+                Ok(Value::FormObject(
                     form.receiver,
                     Arc::clone(form.host.identity()),
                 ))
             }
             ExprKind::Variable(name) if self.form_method.is_some() && name == "THISFORM" => {
-                Ok(Value::Object(
+                Ok(Value::FormObject(
                     FormObject::ROOT,
                     Arc::clone(self.form_host(line)?.host.identity()),
                 ))
@@ -1399,7 +1452,7 @@ impl<'form> Runtime<'_, '_, 'form> {
                         return Ok(if self.form_host(line)?.host.released() {
                             Value::Null
                         } else {
-                            Value::Object(
+                            Value::FormObject(
                                 FormObject::ROOT,
                                 Arc::clone(self.form_host(line)?.host.identity()),
                             )
@@ -1412,10 +1465,11 @@ impl<'form> Runtime<'_, '_, 'form> {
                     }
                 }
                 match self.eval(object)? {
-                    Value::Object(object, identity) => {
+                    Value::FormObject(object, identity) => {
                         let object = self.check_receiver(object, &identity, line)?;
                         self.object_property(object, name, line)
                     }
+                    Value::Object(id) => self.objects.get(id, name, line),
                     exception => self.exception_property(exception, name, line),
                 }
             }
@@ -1488,6 +1542,11 @@ impl<'form> Runtime<'_, '_, 'form> {
                 };
                 comparison(op, order, line)
             }
+            (Value::Object(left), Value::Object(right))
+                if matches!(op, Op::Equal | Op::ExactEqual | Op::NotEqual) =>
+            {
+                Ok(Value::Logical((left == right) != (op == Op::NotEqual)))
+            }
             (Value::Logical(left), Value::Logical(right)) => comparison(op, left.cmp(&right), line),
             _ => Err(Error::vfp(
                 line,
@@ -1499,6 +1558,10 @@ impl<'form> Runtime<'_, '_, 'form> {
 
     fn call(&mut self, function: Function, args: &[Expr], line: usize) -> Result<Value, Error> {
         match function {
+            Function::CreateObject | Function::NewObject => {
+                return self.new_object(matches!(function, Function::NewObject), args, line);
+            }
+            Function::DoDefault => return self.do_default(args, line),
             Function::File(function) => {
                 if self.files.is_none() {
                     return Err(Error::new(
@@ -1566,7 +1629,10 @@ impl<'form> Runtime<'_, '_, 'form> {
                     Value::Character(text) => text.trim_ascii().is_empty(),
                     Value::Number(number) => number == 0.0,
                     Value::Logical(logical) => !logical,
-                    Value::Null | Value::Object(..) | Value::Exception(_) => false,
+                    Value::Null
+                    | Value::Object(_)
+                    | Value::FormObject(..)
+                    | Value::Exception(_) => false,
                 }));
             }
             Function::Type => {
@@ -1577,11 +1643,19 @@ impl<'form> Runtime<'_, '_, 'form> {
                         "TYPE requires character data",
                     ));
                 };
-                let host = &self.form_host(line)?.host;
-                let kind = if expression.eq_ignore_ascii_case("_VFP.ActiveForm") && !host.released()
-                    || expression.eq_ignore_ascii_case("THISFORM.Parent")
-                        && host.parent(FormObject::ROOT).is_some()
-                {
+                let name = expression.trim_ascii().to_ascii_uppercase();
+                let kind = if let Some(variable) = self.variable(&name) {
+                    match &*variable.value.borrow() {
+                        Value::Character(_) => "C",
+                        Value::Number(_) => "N",
+                        Value::Logical(_) => "L",
+                        Value::Null => "X",
+                        Value::Object(_) | Value::FormObject(..) | Value::Exception(_) => "O",
+                    }
+                } else if self.form_method.as_ref().is_some_and(|form| {
+                    name == "_VFP.ACTIVEFORM" && !form.host.released()
+                        || name == "THISFORM.PARENT" && form.host.parent(FormObject::ROOT).is_some()
+                }) {
                     "O"
                 } else {
                     "U"
@@ -2024,6 +2098,8 @@ USE
             inherited: HashMap::new(),
             callers: Vec::new(),
             program: Arc::new(ProgramFrame::new("", Arc::from(""), HashMap::new())),
+            objects: Objects::default(),
+            object_method: None,
             procedure: Arc::from(""),
             procedure_line: 0,
             handlers: Handlers::default(),
@@ -2035,7 +2111,7 @@ USE
             nesting: 0,
             string_work_left: MAX_STRING_WORK_BYTES,
         };
-        runtime.data.lock().insert(1, None, table).unwrap();
+        runtime.data.lock().insert(1, None, table, None).unwrap();
         let program = syntax::parse("SKIP\nUSE broken.dbf").unwrap();
         let error = runtime.block(&program.main).err().unwrap();
         assert_eq!(error.line(), 2);

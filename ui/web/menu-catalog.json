@@ -78,7 +78,7 @@
       {"label": "Tab Order", "status": "pending", "context": "designer", "icon": "tab-order"},
       {"label": "Data Environment", "status": "pending", "context": "designer", "icon": "data-environment"},
       {"label": "Properties", "status": "partial", "note": "Opens and focuses the Properties window.", "action": "properties", "context": "designer", "icon": "properties"},
-      {"label": "Code", "status": "pending", "context": "designer", "icon": "code-window"},
+      {"label": "Code", "status": "partial", "note": "Opens the selected object's event or method in the Code Editor. Saving stores the procedure in the form's SCX/SCT.", "action": "code-window", "context": "designer", "icon": "code-window"},
       {"label": "Form Controls Toolbar", "status": "partial", "note": "Shows or hides the Form Controls toolbar.", "action": "toggle-form-controls", "context": "designer", "icon": "form-controls"},
       {"label": "Layout Toolbar", "status": "pending", "context": "designer", "icon": "layout-toolbar"},
       {"label": "Color Palette Toolbar", "status": "pending", "context": "designer", "icon": "color-palette"},
@@ -164,7 +164,7 @@
       {"label": "Cycle", "id": "_MWI_ROTAT", "status": "partial", "note": "Activates the next open window inside _SCREEN.", "action": "window-cycle"},
       null,
       {"label": "Command Window", "id": "_MWI_CMD", "status": "partial", "note": "Opens the Command window. Enter runs the current or selected lines and prints output on _SCREEN.", "action": "command", "icon": "command-window"},
-      {"label": "Data Session", "id": "_MWI_VIEW", "status": "pending", "icon": "data-session"},
+      {"label": "Data Session", "id": "_MWI_VIEW", "status": "partial", "note": "Opens the Data Session window for the default session: aliases, Open, Close, Browse for project tables, and SET DELETED. Relations and private sessions are pending.", "action": "data-session", "icon": "data-session"},
       {"label": "Properties", "id": "_MWI_PROPERTIES", "status": "partial", "note": "Opens and focuses the Form Designer Properties window.", "action": "properties", "icon": "properties"},
       null,
       {"label": "Project Manager", "status": "implemented", "note": "Activates the Project Manager window of the open project.", "action": "project", "extension": true, "icon": "folder-open"}

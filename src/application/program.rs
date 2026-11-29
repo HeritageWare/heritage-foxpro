@@ -12,7 +12,7 @@ use std::sync::{
 use super::source_editor::decode_source;
 use heritage_foxpro::{data_session::DataSession, prg};
 
-use super::paths::{MAX_DBF_BYTES, has_extension, read_input, resolve};
+use super::paths::{MAX_DBF_BYTES, has_extension, read_input, resolve, sidecar};
 
 pub(crate) const MAX_PRG_BYTES: usize = 1024 * 1024;
 const MAX_INVOCATIONS: usize = 64;
@@ -51,8 +51,8 @@ impl FormExecution {
         object_handler: bool,
         receiver: prg::FormObject,
         objects: &mut dyn prg::FormHost,
-    ) -> Result<(), prg::Error> {
-        program.run_in_session(
+    ) -> Result<bool, prg::Error> {
+        program.run_event(
             method,
             event,
             object_handler,
@@ -105,7 +105,15 @@ impl FormExecution {
 }
 
 pub(crate) type PumpForms =
-    Box<dyn FnMut(Vec<PathBuf>, FormExecution) -> Result<prg::ProceduralState, String>>;
+    Box<dyn FnMut(Vec<PathBuf>, FormExecution, bool) -> Result<prg::ProceduralState, String>>;
+
+type ModalLookup = Box<dyn Fn(&Path) -> Result<bool, String>>;
+
+pub(crate) struct ProjectEvents {
+    pub pump: PumpForms,
+    pub clear: Arc<AtomicBool>,
+    pub is_modal: ModalLookup,
+}
 
 pub(crate) fn run(
     root: &Path,
@@ -121,21 +129,24 @@ pub(crate) fn run_with_events(
     directory: &Path,
     path: PathBuf,
     output: &mut dyn Write,
-    events: Option<(PumpForms, Arc<AtomicBool>)>,
+    events: Option<ProjectEvents>,
     data: DataSession,
 ) -> Result<Option<LaunchedForms>, Box<dyn Error>> {
     let mut program = ProjectProgram::new(root, directory);
     program.data = data;
-    if let Some((pump, clear)) = events {
-        program.pump = Some(pump);
-        program.clear = Some(clear);
+    if let Some(events) = events {
+        program.clear = Some(events.clear);
+        program.pump = Some(events.pump);
+        program.is_modal = Some(events.is_modal);
     }
     let procedural = program.run(path, output)?;
     let paths = std::mem::take(&mut program.forms);
-    Ok((!paths.is_empty()).then(|| LaunchedForms {
-        paths,
-        execution: program.form_execution(procedural),
-    }))
+    Ok(
+        (!paths.is_empty() || program.keep_modal_group).then(|| LaunchedForms {
+            paths,
+            execution: program.form_execution(procedural),
+        }),
+    )
 }
 
 const MAX_EVENT_OUTPUT: usize = 64 * 1024;
@@ -175,6 +186,22 @@ impl prg::ProjectHost for CommandTables {
     fn read_table(&mut self, operand: &str) -> Result<Vec<u8>, String> {
         self.0.read_table_from(operand, "")
     }
+
+    fn read_class_library(
+        &mut self,
+        operand: &str,
+        source: &str,
+    ) -> Result<prg::ClassLibrary, String> {
+        self.0.read_class_library(operand, source)
+    }
+
+    fn read_table_asset(
+        &mut self,
+        operand: &str,
+        source: &str,
+    ) -> Result<(String, Vec<u8>), String> {
+        self.0.read_table_asset(operand, source)
+    }
 }
 
 struct ProjectProgram {
@@ -186,8 +213,10 @@ struct ProjectProgram {
     forms: Vec<PathBuf>,
     form_slots: usize,
     pump: Option<PumpForms>,
+    is_modal: Option<ModalLookup>,
     clear: Option<Arc<AtomicBool>>,
     pumped: bool,
+    keep_modal_group: bool,
     interactive: bool,
     data: DataSession,
 }
@@ -203,8 +232,10 @@ impl ProjectProgram {
             forms: Vec::new(),
             form_slots: MAX_ACTIVE_FORMS,
             pump: None,
+            is_modal: None,
             clear: None,
             pumped: false,
+            keep_modal_group: false,
             interactive: false,
             data: DataSession::default(),
         }
@@ -286,7 +317,7 @@ impl ProjectProgram {
         let source_path = self.root.join(source);
         let declaring = source_path
             .parent()
-            .filter(|_| has_extension(source, "prg"));
+            .filter(|_| has_extension(source, "prg") || has_extension(source, "vcx"));
         [
             self.directory.as_path(),
             declaring.unwrap_or(caller),
@@ -295,6 +326,21 @@ impl ProjectProgram {
         .into_iter()
         .find_map(|directory| resolve(&self.root, directory, &file).filter(|path| path.is_file()))
         .ok_or_else(|| format!("Project file {file} was not found inside the selected folder."))
+    }
+
+    fn pump_events(
+        &mut self,
+        state: &mut prg::ProceduralState,
+        modal: bool,
+        line: usize,
+    ) -> Result<(), prg::Error> {
+        let paths = std::mem::take(&mut self.forms);
+        let execution = self.form_execution(state.clone());
+        let pump = self.pump.as_mut().expect("project event callback");
+        self.pumped = true;
+        self.keep_modal_group = modal;
+        *state = pump(paths, execution, modal).map_err(|error| prg::Error::host(line, error))?;
+        Ok(())
     }
 
     fn execute_command(
@@ -342,11 +388,30 @@ impl prg::ProjectHost for ProjectProgram {
         if self.pump.is_none() || self.forms.is_empty() && !self.pumped {
             return self.execute_with_diagnostic(prg::ProjectCommand::ReadEvents, output, line);
         }
-        let paths = std::mem::take(&mut self.forms);
-        let execution = self.form_execution(state.clone());
-        let pump = self.pump.as_mut().expect("project event callback");
-        self.pumped = true;
-        *state = pump(paths, execution).map_err(|error| prg::Error::host(line, error))?;
+        self.pump_events(state, false, line)
+    }
+
+    fn open_form(
+        &mut self,
+        target: &str,
+        state: &mut prg::ProceduralState,
+        _output: &mut dyn Write,
+        line: usize,
+    ) -> Result<(), prg::Error> {
+        let fail = |error| prg::Error::host(line, error);
+        if self.forms.len() >= self.form_slots {
+            return Err(fail("Project supports up to 16 simultaneous forms.".into()));
+        }
+        let path = self.resolve(target, "scx").map_err(fail)?;
+        let modal = self
+            .is_modal
+            .as_ref()
+            .map_or(Ok(false), |lookup| lookup(&path))
+            .map_err(fail)?;
+        self.forms.push(path);
+        if modal {
+            self.pump_events(state, true, line)?;
+        }
         Ok(())
     }
 
@@ -369,8 +434,66 @@ impl prg::ProjectHost for ProjectProgram {
     }
 
     fn read_table_from(&mut self, operand: &str, source: &str) -> Result<Vec<u8>, String> {
-        read_input(&self.resolve_from(operand, "dbf", source)?, MAX_DBF_BYTES)
-            .map_err(|error| error.to_string())
+        self.read_table_asset(operand, source)
+            .map(|(_, bytes)| bytes)
+    }
+
+    fn read_class_library(
+        &mut self,
+        operand: &str,
+        source: &str,
+    ) -> Result<prg::ClassLibrary, String> {
+        const MAX_CLASS_FILE: usize = 32 * 1024 * 1024;
+        let path = match Path::new(operand)
+            .extension()
+            .and_then(|value| value.to_str())
+        {
+            Some(extension) if extension.eq_ignore_ascii_case("vcx") => {
+                self.resolve_from(operand, "vcx", source)?
+            }
+            Some(extension) if extension.eq_ignore_ascii_case("prg") => {
+                self.resolve_from(operand, "prg", source)?
+            }
+            None => self
+                .resolve_from(operand, "prg", source)
+                .or_else(|_| self.resolve_from(operand, "vcx", source))?,
+            _ => return Err("Expected a .prg or .vcx class library.".into()),
+        };
+        let name = path
+            .strip_prefix(&self.root)
+            .map_err(|error| error.to_string())?
+            .to_string_lossy()
+            .into_owned();
+        let read = |path: &Path, limit| read_input(path, limit).map_err(|error| error.to_string());
+        if has_extension(&path, "vcx") {
+            let memo = sidecar(&self.root, &path, "vct")
+                .ok_or("Missing visual class memo file (.vct).")?;
+            Ok(prg::ClassLibrary::Visual {
+                name,
+                table: read(&path, MAX_CLASS_FILE)?,
+                memo: read(&memo, MAX_CLASS_FILE)?,
+            })
+        } else {
+            let bytes = read(&path, MAX_PRG_BYTES)?;
+            let source = decode_source(&bytes).map_err(|error| error.to_string())?;
+            Ok(prg::ClassLibrary::Program(prg::ProjectSource {
+                name,
+                source,
+            }))
+        }
+    }
+
+    fn read_table_asset(
+        &mut self,
+        operand: &str,
+        source: &str,
+    ) -> Result<(String, Vec<u8>), String> {
+        let path = self.resolve_from(operand, "dbf", source)?;
+        let bytes = read_input(&path, MAX_DBF_BYTES).map_err(|error| error.to_string())?;
+        let relative = path
+            .strip_prefix(&self.root)
+            .map_err(|error| error.to_string())?;
+        Ok((relative.to_string_lossy().into_owned(), bytes))
     }
 
     fn execute(

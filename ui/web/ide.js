@@ -53,6 +53,19 @@
   const browseNext = $("browse-next");
   const doWindow = $("do-window");
   const doPicker = $("do-member");
+  const dataSession = $("data-session");
+  const aliasList = $("data-session-aliases");
+  const sessionBrowse = $("data-session-browse");
+  const sessionOpen = $("data-session-open");
+  const sessionCloseArea = $("data-session-close-area");
+  const sessionDeleted = $("data-session-deleted");
+  const sessionRecord = $("data-session-record");
+  const sessionPath = $("data-session-path");
+  const sessionStatus = $("data-session-status");
+  const openTable = $("data-session-open-table");
+  const openTablePath = $("data-session-table");
+  const openTableChoices = $("data-session-tables");
+  const openTableStatus = $("data-session-open-status");
 
   // Visual FoxPro 9 Project Manager hierarchy (FoxPro.h project categories).
   const TREE = [
@@ -253,6 +266,7 @@
       commandPending = false;
       commandInput.removeAttribute("aria-busy");
       updateUI();
+      refreshSession();
     }
   }
 
@@ -498,6 +512,7 @@
       : doc === "code" ? (window.codeEditor.dirty ? "Code Editor · Unsaved" : "Code Editor")
       : doc === "designer" ? (window.formDesigner.dirty ? "Form Designer · Unsaved" : "Form Designer")
       : "Ready";
+    if (dataSession.open) updateSessionDetails();
     window.refreshWorkspaceMenus?.();
     projectState?.postMessage({
       open: project !== null,
@@ -966,6 +981,7 @@
     } finally {
       running = false;
       updateUI();
+      refreshSession();
     }
   }
 
@@ -1060,6 +1076,152 @@
     runMember(chosen);
   });
 
+  // Data Session window ----------------------------------------------------------------
+  // VFP 9 Window → Data Session: aliases of the default session, work-area actions and SET DELETED.
+  let session = { deleted: false, selected: null, areas: [] };
+  let sessionToken = 0;
+  let sessionBusy = false;
+
+  function sessionArea(alias = aliasList.value) {
+    return session.areas.find((area) => area.alias === alias) ?? null;
+  }
+
+  function sessionTable(area) {
+    const path = area?.path?.replaceAll("\\", "/").toLowerCase();
+    if (!path) return null;
+    return entries.find((entry) => {
+      if (!entry.available || entry.view !== "table") return false;
+      const name = memberPath(entry).toLowerCase();
+      return path === name || path.endsWith(`/${name}`);
+    }) ?? null;
+  }
+
+  const logical = (value) => (value ? ".T." : ".F.");
+
+  function updateSessionDetails() {
+    const area = sessionArea();
+    sessionRecord.textContent = area
+      ? `Record: ${area.recno}/${area.reccount} · BOF: ${logical(area.bof)} · EOF: ${logical(area.eof)} · Fields: ${area.fields}${area.deleted ? " · Deleted" : ""}`
+      : session.areas.length ? "" : "No tables are open.";
+    sessionRecord.title = area ? `Work area ${area.area} · ${area.alias}` : "";
+    sessionPath.textContent = area?.path ?? "";
+    sessionPath.title = sessionPath.textContent;
+    const table = sessionTable(area);
+    sessionBrowse.disabled = sessionBusy || !table;
+    sessionBrowse.title = area && !table ? "Add the table to the open project to browse it." : "";
+    sessionCloseArea.disabled = sessionBusy || !area;
+    sessionOpen.disabled = sessionDeleted.disabled = sessionBusy;
+    aliasList.setAttribute("aria-busy", String(sessionBusy));
+  }
+
+  function renderSession(data) {
+    session = data;
+    aliasList.replaceChildren(...data.areas.map((area) => {
+      const option = new Option(area.alias, area.alias);
+      option.title = area.path || area.alias;
+      return option;
+    }));
+    aliasList.value = data.areas.some((area) => area.alias === data.selected) ? data.selected : data.areas[0]?.alias ?? "";
+    sessionDeleted.checked = data.deleted;
+    status(sessionStatus, data.areas.length ? `${data.areas.length} work areas in use.` : "No tables are open.");
+    updateSessionDetails();
+  }
+
+  async function refreshSession() {
+    if (!dataSession.open) return;
+    const token = ++sessionToken;
+    try {
+      const data = await requestJson("/api/data-session");
+      if (token === sessionToken && dataSession.open) renderSession(data);
+    } catch (error) {
+      if (token === sessionToken) status(sessionStatus, error.message, true);
+    }
+  }
+
+  async function sessionAction(action, argument) {
+    if (sessionBusy) return false;
+    sessionBusy = true;
+    updateSessionDetails();
+    const token = ++sessionToken;
+    try {
+      const data = await post("/api/data-session/action", `${action}\n${argument}`);
+      if (token === sessionToken) renderSession(data);
+      return true;
+    } catch (error) {
+      sessionDeleted.checked = session.deleted;
+      status(sessionStatus, error.message, true);
+      if (action === "open") throw error;
+      setStatus(error.message, true);
+      return false;
+    } finally {
+      sessionBusy = false;
+      updateSessionDetails();
+      updateUI();
+    }
+  }
+
+  function showDataSession() {
+    mdi().open(dataSession, false);
+    aliasList.focus({ preventScroll: true });
+    refreshSession();
+  }
+
+  function hideDataSession() {
+    dataSession.close();
+  }
+
+  function toggleDataSession() {
+    if (dataSession.open) hideDataSession();
+    else showDataSession();
+  }
+
+  function browseAlias() {
+    const table = sessionTable(sessionArea());
+    if (table && !sessionBusy) openBrowse(table);
+  }
+
+  function showOpenTable() {
+    const tables = entries.filter((entry) => entry.available && entry.view === "table").map(memberPath);
+    openTableChoices.replaceChildren(...tables.map((path) => new Option(path, path)));
+    openTablePath.value = "";
+    status(openTableStatus, "Enter a .dbf path relative to the workspace.");
+    openTable.showModal();
+    openTablePath.focus();
+  }
+
+  aliasList.addEventListener("change", () => {
+    updateSessionDetails();
+    if (aliasList.value && aliasList.value !== session.selected) sessionAction("select", aliasList.value);
+  });
+  aliasList.addEventListener("dblclick", (event) => {
+    if (event.target.closest("option")) browseAlias();
+  });
+  aliasList.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      browseAlias();
+    }
+  });
+  sessionBrowse.addEventListener("click", browseAlias);
+  sessionOpen.addEventListener("click", showOpenTable);
+  sessionCloseArea.addEventListener("click", () => {
+    if (aliasList.value) sessionAction("close", aliasList.value);
+  });
+  sessionDeleted.addEventListener("change", () => sessionAction("deleted", sessionDeleted.checked ? "on" : "off"));
+  $("data-session-close").addEventListener("click", hideDataSession);
+  $("data-session-open-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const path = openTablePath.value.trim();
+    if (!path || sessionBusy) return;
+    try {
+      await sessionAction("open", path);
+      openTable.close();
+      aliasList.focus();
+    } catch (error) {
+      status(openTableStatus, error.message, true);
+    }
+  });
+
   // Window and document commands -------------------------------------------------------
   function closeWindow(win) {
     switch (win?.id) {
@@ -1067,6 +1229,7 @@
       case "form-designer": window.formDesigner.close(); break;
       case "designer-properties": window.formDesigner.hideProperties(); break;
       case "command-window": hideCommand(); break;
+      case "data-session": hideDataSession(); break;
       case "project-manager": closeProject(); break;
       default: win?.close();
     }
@@ -1089,6 +1252,7 @@
     }
     browseWindow.close();
     hideCommand();
+    hideDataSession();
     closeProject();
     trackingRun++;
     clearFormLinks();
@@ -1139,6 +1303,9 @@
     do: showDo,
     command: showCommand,
     "command-toggle": toggleCommand,
+    "data-session": showDataSession,
+    "data-session-toggle": toggleDataSession,
+    "code-window"() { window.formDesigner.code(); },
     project: showProject,
     modify: () => modifyMember(),
     "modify-form": () => modifyMember(),
@@ -1190,6 +1357,7 @@
         canCreate: canCreate || Boolean(folderPicker),
         desktop: Boolean(windowControl),
         commandOpen: commandWindow.open,
+        dataSessionOpen: dataSession.open,
         propertiesOpen: propertiesWindow.open,
         formControls: Boolean(mdi()?.toolbarVisible("form-controls")),
       };

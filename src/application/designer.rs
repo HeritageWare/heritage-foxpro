@@ -59,6 +59,43 @@ impl Designer {
         changes: &PropertyEdits,
     ) -> Result<(), Box<dyn Error>> {
         let (scx, sct) = forms::update_properties(&self.scx, &self.sct, changes)?;
+        self.publish(root, scx, sct)
+    }
+
+    pub(crate) fn object(&self, row: usize) -> Result<forms::Object, Box<dyn Error>> {
+        self.objects()?
+            .into_iter()
+            .find_map(|(index, object)| (row == index).then_some(object))
+            .ok_or_else(|| "The object is outside the editable form layout.".into())
+    }
+
+    pub(crate) fn method_body(
+        &self,
+        row: usize,
+        method_name: &str,
+    ) -> Result<String, Box<dyn Error>> {
+        let object = self.object(row)?;
+        Ok(forms::stored_methods(&object.methods)?
+            .into_iter()
+            .find(|method| method.name.eq_ignore_ascii_case(method_name))
+            .map_or_else(String::new, |method| method.body.to_owned()))
+    }
+
+    pub(crate) fn save_method(
+        &mut self,
+        root: &Path,
+        row: usize,
+        method_name: &str,
+        body: &str,
+    ) -> Result<(), Box<dyn Error>> {
+        if !self.contains_row(row) {
+            return Err("The object is outside the editable form layout.".into());
+        }
+        let (scx, sct) = forms::update_methods(&self.scx, &self.sct, row, method_name, body)?;
+        self.publish(root, scx, sct)
+    }
+
+    fn publish(&mut self, root: &Path, scx: Vec<u8>, sct: Vec<u8>) -> Result<(), Box<dyn Error>> {
         if scoped_path(&self.path, Some(root))? != self.path
             || scoped_path(&self.memo, Some(root))? != self.memo
         {
@@ -100,7 +137,7 @@ impl Designer {
 }
 
 fn editable_objects(scx: &[u8], sct: &[u8]) -> Result<Vec<(usize, forms::Object)>, Box<dyn Error>> {
-    let mut objects = forms::indexed_objects(scx, sct, false)?;
+    let mut objects = forms::indexed_objects(scx, sct, true)?;
     let is_form = |object: &forms::Object| {
         object.parent.is_empty() && object.base_class.eq_ignore_ascii_case("form")
     };

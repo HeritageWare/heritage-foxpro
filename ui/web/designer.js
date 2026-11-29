@@ -17,12 +17,50 @@
   const cancelEdit = document.getElementById("property-cancel");
   const description = document.getElementById("property-description");
   const status = document.getElementById("designer-status");
+  const methodList = document.getElementById("designer-methods");
   const geometry = ["left", "top", "width", "height"];
   const captionClasses = new Set(["form", "label", "commandbutton", "checkbox"]);
   const windows = () => window.workspaceWindows;
+  // VFP 9 Properties window event and method slots per base class; stored code adds custom methods.
+  const inputSlots = ["Click", "DblClick", "Destroy", "Error", "GotFocus", "Init", "InteractiveChange", "KeyPress",
+    "LostFocus", "ProgrammaticChange", "Refresh", "SetFocus", "Valid", "When"];
+  const methodSlots = {
+    form: ["Activate", "Click", "DblClick", "Deactivate", "Destroy", "Error", "Init", "InteractiveChange", "Load",
+      "QueryUnload", "Refresh", "Release", "Unload"],
+    label: ["Click", "DblClick", "Destroy", "Error", "Init", "Refresh", "RightClick"],
+    commandbutton: ["Click", "Destroy", "Error", "GotFocus", "Init", "LostFocus", "Refresh", "SetFocus", "Valid", "When"],
+    checkbox: inputSlots, combobox: inputSlots, editbox: inputSlots, listbox: inputSlots, optiongroup: inputSlots,
+    spinner: inputSlots, textbox: inputSlots,
+  };
+  const defaultSlots = ["Click", "DblClick", "Destroy", "Error", "Init", "Refresh"];
+  const methodKinds = new Set(["REFRESH", "RELEASE", "SETFOCUS"]);
+  const methodHelp = {
+    ACTIVATE: "Occurs when a form becomes active.",
+    CLICK: "Occurs when the user presses and releases the left mouse button over the object.",
+    DBLCLICK: "Occurs when the user double-clicks the object.",
+    DEACTIVATE: "Occurs when a form is no longer active.",
+    DESTROY: "Occurs when an object is released.",
+    ERROR: "Occurs when an error happens in a method at run time.",
+    GOTFOCUS: "Occurs when an object receives the focus.",
+    INIT: "Occurs when an object is created.",
+    INTERACTIVECHANGE: "Occurs when the user changes the value of a control with the keyboard or the mouse.",
+    KEYPRESS: "Occurs when the user presses and releases a key.",
+    LOAD: "Occurs just before an object is created.",
+    LOSTFOCUS: "Occurs when an object loses the focus.",
+    PROGRAMMATICCHANGE: "Occurs when the value of a control is changed in code.",
+    QUERYUNLOAD: "Occurs before a form is unloaded.",
+    REFRESH: "Repaints a form or control and refreshes any values.",
+    RELEASE: "Releases a form from memory.",
+    RIGHTCLICK: "Occurs when the user presses and releases the right mouse button over the object.",
+    SETFOCUS: "Gives the focus to a control.",
+    UNLOAD: "Occurs after an object is released.",
+    VALID: "Occurs before a control loses the focus.",
+    WHEN: "Occurs before a control receives the focus.",
+  };
   let state;
   let opening = false;
   let current = rows[0];
+  let view = "all";
 
   async function request(path, body) {
     const response = await fetch(path, {
@@ -62,18 +100,167 @@
     for (const row of rows) row.classList.toggle("is-set", inputOf(row).value !== "");
   }
 
-  function showProperties(view) {
+  function showProperties(next) {
+    view = next;
     for (const button of propertyViews) {
       const on = button.dataset.propertyView === view;
       button.setAttribute("aria-selected", String(on));
       button.tabIndex = on ? 0 : -1;
     }
     captionRow.hidden = view === "layout";
-    setCurrent(current);
+    fields.hidden = view === "methods";
+    methodList.hidden = view !== "methods";
+    if (view === "methods") renderMethods();
+    else setCurrent(current);
+    syncEditBar();
   }
 
   for (const button of propertyViews) {
     button.addEventListener("click", () => showProperties(button.dataset.propertyView));
+  }
+
+  // Methods tab -------------------------------------------------------------------
+  function svgIcon(name) {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("class", "vfp-icon");
+    svg.setAttribute("viewBox", "0 0 16 16");
+    svg.setAttribute("aria-hidden", "true");
+    svg.setAttribute("focusable", "false");
+    const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+    use.setAttribute("href", `#icon-${name}`);
+    svg.append(use);
+    return svg;
+  }
+
+  function methodRows(object) {
+    if (!object) return [];
+    const slots = methodSlots[object.class.toLowerCase()] ?? defaultSlots;
+    const stored = new Map((object.methods ?? []).map((name) => [name.toUpperCase(), name]));
+    const names = new Map(slots.map((name) => [name.toUpperCase(), name]));
+    for (const [key, name] of stored) names.set(key, name);
+    return [...names].map(([key, name]) => ({
+      name, stored: stored.has(key), custom: !slots.some((slot) => slot.toUpperCase() === key),
+    })).sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
+  }
+
+  function methodOptions() {
+    return Array.from(methodList.querySelectorAll("[role='option']"));
+  }
+
+  function describeMethod(row) {
+    const [name, help] = description.children;
+    name.textContent = row?.name ?? "";
+    help.textContent = !row ? "" : row.custom ? "User-defined method." : methodHelp[row.name.toUpperCase()] ?? "";
+  }
+
+  function renderMethods() {
+    if (!state?.selected) {
+      methodList.replaceChildren();
+      describeMethod(null);
+      return;
+    }
+    const list = methodRows(state.selected);
+    if (!list.some((row) => row.name.toUpperCase() === state.method?.toUpperCase())) {
+      state.method = (list.find((row) => row.stored) ?? list.find((row) => row.name === "Init") ?? list[0])?.name;
+    }
+    methodList.replaceChildren(...list.map((row, index) => {
+      const option = document.createElement("div");
+      option.id = `designer-method-${index}`;
+      option.setAttribute("role", "option");
+      option.dataset.method = row.name;
+      option.classList.toggle("is-user", row.stored);
+      option.title = row.stored ? `${row.name}: [User Procedure]` : row.name;
+      const name = document.createElement("span");
+      name.className = "prop-name";
+      name.append(svgIcon(row.custom || methodKinds.has(row.name.toUpperCase()) ? "method-box" : "event-bolt"), row.name);
+      const value = document.createElement("span");
+      value.className = "prop-value";
+      value.textContent = row.stored ? "[User Procedure]" : "[Default]";
+      option.append(name, value);
+      return option;
+    }));
+    setMethod(state.method, false);
+  }
+
+  function setMethod(name, scroll = true) {
+    if (!state) return;
+    const options = methodOptions();
+    const option = options.find((item) => item.dataset.method.toUpperCase() === name?.toUpperCase()) ?? options[0];
+    state.method = option?.dataset.method;
+    for (const item of options) item.setAttribute("aria-selected", String(item === option));
+    if (option) methodList.setAttribute("aria-activedescendant", option.id);
+    else methodList.removeAttribute("aria-activedescendant");
+    if (scroll) option?.scrollIntoView({ block: "nearest" });
+    const row = methodRows(state.selected).find((item) => item.name === state.method);
+    describeMethod(row);
+    if (view === "methods") editValue.value = row ? (row.stored ? "[User Procedure]" : "[Default]") : "";
+  }
+
+  function defaultMethod(object) {
+    const list = methodRows(object);
+    const stored = list.find((row) => row.stored);
+    if (stored) return stored.name;
+    const preferred = object === state.objects[0] ? "Init" : "Click";
+    return (list.find((row) => row.name === preferred) ?? list.find((row) => row.name === "Init") ?? list[0])?.name;
+  }
+
+  async function openMethod(name, object = state?.selected) {
+    if (!state || !object || !name || state.busy) return;
+    const owner = state;
+    const formName = owner.member.name.split(/[\\/]/).at(-1).replace(/\.[^.]*$/, "");
+    await window.codeEditor.openMethod(
+      () => request("/api/designer/method/open", `${owner.id}\n${object.row}\n${name}`),
+      {
+        key: { designer: owner.id, row: object.row, name },
+        formName, project: owner.project, member: owner.member, objects: owner.objects, notify: owner.notify,
+        onSaved(result) {
+          const target = owner.objects.find((item) => item.row === result.row);
+          if (target) target.methods = result.methods;
+          if (state !== owner) return;
+          if (view === "methods" && state.selected === target) renderMethods();
+          note(`${result.object}.${result.method} saved.`);
+        },
+      },
+    );
+  }
+
+  function codeWindow() {
+    if (!state || state.busy) return;
+    const object = state.selected ?? state.objects[0];
+    const list = methodRows(object);
+    const chosen = view === "methods" && list.some((row) => row.name === state.method) ? state.method : defaultMethod(object);
+    openMethod(chosen, object);
+  }
+
+  methodList.addEventListener("click", (event) => {
+    const option = event.target.closest("[role='option']");
+    if (option) setMethod(option.dataset.method);
+  });
+  methodList.addEventListener("dblclick", (event) => {
+    const option = event.target.closest("[role='option']");
+    if (option) openMethod(option.dataset.method);
+  });
+  methodList.addEventListener("keydown", (event) => {
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
+    const options = methodOptions();
+    const index = options.findIndex((item) => item.getAttribute("aria-selected") === "true");
+    const step = { ArrowDown: 1, ArrowUp: -1, PageDown: 8, PageUp: -8 }[event.key];
+    let next = null;
+    if (step) next = Math.max(0, Math.min(options.length - 1, index + step));
+    else if (event.key === "Home") next = 0;
+    else if (event.key === "End") next = options.length - 1;
+    else if (event.key === "Enter") {
+      event.preventDefault();
+      if (state?.method) openMethod(state.method);
+      return;
+    } else return;
+    event.preventDefault();
+    if (options[next]) setMethod(options[next].dataset.method);
+  });
+
+  function syncEditBar() {
+    editValue.disabled = view === "methods" || !current || inputOf(current).disabled;
+    acceptEdit.disabled = cancelEdit.disabled = editValue.disabled;
   }
 
   function sync() {
@@ -83,8 +270,7 @@
     for (const input of fields.querySelectorAll("input")) {
       input.disabled = busy || (input.name === "caption" && !captionClasses.has(state?.selected?.class.toLowerCase()));
     }
-    editValue.disabled = !current || inputOf(current).disabled;
-    acceptEdit.disabled = cancelEdit.disabled = editValue.disabled;
+    syncEditBar();
     markSet();
     state?.notify();
   }
@@ -154,7 +340,8 @@
       input.placeholder = "";
     }
     markSet();
-    setCurrent(current);
+    if (view === "methods") renderMethods();
+    else setCurrent(current);
     repaint();
   }
 
@@ -172,6 +359,10 @@
     hitArea.className = "designer-hit-area";
     hitArea.setAttribute("aria-hidden", "true");
     hitArea.addEventListener("pointerdown", (event) => startDrag(event, frame, hitArea));
+    // Double-clicking an object opens its Code window, like the VFP 9 Form Designer.
+    hitArea.addEventListener("dblclick", (event) => {
+      if (event.button === 0) codeWindow();
+    });
     hitArea.addEventListener("wheel", (event) => {
       if (!state?.page) return;
       event.preventDefault();
@@ -328,6 +519,10 @@
 
   function close() {
     if (state?.busy) return;
+    if (state && window.codeEditor.method?.designer === state.id) {
+      window.codeEditor.close();
+      if (window.codeEditor.active) return;
+    }
     if (state?.changes.size && !window.confirm(`Discard changes to ${state.member.name}?`)) return;
     dialog.close();
     propertiesPane.close();
@@ -394,7 +589,7 @@
     }
   });
   window.formDesigner = {
-    show, save, close, discard,
+    show, save, close, discard, code: codeWindow,
     properties() {
       if (!dialog.open) return;
       windows().propertiesHidden = false;
