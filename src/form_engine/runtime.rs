@@ -41,6 +41,7 @@ const MAX_CONTROL_TEXT_BYTES: usize = 64 * 1024;
 const MAX_METHOD_LOOKUP_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TRACE_BYTES: usize = 8 * 1024 * 1024;
 const FORMSET: FormObject = FormObject(Some(usize::MAX));
+const OLE_FONT_HANDLE_BASE: usize = usize::MAX / 2 + 1;
 
 #[derive(Debug)]
 pub enum Action {
@@ -229,6 +230,7 @@ pub struct Session {
     pending_memory: BTreeMap<usize, FormValue>,
     lists: Lists,
     trees: Trees,
+    ole_fonts: BTreeMap<usize, BTreeMap<String, FormValue>>,
     alias: Option<String>,
     clicks: HashMap<usize, Rc<FormMethod>>,
     closed: bool,
@@ -490,6 +492,7 @@ impl Session {
         let focus = self.focus;
         let lists = self.lists.clone();
         let trees = self.trees.clone();
+        let ole_fonts = self.ole_fonts.clone();
         let closed = self.closed;
         self.applying_action = true;
         let result = self.apply_action(action).and_then(|name| {
@@ -528,6 +531,7 @@ impl Session {
             self.focus = focus;
             self.lists = lists;
             self.trees = trees;
+            self.ole_fonts = ole_fonts;
             self.closed = closed;
             self.release_requested = false;
         }
@@ -695,8 +699,9 @@ impl Session {
         let mut opened = Vec::new();
         let result = (|| {
             for (cursor, (_, table)) in cursors.iter().zip(tables) {
-                opened.push(data.bind_for_form_with_memo(
+                opened.push(data.bind_for_form_cursor(
                     &cursor.alias,
+                    &cursor.bytes,
                     table,
                     cursor.path.clone(),
                     cursor.memo.clone(),
@@ -754,6 +759,7 @@ impl Session {
             pending_memory: BTreeMap::new(),
             lists: Lists::new(),
             trees: Trees::new(),
+            ole_fonts: BTreeMap::new(),
             alias,
             clicks: HashMap::new(),
             closed: false,
@@ -1407,10 +1413,16 @@ impl Session {
             .position(|&candidate| candidate == id)
     }
 
+    fn ole_font_owner_index(&self, object: FormObject) -> Option<usize> {
+        self.control_index(FormObject(Some(ole_font_owner(object)?)))
+            .filter(|&index| is_ole_control(&self.controls[index].base_class))
+    }
+
     fn contains(&self, object: FormObject) -> bool {
         object == FormObject::ROOT
             || object == FORMSET && self.formset.is_some()
             || self.control_index(object).is_some()
+            || self.ole_font_owner_index(object).is_some()
     }
 
     fn require_object(&self, object: FormObject) -> Result<(), String> {
@@ -1423,7 +1435,13 @@ impl Session {
         match object {
             FormObject::ROOT => &self.form,
             FORMSET => self.formset.as_ref().expect("live FormSet"),
-            _ => &self.controls[self.control_index(object).expect("live control")],
+            _ => {
+                let index = self
+                    .control_index(object)
+                    .or_else(|| self.ole_font_owner_index(object))
+                    .expect("live control or OLE font owner");
+                &self.controls[index]
+            }
         }
     }
 
@@ -1630,6 +1648,76 @@ impl Session {
         self.set_property(object, "Value", FormValue::Character("".into()))
     }
 
+    #[allow(dead_code, reason = "used by the indexed FormHost integration")]
+    pub(crate) fn list_indexed_property(
+        &self,
+        object: FormObject,
+        name: &str,
+        index: usize,
+    ) -> Result<Option<FormValue>, String> {
+        self.require_object(object)?;
+        let Some(control) = self.control_index(object) else {
+            return Ok(None);
+        };
+        let Some(list) = self.lists.get(&self.controls[control].name) else {
+            return Ok(None);
+        };
+        let row = index.checked_sub(1);
+        Ok(if name.eq_ignore_ascii_case("selected") {
+            Some(FormValue::Logical(row.is_some() && list.selected == row))
+        } else if name.eq_ignore_ascii_case("list") {
+            let item = row
+                .and_then(|row| list.items.get(row))
+                .map_or("", String::as_str);
+            Some(FormValue::Character(item.into()))
+        } else {
+            None
+        })
+    }
+
+    #[allow(dead_code, reason = "used by the indexed FormHost integration")]
+    pub(crate) fn set_list_indexed_property(
+        &mut self,
+        object: FormObject,
+        name: &str,
+        index: usize,
+        value: FormValue,
+    ) -> Result<bool, String> {
+        self.require_object(object)?;
+        let Some(control) = self.control_index(object).filter(|&control| {
+            is_list(&self.controls[control]) && name.eq_ignore_ascii_case("selected")
+        }) else {
+            return Ok(false);
+        };
+        let FormValue::Logical(selected) = value else {
+            return Err("Selected requires a logical value".into());
+        };
+        let Some(row) = index.checked_sub(1) else {
+            return Ok(true);
+        };
+        let list = self.list_mut(object).expect("live list");
+        if selected {
+            if row < list.items.len() {
+                self.select(control, index)?;
+            } else if list.items.is_empty() && index <= MAX_LIST_ITEMS {
+                list.pending = Some(index);
+            }
+        } else {
+            let clear_selection = list.selected == Some(row);
+            if clear_selection && !self.field_bound(control) {
+                self.set_property(object, "Value", FormValue::Character("".into()))?;
+            }
+            let list = self.list_mut(object).expect("live list");
+            if clear_selection {
+                list.selected = None;
+            }
+            if list.pending == Some(index) {
+                list.pending = None;
+            }
+        }
+        Ok(true)
+    }
+
     fn add_item(&mut self, object: FormObject, value: &str) -> Result<(), String> {
         let index = self
             .control_index(object)
@@ -1814,7 +1902,7 @@ impl Session {
         {
             return Err(format!("duplicate object member {name}"));
         }
-        let nested = parent != FormObject::ROOT;
+        let nested = !matches!(parent, FormObject::ROOT | FORMSET);
         let parent = self.object(parent).clone();
         let controls = self
             .classes
@@ -1832,6 +1920,7 @@ impl Session {
         let end = self
             .next_control_id
             .checked_add(controls.len())
+            .filter(|&end| end < OLE_FONT_HANDLE_BASE)
             .ok_or("form object handle limit exceeded")?;
         let ids = self.next_control_id..end;
         let mut bindings = self.bindings.clone();
@@ -1880,6 +1969,7 @@ impl Session {
         self.memory_reads = memory_reads(&bindings)?;
         self.bindings = bindings;
         self.pending_memory.retain(|id, _| !removed.contains(id));
+        self.ole_fonts.retain(|id, _| !removed.contains(id));
         self.record_tree_edit();
         let mut ids = self.control_ids.iter();
         self.controls.retain(|control| {
@@ -2215,8 +2305,10 @@ fn container_class(class: &str) -> bool {
     matches!(
         class.to_ascii_lowercase().as_str(),
         "form"
+            | "formset"
             | "container"
             | "control"
+            | "toolbar"
             | "pageframe"
             | "page"
             | "grid"
@@ -2295,6 +2387,22 @@ fn default_value(value: PropertyDefault) -> FormValue {
     }
 }
 
+fn ole_font_owner(object: FormObject) -> Option<usize> {
+    let id = object.0?;
+    (OLE_FONT_HANDLE_BASE..usize::MAX)
+        .contains(&id)
+        .then(|| usize::MAX - 1 - id)
+}
+
+fn ole_font_default(name: &str) -> Result<FormValue, String> {
+    Ok(match name {
+        "name" => FormValue::Character("MS Sans Serif".into()),
+        "size" => FormValue::Number(9.0),
+        "bold" | "italic" | "underline" | "strikethrough" => FormValue::Logical(false),
+        _ => return Err(format!("unknown OLE font property {name}")),
+    })
+}
+
 fn form_integer(value: &FormValue) -> Option<i32> {
     let FormValue::Number(number) = value else {
         return None;
@@ -2318,6 +2426,25 @@ impl FormHost for Session {
         self.source_path_str()
     }
 
+    fn indexed_property(
+        &self,
+        object: FormObject,
+        name: &str,
+        index: usize,
+    ) -> Result<Option<FormValue>, String> {
+        self.list_indexed_property(object, name, index)
+    }
+
+    fn set_indexed_property(
+        &mut self,
+        object: FormObject,
+        name: &str,
+        index: usize,
+        value: FormValue,
+    ) -> Result<bool, String> {
+        self.set_list_indexed_property(object, name, index, value)
+    }
+
     fn identity(&self) -> &Arc<()> {
         &self.identity
     }
@@ -2325,12 +2452,17 @@ impl FormHost for Session {
     fn parent(&self, object: FormObject) -> Option<FormObject> {
         if object == FormObject::ROOT {
             self.formset.as_ref().map(|_| FORMSET)
+        } else if let Some(index) = self.ole_font_owner_index(object) {
+            Some(self.receiver(Some(index)))
         } else {
             self.parent_of_index(self.control_index(object)?)
         }
     }
 
     fn child(&self, object: FormObject, name: &str) -> Option<FormObject> {
+        if ole_font_owner(object).is_some() {
+            return None;
+        }
         let name = name.to_ascii_lowercase();
         if let Some((collection, index)) = ChildCollection::indexed(&name) {
             let index = index.parse::<usize>().ok()?.checked_sub(1)?;
@@ -2356,10 +2488,15 @@ impl FormHost for Session {
             }
         }
         let target = self.object(object);
-        if is_ole_control(&target.base_class)
-            && matches!(name.as_str(), "listimages" | "nodes" | "object")
-        {
-            return Some(object);
+        if is_ole_control(&target.base_class) {
+            match name.as_str() {
+                "font" => {
+                    let owner = object.0?;
+                    return Some(FormObject(Some(usize::MAX - 1 - owner)));
+                }
+                "listimages" | "nodes" | "object" => return Some(object),
+                _ => {}
+            }
         }
         let (collection, index) = if let Some(index) = name.strip_prefix("page") {
             (ChildCollection::Pages, index)
@@ -2383,6 +2520,14 @@ impl FormHost for Session {
                 .ok_or_else(|| "missing memory binding value".into());
         }
         let name = name.to_ascii_lowercase();
+        if let Some(owner) = ole_font_owner(receiver) {
+            return self
+                .ole_fonts
+                .get(&owner)
+                .and_then(|font| font.get(&name))
+                .cloned()
+                .map_or_else(|| ole_font_default(&name), Ok);
+        }
         let object = self.object(receiver);
         if name == "hwnd"
             && let Some(value) = runtime_default(&object.base_class, &name)
@@ -2463,6 +2608,9 @@ impl FormHost for Session {
 
     fn typed_property(&self, object: FormObject, name: &str) -> Result<FormProperty, String> {
         self.require_object(object)?;
+        if ole_font_owner(object).is_some() {
+            return self.property(object, name).map(FormProperty::Scalar);
+        }
         let target = self.object(object);
         if name.eq_ignore_ascii_case("value")
             && is_text_editor(&target.base_class)
@@ -2484,6 +2632,14 @@ impl FormHost for Session {
     ) -> Result<(), String> {
         self.require_object(object)?;
         let mut name = name.to_ascii_lowercase();
+        if let Some(owner) = ole_font_owner(object) {
+            let default = ole_font_default(&name)?;
+            if std::mem::discriminant(&value) != std::mem::discriminant(&default) {
+                return Err(format!("invalid value type for OLE font property {name}"));
+            }
+            self.ole_fonts.entry(owner).or_default().insert(name, value);
+            return Ok(());
+        }
         if name == "hwnd" && runtime_default(&self.object(object).base_class, &name).is_some() {
             return Err("hWnd is read-only".into());
         }
@@ -2547,6 +2703,12 @@ impl FormHost for Session {
             "listindex" if is_list(target) => return self.set_list_index(object, value),
             "enabled" | "visible" if !matches!(value, FormValue::Logical(_)) => {
                 return Err(format!("{name} requires a logical value"));
+            }
+            "windowstate"
+                if target.base_class.eq_ignore_ascii_case("form")
+                    && !matches!(form_integer(&value), Some(0..=2)) =>
+            {
+                return Err("WindowState requires an integer between 0 and 2".into());
             }
             "value" if index.is_some_and(|index| self.field_bound(index)) => {
                 return Err("cannot write a read-only ControlSource".into());
@@ -2626,6 +2788,9 @@ impl FormHost for Session {
 
     fn method(&mut self, object: FormObject, name: &str) -> Result<Option<FormMethod>, String> {
         self.require_object(object)?;
+        if ole_font_owner(object).is_some() {
+            return Ok(None);
+        }
         let bytes = self
             .event_paths(object, name)
             .into_iter()
@@ -2646,7 +2811,11 @@ impl FormHost for Session {
         args: &[FormValue],
     ) -> Result<bool, String> {
         self.require_object(object)?;
-        let ole = is_ole_control(&self.object(object).base_class);
+        if ole_font_owner(object).is_some() {
+            return Ok(false);
+        }
+        let base_class = &self.object(object).base_class;
+        let ole = is_ole_control(base_class);
         let name = name.to_ascii_uppercase();
         match (name.as_str(), args) {
             ("ADDITEM", [FormValue::Character(value)]) if !ole => self.add_item(object, value)?,
@@ -2678,10 +2847,9 @@ impl FormHost for Session {
             ) => {
                 self.set_all(object, property, value, class)?;
             }
-            ("REFRESH" | "REQUERY", []) => {
-                if name == "REQUERY"
-                    && let Some(list) = self.list_mut(object)
-                {
+            ("REFRESH", _) => self.refresh()?,
+            ("REQUERY", []) => {
+                if let Some(list) = self.list_mut(object) {
                     list.cleared = false;
                 }
                 self.refresh()?;
@@ -2720,6 +2888,8 @@ impl FormHost for Session {
             }
             // Rendering reads the live form state on each response.
             ("DRAW", []) if object == FormObject::ROOT => {}
+            ("LINE" | "CIRCLE" | "PSET" | "PRINT", _)
+                if base_class.eq_ignore_ascii_case("form") => {}
             ("ADDPROPERTY", [FormValue::Character(property)]) => {
                 self.add_property(object, property, FormValue::Logical(false))?;
             }
@@ -3177,6 +3347,108 @@ mod tests {
     }
 
     #[test]
+    fn indexed_list_properties_use_one_based_items_and_sync_selection() {
+        let mut session = open(
+            object("Demo", "form", "", &[]),
+            vec![
+                object("Choices", "listbox", "Demo", &[]),
+                object("Options", "combobox", "Demo", &[]),
+            ],
+        );
+        let root = FormObject::ROOT;
+        for name in ["Choices", "Options"] {
+            let list = session.child(root, name).unwrap();
+            assert!(
+                session
+                    .set_list_indexed_property(list, "Selected", 1, FormValue::Logical(true))
+                    .unwrap()
+            );
+            assert!(matches!(
+                session.list_indexed_property(list, "Selected", 1),
+                Ok(Some(FormValue::Logical(false)))
+            ));
+            session.add_item(list, "First").unwrap();
+            session.add_item(list, "Second").unwrap();
+            assert!(matches!(
+                session.list_indexed_property(list, "Selected", 1),
+                Ok(Some(FormValue::Logical(true)))
+            ));
+            assert!(
+                session
+                    .set_list_indexed_property(list, "Selected", 2, FormValue::Logical(true))
+                    .unwrap()
+            );
+            assert!(matches!(
+                session.list_indexed_property(list, "Selected", 1),
+                Ok(Some(FormValue::Logical(false)))
+            ));
+            assert!(matches!(
+                session.list_indexed_property(list, "Selected", 2),
+                Ok(Some(FormValue::Logical(true)))
+            ));
+            assert!(matches!(
+                session.property(list, "Value"),
+                Ok(FormValue::Character(value)) if &*value == "Second"
+            ));
+            for (index, expected) in [(0, ""), (1, "First"), (2, "Second"), (3, "")] {
+                assert!(matches!(
+                    session.list_indexed_property(list, "List", index),
+                    Ok(Some(FormValue::Character(item))) if &*item == expected
+                ));
+            }
+            assert!(
+                session
+                    .set_list_indexed_property(list, "Selected", 2, FormValue::Logical(false))
+                    .unwrap()
+            );
+            assert!(matches!(
+                session.property(list, "ListIndex"),
+                Ok(FormValue::Number(0.0))
+            ));
+        }
+        assert!(matches!(
+            session.list_indexed_property(root, "Selected", 1),
+            Ok(None)
+        ));
+    }
+
+    #[test]
+    fn form_graphics_methods_run_headlessly_and_windowstate_is_writable() {
+        let mut session = open(
+            object(
+                "Demo",
+                "form",
+                "",
+                &[(
+                    "Init",
+                    "THIS.Line(1, 2, 3, 4)\n\
+                     THIS.Circle(10, 15, 5)\n\
+                     THIS.frmfd.PSet(20, 30)\n\
+                     THIS.frmfd.Print('Hello', 'world')\n\
+                     THIS.frmfd.WindowState = 2",
+                )],
+            ),
+            vec![object("frmfd", "form", "Demo", &[])],
+        );
+        let root = FormObject::ROOT;
+        let child = session.child(root, "frmfd").unwrap();
+        assert!(session.output().is_empty());
+        assert!(matches!(
+            session.property(root, "WindowState"),
+            Ok(FormValue::Number(0.0))
+        ));
+        assert!(matches!(
+            session.property(child, "WindowState"),
+            Ok(FormValue::Number(2.0))
+        ));
+        assert!(
+            session
+                .set_property(child, "WindowState", FormValue::Number(1.5))
+                .is_err()
+        );
+    }
+
+    #[test]
     fn textbox_saved_dates_reach_dtoc_as_typed_values() {
         let form = object("Demo", "form", "", &[]);
         let init = [("Init", "? '[' + DTOC(THIS.Value) + ']'")];
@@ -3556,6 +3828,74 @@ mod tests {
         );
         assert!(session.native_method(images, "ForeignMethod", &[]).unwrap());
         assert!(!session.native_method(page, "ForeignMethod", &[]).unwrap());
+    }
+
+    #[test]
+    fn ole_font_has_independent_properties_and_rolls_back_failed_edits() {
+        let mut session = open(
+            object(
+                "Demo",
+                "form",
+                "",
+                &[(
+                    "Init",
+                    "? THIS.oleRTF.Font.Name, ALLTRIM(STR(THIS.oleRTF.Font.Size))\n\
+                     THIS.oleRTF.Font.Name = 'Tahoma'\n\
+                     THIS.oleRTF.Font.Size = 12.5\n\
+                     THIS.oleRTF.Font.Bold = .T.",
+                )],
+            ),
+            vec![
+                object("oleRTF", "olecontrol", "Demo", &[]),
+                object("Other", "olecontrol", "Demo", &[]),
+                object(
+                    "Fail",
+                    "commandbutton",
+                    "Demo",
+                    &[("Click", "THISFORM.oleRTF.Font.Name = 'Arial'\nERROR 12")],
+                ),
+            ],
+        );
+        assert_eq!(session.output(), "\r\nMS Sans Serif 9");
+        let root = FormObject::ROOT;
+        let rtf = session.child(root, "oleRTF").unwrap();
+        let font = session.child(rtf, "Font").unwrap();
+        assert_ne!(font, rtf);
+        assert_eq!(session.parent(font), Some(rtf));
+        assert_eq!(session.child(font, "Font"), None);
+        assert!(
+            matches!(session.property(rtf, "Name"), Ok(FormValue::Character(name)) if &*name == "oleRTF")
+        );
+        assert!(
+            matches!(session.property(font, "Name"), Ok(FormValue::Character(name)) if &*name == "Tahoma")
+        );
+        assert!(matches!(
+            session.property(font, "Size"),
+            Ok(FormValue::Number(12.5))
+        ));
+        assert!(matches!(
+            session.property(font, "Bold"),
+            Ok(FormValue::Logical(true))
+        ));
+        for name in ["Italic", "Underline", "Strikethrough"] {
+            assert!(matches!(
+                session.property(font, name),
+                Ok(FormValue::Logical(false))
+            ));
+        }
+        let other = session.child(root, "Other").unwrap();
+        let other_font = session.child(other, "Font").unwrap();
+        assert!(matches!(
+            session.property(other_font, "Size"),
+            Ok(FormValue::Number(9.0))
+        ));
+        assert!(session.apply(&Action::Click("Fail".into())).is_err());
+        assert!(
+            matches!(session.property(font, "Name"), Ok(FormValue::Character(name)) if &*name == "Tahoma")
+        );
+        session.remove_object(root, "oleRTF").unwrap();
+        assert_eq!(session.parent(font), None);
+        assert!(session.property(font, "Name").is_err());
     }
 
     #[test]

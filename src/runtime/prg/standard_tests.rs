@@ -1073,6 +1073,135 @@ fn vfp9_compiled_form_receivers_resolve_collections_and_formset_members() {
 }
 
 #[test]
+fn vfp9_form_host_indexed_properties_support_both_subscript_forms() {
+    use std::sync::Arc;
+
+    use super::{FormHost, FormMethod, FormMethodSession, FormObject, FormValue, ProceduralState};
+
+    #[derive(Default)]
+    struct ListBox {
+        identity: Arc<()>,
+        selected: [bool; 2],
+    }
+
+    impl FormHost for ListBox {
+        fn identity(&self) -> &Arc<()> {
+            &self.identity
+        }
+
+        fn parent(&self, _: FormObject) -> Option<FormObject> {
+            None
+        }
+
+        fn child(&self, _: FormObject, _: &str) -> Option<FormObject> {
+            None
+        }
+
+        fn property(&self, _: FormObject, name: &str) -> Result<FormValue, String> {
+            Err(format!("unknown property {name}"))
+        }
+
+        fn set_property(&mut self, _: FormObject, name: &str, _: FormValue) -> Result<(), String> {
+            Err(format!("unknown property {name}"))
+        }
+
+        fn indexed_property(
+            &self,
+            _: FormObject,
+            name: &str,
+            index: usize,
+        ) -> Result<Option<FormValue>, String> {
+            match name {
+                "SELECTED" => self
+                    .selected
+                    .get(index - 1)
+                    .copied()
+                    .map(FormValue::Logical),
+                "LIST" => ["first", "second"]
+                    .get(index - 1)
+                    .map(|text| FormValue::Character((*text).into())),
+                _ => return Ok(None),
+            }
+            .map(Some)
+            .ok_or_else(|| "list index out of range".into())
+        }
+
+        fn set_indexed_property(
+            &mut self,
+            _: FormObject,
+            name: &str,
+            index: usize,
+            value: FormValue,
+        ) -> Result<bool, String> {
+            if name != "SELECTED" {
+                return Ok(false);
+            }
+            let FormValue::Logical(selected) = value else {
+                return Err("selection must be logical".into());
+            };
+            *self
+                .selected
+                .get_mut(index - 1)
+                .ok_or("list index out of range")? = selected;
+            Ok(true)
+        }
+
+        fn method(&mut self, _: FormObject, _: &str) -> Result<Option<FormMethod>, String> {
+            Ok(None)
+        }
+
+        fn native_method(
+            &mut self,
+            _: FormObject,
+            _: &str,
+            _: &[FormValue],
+        ) -> Result<bool, String> {
+            Ok(false)
+        }
+
+        fn released(&self) -> bool {
+            false
+        }
+    }
+
+    let method = FormMethod::compile(
+        r#"
+        THIS.Selected(1) = .T.
+        THIS.Selected[2] = .T.
+        ? THIS.Selected[1], THIS.Selected(2), THIS.List(1), THIS.List[2]
+        TRY
+            THIS.Selected[0] = .F.
+        CATCH TO failure
+            ? failure.ErrorNo
+        ENDTRY
+        DIMENSION THIS.Selected[1]
+        THIS.Selected(1) = "local"
+        ? THIS.Selected(1)
+        "#
+        .into(),
+    )
+    .unwrap();
+    let mut form = ListBox::default();
+    let mut bytes = Vec::new();
+    method
+        .run_in_session(
+            "Init",
+            None,
+            false,
+            FormObject::ROOT,
+            FormMethodSession {
+                procedural: &mut ProceduralState::default(),
+                host: None,
+                output: &mut bytes,
+                objects: &mut form,
+            },
+        )
+        .unwrap();
+    assert_eq!(bytes, b"\r\n.T. .T. first second\r\n1234\r\nlocal");
+    assert_eq!(form.selected, [true, true]);
+}
+
+#[test]
 fn vfp9_omitted_call_arguments_and_headless_builtins() {
     assert_eq!(
         output(

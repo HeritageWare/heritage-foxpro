@@ -348,16 +348,21 @@ impl Runtime<'_, '_, '_> {
             let value = self
                 .execution_stack
                 .get(index)
-                .map(|(name, source)| if path { source } else { name })
-                .cloned()
+                .map(|(name, frame)| {
+                    if path {
+                        self.form_procedure_path(name, frame)
+                            .unwrap_or_else(|| Arc::clone(&frame.name))
+                    } else {
+                        Arc::clone(name)
+                    }
+                })
                 .unwrap_or_default();
             return Value::Character(value);
         }
         let error = self.handlers.active.as_ref();
         let current = if path {
-            error
-                .and_then(Error::program)
-                .map(Arc::from)
+            self.form_procedure_path(&self.procedure, &self.program)
+                .or_else(|| error.and_then(Error::program).map(Arc::from))
                 .unwrap_or_else(|| Arc::clone(&self.program.name))
         } else {
             error.and_then(|error| error.context.as_ref()).map_or_else(

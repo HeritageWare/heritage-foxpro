@@ -341,6 +341,31 @@ impl DataSession {
         })
     }
 
+    /// Open a form binding backed by an in-memory editable cursor image.
+    /// Edits stay in memory and never mutate host files on disk.
+    pub fn bind_for_form_cursor(
+        &self,
+        alias: &str,
+        bytes: &[u8],
+        table: Table<'_>,
+        path: Option<String>,
+        memo: Option<Arc<[u8]>>,
+    ) -> Result<FormBinding, String> {
+        let binding = self.bind_for_form_with_memo(alias, table, path, memo.clone())?;
+        if binding.opened.is_some()
+            && let Some(area) = self.lock().areas.get_mut(&binding.area)
+        {
+            area.disk = Some(DiskTable {
+                path: std::path::PathBuf::new(),
+                bytes: Arc::from(bytes),
+                memo,
+                memo_path: std::path::PathBuf::new(),
+                writable: true,
+            });
+        }
+        Ok(binding)
+    }
+
     pub fn cancel_form_binding(&self, binding: FormBinding) {
         let mut data = self.lock();
         if let Some(opened) = binding.opened

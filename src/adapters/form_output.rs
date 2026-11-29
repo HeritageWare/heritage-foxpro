@@ -719,7 +719,10 @@ impl<'a> Control<'a> {
                 BaseControlClass::Shape => "shape",
                 BaseControlClass::Line => "line",
                 BaseControlClass::Timer => "timer",
-                BaseControlClass::Form | BaseControlClass::FormSet => return None,
+                BaseControlClass::Form
+                | BaseControlClass::FormSet
+                | BaseControlClass::Toolbar
+                | BaseControlClass::Separator => return None,
             }
         };
         let default_caption = if class == "optionbutton" {

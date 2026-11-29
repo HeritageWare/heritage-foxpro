@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::forms::{self, Object};
 
-use super::form_method::{FormMembers, FormReference};
+use super::form_method::{FormMembers, FormReference, FormValue};
 use super::stdlib::oop_events::{
     DynamicObject, GetKeyResult, IndexOrKey, KeySort, MemberKind, OopError, PemStatus,
     PropertyValue, VfpCollection, VfpException, VfpValue,
@@ -244,6 +244,7 @@ impl Objects {
                 ("WIDTH".into(), Value::Number(1280.0)),
                 ("HEIGHT".into(), Value::Number(800.0)),
                 ("BACKCOLOR".into(), Value::Number(16_777_215.0)),
+                ("SCALEMODE".into(), Value::Number(3.0)),
                 ("VISIBLE".into(), Value::Logical(true)),
                 ("FONTNAME".into(), Value::Character("Arial".into())),
                 ("FONTSIZE".into(), Value::Number(8.0)),
@@ -640,9 +641,17 @@ impl Runtime<'_, '_, '_> {
             ) {
                 return Ok(Value::Null);
             }
-            if let Value::Object(parent) = parent {
-                self.objects
-                    .set(parent, name, Value::Object(object), line)?;
+            match parent {
+                Value::Object(parent) => {
+                    self.objects
+                        .set(parent, name, Value::Object(object), line)?
+                }
+                Value::FormObject(parent, identity) => {
+                    self.objects
+                        .form_members_mut(FormReference(parent, identity), line)?
+                        .add_child(name, object, line)?;
+                }
+                _ => {}
             }
             Ok(Value::Object(object))
         })();
@@ -652,6 +661,39 @@ impl Runtime<'_, '_, '_> {
             }
         }
         result
+    }
+
+    pub(super) fn add_prg_form_child(
+        &mut self,
+        parent: FormReference,
+        args: &[FormValue],
+        line: usize,
+    ) -> Result<Option<Value>, Error> {
+        let [FormValue::Character(name), FormValue::Character(class)] = args else {
+            return Ok(None);
+        };
+        let class = class.to_ascii_uppercase();
+        let source = Arc::clone(&self.program.name);
+        let Some(definition) = self.class_definition(&class, &source, false) else {
+            return Ok(None);
+        };
+        let name = name.to_ascii_uppercase();
+        self.objects
+            .form_members_mut(parent.clone(), line)?
+            .check_new_child(&name, line)?;
+        self.construct_object(
+            ObjectSetup {
+                class_name: &class,
+                name: &name,
+                definition: Some(definition),
+                source: &source,
+                external: false,
+                parent: Value::FormObject(parent.0, parent.1),
+            },
+            Vec::new(),
+            line,
+        )
+        .map(Some)
     }
 
     fn class_operand(&mut self, expr: &Expr, operand: &str) -> Result<Arc<str>, Error> {
@@ -717,15 +759,8 @@ impl Runtime<'_, '_, '_> {
         Ok(name)
     }
 
-    fn resolve_class(
-        &mut self,
-        name: &str,
-        source: &str,
-        external: bool,
-        depth: usize,
-        line: usize,
-    ) -> Result<Option<Arc<Resolved>>, Error> {
-        let definition = self.objects.find(source, name, !external).or_else(|| {
+    fn class_definition(&self, name: &str, source: &str, external: bool) -> Option<Definition> {
+        self.objects.find(source, name, !external).or_else(|| {
             if external {
                 return None;
             }
@@ -742,8 +777,18 @@ impl Runtime<'_, '_, '_> {
                         .map(|(_, frame)| &frame.name),
                 )
                 .find_map(|source| self.objects.find(source, name, false))
-        });
-        if let Some(definition) = definition {
+        })
+    }
+
+    fn resolve_class(
+        &mut self,
+        name: &str,
+        source: &str,
+        external: bool,
+        depth: usize,
+        line: usize,
+    ) -> Result<Option<Arc<Resolved>>, Error> {
+        if let Some(definition) = self.class_definition(name, source, external) {
             return self.resolve_definition(definition, depth, line).map(Some);
         }
         if !external && native_class(name) {
@@ -1166,6 +1211,15 @@ impl Runtime<'_, '_, '_> {
                 self.objects
                     .set(receiver, "VISIBLE", Value::Logical(false), line)?;
             }
+            ("DOCK", [Value::Number(_), ..]) => {
+                self.objects
+                    .set(receiver, "DOCKED", Value::Logical(true), line)?;
+            }
+            ("UNDOCK", []) => {
+                self.objects
+                    .set(receiver, "DOCKED", Value::Logical(false), line)?;
+            }
+            ("ADDITEM" | "CLEAR" | "REMOVEITEM" | "REQUERY", _) => {}
             (
                 "REFRESH" | "SETFOCUS" | "ACTIVATE" | "DEACTIVATE" | "LOAD" | "UNLOAD" | "DESTROY",
                 [],
@@ -1249,7 +1303,35 @@ impl Runtime<'_, '_, '_> {
 }
 
 fn form_class(name: &str) -> bool {
-    matches!(name, "FORM" | "FORMSET")
+    matches!(
+        name,
+        "FORM"
+            | "FORMSET"
+            | "TOOLBAR"
+            | "CONTAINER"
+            | "CONTROL"
+            | "COMBOBOX"
+            | "LISTBOX"
+            | "TEXTBOX"
+            | "EDITBOX"
+            | "COMMANDBUTTON"
+            | "CHECKBOX"
+            | "OPTIONGROUP"
+            | "OPTIONBUTTON"
+            | "COMMANDGROUP"
+            | "SPINNER"
+            | "LABEL"
+            | "PAGEFRAME"
+            | "PAGE"
+            | "GRID"
+            | "COLUMN"
+            | "HEADER"
+            | "IMAGE"
+            | "SHAPE"
+            | "LINE"
+            | "TIMER"
+            | "SEPARATOR"
+    )
 }
 
 fn collection_selector(value: &Value) -> Result<IndexOrKey<'_>, OopError> {
@@ -1366,6 +1448,7 @@ fn native_class(name: &str) -> bool {
             | "TIMER"
             | "TOOLBAR"
             | "SEPARATOR"
+            | "SPINNER"
             | "HYPERLINK"
             | "FORMSET"
             | "OLECONTROL"

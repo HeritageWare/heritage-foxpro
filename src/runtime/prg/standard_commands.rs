@@ -162,6 +162,25 @@ impl Runtime<'_, '_, '_> {
                     .extra_settings
                     .insert(setting.clone(), value.clone());
             }
+            StandardCommand::SetPoint(expression) => {
+                let point = if let Some(expression) = expression {
+                    let Value::Character(value) = self.eval(expression)? else {
+                        return Err(Error::new(line, "SET POINT requires character data"));
+                    };
+                    let mut chars = value.chars();
+                    let point = chars.next().unwrap_or('.');
+                    if chars.next().is_some() {
+                        return Err(Error::new(line, "expected exactly one character"));
+                    }
+                    point
+                } else {
+                    '.'
+                };
+                self.standard
+                    .settings
+                    .apply(commands::SetAction::Point(point))
+                    .map_err(error)?;
+            }
             StandardCommand::SetDirectory {
                 path,
                 expression,
@@ -179,7 +198,11 @@ impl Runtime<'_, '_, '_> {
                         additive: *additive,
                     }
                 } else {
-                    commands::SetAction::DefaultDirectory(value.to_string())
+                    commands::SetAction::DefaultDirectory(
+                        super::windows_drive_tail(&value)
+                            .unwrap_or(&value)
+                            .to_owned(),
+                    )
                 };
                 self.standard.settings.apply(action).map_err(error)?;
             }
@@ -217,6 +240,13 @@ impl Runtime<'_, '_, '_> {
                     return Err(Error::new(line, "DLL declaration limit exceeded"));
                 }
                 stubs.insert(name.clone());
+            }
+            StandardCommand::Set(commands::SetAction::DefaultDirectory(value)) => {
+                let directory = super::windows_drive_tail(value).unwrap_or(value).to_owned();
+                self.standard
+                    .settings
+                    .apply(commands::SetAction::DefaultDirectory(directory))
+                    .map_err(error)?;
             }
             StandardCommand::Set(action) => {
                 self.standard

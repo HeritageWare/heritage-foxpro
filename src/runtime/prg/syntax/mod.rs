@@ -409,6 +409,7 @@ pub(super) enum StandardCommand {
     },
     ModifyDatabase(Option<Expr>),
     SetText(String, String),
+    SetPoint(Option<Expr>),
     SetDirectory {
         path: bool,
         expression: Expr,

@@ -3893,6 +3893,132 @@ ENDPROC"#,
 }
 
 #[test]
+fn form_methods_use_windows_paths_and_resolve_formset_memory_references() {
+    let script = Fixture::new(
+        "entry.prg",
+        br#"DO FORM Forms/dialog.scx
+READ EVENTS"#,
+    );
+    let root = script.0.parent().unwrap();
+    fs::create_dir(root.join("Forms")).unwrap();
+    fs::write(root.join("Forms/marker.txt"), "scoped").unwrap();
+    let (table, memo) = object_pair_with_methods(&[
+        [
+            "formset",
+            "",
+            "formset",
+            "DialogSet",
+            "",
+            "nFormX = 12",
+            r#"PROCEDURE Load
+                cProcedure = SYS(16)
+                nStart = AT(":", cProcedure) - 1
+                nLength = RAT("\", cProcedure) - nStart
+                SET DEFAULT TO (SUBSTR(cProcedure, nStart, nLength))
+                ? cProcedure, SYS(16, 1) == cProcedure, FILETOSTR("marker.txt")
+                SET DEFAULT TO ("z:/Forms")
+                ? FILE("marker.txt")
+            ENDPROC"#,
+        ],
+        [
+            "form",
+            "",
+            "form",
+            "Dialog",
+            "DialogSet",
+            "Caption = 'Dialog'",
+            r#"PROCEDURE Init
+                m.THISFORMSET.nFormX = m.THISFORMSET.nFormX + 1
+                ? m.THIS.Name, m.THISFORM.Name, m.THISFORMSET.nFormX
+                ? _SCREEN.BackColor, _SCREEN.ScaleMode
+                _SCREEN.BackColor = RGB(1, 2, 3)
+                _SCREEN.ScaleMode = 0
+                ? _SCREEN.BackColor, _SCREEN.ScaleMode
+                cPoint = ","
+                SET POINT TO cPoint
+                ? SET("POINT"), 2.5
+                SET POINT TO "."
+                ? SET("POINT")
+                SET POINT TO cPoint
+                SET POINT TO
+                ? SET("POINT")
+                WAIT WINDOW "ready" NOWAIT NOCLEAR
+                WAIT WINDOW "continued" NOCLEAR
+                CREATE CURSOR scratch (quantity I)
+                INSERT INTO scratch VALUES (2)
+                REPLACE quantity WITH 3
+                ? scratch.quantity
+            ENDPROC"#,
+        ],
+    ]);
+    fs::write(root.join("Forms/dialog.scx"), table).unwrap();
+    fs::write(root.join("Forms/dialog.sct"), memo).unwrap();
+    let result = script.invoke(&["run"], &["--data-dir", root.to_str().unwrap()]);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        String::from_utf8(result.stdout).unwrap(),
+        "\r\nPROCEDURE LOAD C:\\Forms\\dialog.scx .T. scoped\r\n.T.\r\nDialog Dialog 13\r\n16777215 3\r\n197121 0\r\n, 2,5\r\n.\r\n.\r\nready\r\ncontinued\r\n3"
+    );
+
+    fs::write(
+        &script.0,
+        br#"SET DEFAULT TO ("C:\..")
+? FILETOSTR("marker.txt")"#,
+    )
+    .unwrap();
+    let result = script.invoke(&["run"], &["--data-dir", root.to_str().unwrap()]);
+    assert!(!result.status.success(), "{result:?}");
+    assert!(String::from_utf8_lossy(&result.stderr).contains("path leaves the VFP workspace"));
+}
+
+#[test]
+fn form_addobject_attaches_toolbar_from_a_procedure_library() {
+    let script = Fixture::new("entry.prg", b"DO FORM dialog.scx\nREAD EVENTS");
+    let root = script.0.parent().unwrap();
+    fs::write(
+        root.join("toolbar.prg"),
+        br#"
+        DEFINE CLASS SampleToolbar AS ToolBar
+            ADD OBJECT Divider AS SEPARATOR WITH Tag = "divider"
+            ADD OBJECT Title AS LABEL WITH Caption = "Actions"
+            ADD OBJECT RunButton AS CommandButton WITH Caption = "Run"
+            PROCEDURE Init
+                IF VARTYPE(THIS.Parent) = "O"
+                    THIS.Title.Caption = THIS.Parent.Caption
+                ENDIF
+            ENDPROC
+        ENDDEFINE
+        "#,
+    )
+    .unwrap();
+    let (table, memo) = object_pair_with_methods(&[[
+        "form",
+        "",
+        "form",
+        "Dialog",
+        "",
+        "Caption = 'Dialog'",
+        r#"PROCEDURE Init
+            SET PROCEDURE TO toolbar ADDITIVE
+            oStandalone = CREATEOBJECT("SampleToolbar")
+            ? oStandalone.Divider.BaseClass, oStandalone.Title.Caption
+            THIS.AddObject("Actions", "SampleToolbar")
+            THIS.Actions.RunButton.Caption = "Draw"
+            ? THIS.Actions.Name, THIS.Actions.BaseClass, THIS.Actions.Divider.Tag
+            ? THIS.Actions.Title.Caption, THIS.Actions.RunButton.Caption
+        ENDPROC"#,
+    ]]);
+    fs::write(root.join("dialog.scx"), table).unwrap();
+    fs::write(root.join("dialog.sct"), memo).unwrap();
+    let result = script.invoke(&["run"], &["--data-dir", root.to_str().unwrap()]);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        result.stdout,
+        b"\r\nSEPARATOR Actions\r\nACTIONS TOOLBAR divider\r\nDialog Draw"
+    );
+}
+
+#[test]
 fn stage_8a_prg_runs_headless_database_table_and_dll_commands() {
     use heritage_foxpro::dbf;
 

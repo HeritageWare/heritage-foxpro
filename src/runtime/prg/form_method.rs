@@ -71,6 +71,25 @@ impl FormMembers {
         }
         Ok(())
     }
+
+    pub(super) fn check_new_child(&self, name: &str, line: usize) -> Result<(), Error> {
+        if self.arrays.contains_key(name) || self.live_properties.contains_key(name) {
+            return Err(Error::new(line, format!("duplicate object member {name}")));
+        }
+        self.check_capacity(name, line)
+    }
+
+    pub(super) fn add_child(
+        &mut self,
+        name: &str,
+        child: ObjectId,
+        line: usize,
+    ) -> Result<(), Error> {
+        self.check_new_child(name, line)?;
+        self.live_properties
+            .insert(name.to_owned(), Value::Object(child));
+        Ok(())
+    }
 }
 
 fn ole_property(name: &str) -> bool {
@@ -316,12 +335,23 @@ impl Runtime<'_, '_, '_> {
         value: Value,
         line: usize,
     ) -> Result<(), Error> {
-        let value = array_value(value, line)?;
         let fail = |error| array_error(line, error);
         if row == 0 || column == Some(0) {
             return Err(fail(ArrayError::SubscriptOutOfRange));
         }
-        if self.form_array(&object, name).is_none() {
+        let local_array = self.form_array(&object, name).is_some();
+        if !local_array
+            && column.is_none()
+            && self
+                .form_host(line)?
+                .host
+                .set_indexed_property(object.0, name, row, FormValue::from_value(value.clone()))
+                .map_err(|message| Error::new(line, message))?
+        {
+            return Ok(());
+        }
+        let value = array_value(value, line)?;
+        if !local_array {
             if self.live_form_property(&object, name).is_some() {
                 return Err(fail(ArrayError::InvalidArgument));
             }
@@ -363,6 +393,14 @@ impl Runtime<'_, '_, '_> {
         if let Some(array) = self.form_array(&reference, name) {
             return array_cell(array, row, column, line);
         }
+        if row == 0 || column == Some(0) {
+            return Err(array_error(line, ArrayError::SubscriptOutOfRange));
+        }
+        if column.is_none()
+            && let Some(value) = self.read_form_indexed_property(object, name, row, line)?
+        {
+            return Ok(value);
+        }
         if self.live_form_property(&reference, name).is_some() {
             return Err(array_error(line, ArrayError::InvalidArgument));
         }
@@ -387,6 +425,20 @@ impl Runtime<'_, '_, '_> {
             column,
             line,
         )
+    }
+
+    pub(super) fn read_form_indexed_property(
+        &mut self,
+        object: FormObject,
+        name: &str,
+        index: usize,
+        line: usize,
+    ) -> Result<Option<Value>, Error> {
+        self.form_host(line)?
+            .host
+            .indexed_property(object, name, index)
+            .map(|value| value.map(FormValue::into_value))
+            .map_err(|message| Error::new(line, message))
     }
 
     pub(super) fn ole_member(
@@ -625,6 +677,28 @@ pub trait FormHost {
         name: &str,
         value: FormValue,
     ) -> Result<(), String>;
+
+    /// Read a native indexed property using a one-based index.
+    fn indexed_property(
+        &self,
+        _object: FormObject,
+        _name: &str,
+        _index: usize,
+    ) -> Result<Option<FormValue>, String> {
+        Ok(None)
+    }
+
+    /// Write a native indexed property, returning true if it was handled.
+    fn set_indexed_property(
+        &mut self,
+        _object: FormObject,
+        _name: &str,
+        _index: usize,
+        _value: FormValue,
+    ) -> Result<bool, String> {
+        Ok(false)
+    }
+
     fn method(&mut self, object: FormObject, name: &str) -> Result<Option<FormMethod>, String>;
     /// Returns true if the native form host handled the call.
     fn native_method(

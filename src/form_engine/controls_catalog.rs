@@ -1,7 +1,7 @@
 //! Control metadata, state, and layout for the Visual FoxPro 9.0 SP2 form engine.
 //!
 //! Evidence is the published [VFP 9 SP2 Help] and [Hacker's Guide], with synthetic
-//! unit tests. The catalog covers the 24 classes in this form-engine profile.
+//! unit tests. The catalog covers the 26 classes in this form-engine profile.
 //! Geometry defaults are layout presets where the Help gives no numeric default.
 //! Anchor conflicts are documented as invalid by the Help. Pixel rounding and
 //! resize behavior for invalid or degenerate geometry are model conventions.
@@ -218,7 +218,10 @@ control_catalog! {
         anchor: None,
         border_style: Some(3),
         ..ControlDefaults::input(375, 250)
-    }, &[("AutoCenter", Boolean(false)), ("hWnd", Integer(1)), ("ScaleMode", Integer(3)), ("ShowTips", Boolean(false))], &[
+    }, &[
+        ("AutoCenter", Boolean(false)), ("hWnd", Integer(1)), ("ScaleMode", Integer(3)),
+        ("ShowTips", Boolean(false)), ("WindowState", Integer(0)),
+    ], &[
         "Activate", "AfterDock", "BeforeDock", "Click", "DblClick", "Deactivate",
         "Destroy", "DragDrop", "DragOver", "Error", "GotFocus", "Init", "KeyPress",
         "Load", "LostFocus", "MiddleClick", "MouseDown", "MouseMove", "MouseUp",
@@ -376,6 +379,15 @@ control_catalog! {
         enabled: Some(true),
         ..ControlDefaults::NONE
     }, &[("Interval", Integer(0))], &["Destroy", "Error", "Init", "Timer"];
+    Toolbar, true, ControlDefaults {
+        caption: Some(""),
+        ..ControlDefaults::visual(100, 28)
+    }, &[("Left", Integer(0)), ("Top", Integer(0)), ("ControlCount", Integer(0))],
+       pointer_events!("Destroy", "AfterDock", "BeforeDock", "Moved", "Resize", "Undock");
+    Separator, true, ControlDefaults {
+        caption: Some(""),
+        ..ControlDefaults::visual(100, 28)
+    }, &[("Left", Integer(0)), ("Top", Integer(0))], &["Destroy", "Error", "Init"];
 }
 
 pub(super) fn is_text_editor(base_class: &str) -> bool {
@@ -471,8 +483,8 @@ pub(super) fn runtime_default(base_class: &str, property: &str) -> Option<Proper
             Boolean(false)
         }
         "clipcontrols" if matches!(class, Some(Form | Container | Control | Page)) => Boolean(true),
-        "windowstate" | "windowtype" | "showwindow" | "maxwidth" | "maxheight" | "minwidth"
-        | "minheight" | "viewportleft" | "viewporttop"
+        "windowtype" | "showwindow" | "maxwidth" | "maxheight" | "minwidth" | "minheight"
+        | "viewportleft" | "viewporttop"
             if form =>
         {
             Integer(0)
@@ -1670,7 +1682,7 @@ mod tests {
 
     #[test]
     fn catalog_covers_unique_classes_and_members() {
-        assert_eq!(CONTROL_CATALOG.len(), 24);
+        assert_eq!(CONTROL_CATALOG.len(), 26);
         assert_eq!(BaseControlClass::ALL.len(), CONTROL_CATALOG.len());
         let mut names = BTreeSet::new();
         for (&class, entry) in BaseControlClass::ALL.iter().zip(CONTROL_CATALOG) {

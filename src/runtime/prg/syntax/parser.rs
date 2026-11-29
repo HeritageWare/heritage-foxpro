@@ -353,6 +353,20 @@ pub(in crate::runtime::prg) fn parse_standard_command(
                     path,
                     additive: additive.is_some(),
                 }
+            } else if setting == "POINT" {
+                let (to, value) = command_head(operand);
+                if !to.eq_ignore_ascii_case("TO") {
+                    return Err("expected SET POINT TO".into());
+                }
+                let expression = if value.is_empty() {
+                    None
+                } else {
+                    Some(
+                        parse_expression(value, &HashSet::from([String::new()]))
+                            .map_err(|error| error.message().to_owned())?,
+                    )
+                };
+                StandardCommand::SetPoint(expression)
             } else if matches!(setting.as_str(), "MESSAGE" | "LIBRARY" | "FILTER") {
                 let (to, value) = command_head(operand);
                 if !to.eq_ignore_ascii_case("TO") {
@@ -1763,7 +1777,9 @@ impl<'a> Cursor<'a> {
                 }
                 Command::AppendBlank
             }
-            Some("REPLACE") if !self.starts_assignment() => self.replace_fields()?,
+            Some("REPL" | "REPLA" | "REPLAC" | "REPLACE") if !self.starts_assignment() => {
+                self.replace_fields()?
+            }
             Some("DELETE" | "RECALL") if !self.starts_assignment() => {
                 self.next += 1;
                 Command::Mark(keyword == Some("DELETE"), self.for_condition()?)
@@ -2107,6 +2123,7 @@ impl<'a> Cursor<'a> {
 
     fn replace_fields(&mut self) -> Result<Command, Error> {
         self.next += 1;
+        let all = self.take_word("ALL");
         let mut fields = Vec::new();
         loop {
             let name = self.variable(false)?;
@@ -2118,7 +2135,16 @@ impl<'a> Cursor<'a> {
                 break;
             }
         }
-        Ok(Command::Replace(fields, self.for_condition()?))
+        let condition = self.for_condition()?;
+        let condition = if all && condition.is_none() {
+            Some(Expr {
+                line: self.line(),
+                kind: ExprKind::Literal(Value::Logical(true)),
+            })
+        } else {
+            condition
+        };
+        Ok(Command::Replace(fields, condition))
     }
 
     fn for_condition(&mut self) -> Result<Option<Expr>, Error> {

@@ -112,17 +112,17 @@ pub(crate) fn load(input: FormSource, live: bool) -> Result<LoadedForm, Box<dyn 
     let bindings = load_bindings(bindings, input.binding, root)?;
 
     let form_path = object_path(&form);
-    let form_paths: HashMap<_, _> = formset
+    let formset_paths: HashMap<_, _> = formset
         .as_ref()
         .into_iter()
         .flat_map(|formset| {
             std::iter::once(&form).chain(
                 objects
                     .iter()
-                    .filter(move |object| live && formset_child(object, formset)),
+                    .filter(move |object| live && formset_live_member(object, formset)),
             )
         })
-        .map(|form| (form.name.to_ascii_lowercase(), object_path(form)))
+        .map(|object| (object.name.to_ascii_lowercase(), object_path(object)))
         .collect();
     let mut tree = ControlTree {
         by_parent: HashMap::new(),
@@ -147,7 +147,7 @@ pub(crate) fn load(input: FormSource, live: bool) -> Result<LoadedForm, Box<dyn 
             object.parent = format!("{form_path}.{}", object.parent);
         }
         let head = object.parent.split('.').next().unwrap_or("");
-        if let Some(full_path) = form_paths.get(&head.to_ascii_lowercase())
+        if let Some(full_path) = formset_paths.get(&head.to_ascii_lowercase())
             && !formset
                 .as_ref()
                 .is_some_and(|set| head.eq_ignore_ascii_case(&set.name))
@@ -308,6 +308,12 @@ pub(super) fn primary_form<'a>(
 fn formset_child(object: &Object, formset: &Object) -> bool {
     object.parent.eq_ignore_ascii_case(&formset.name)
         && object.base_class.eq_ignore_ascii_case("form")
+}
+
+fn formset_live_member(object: &Object, formset: &Object) -> bool {
+    formset_child(object, formset)
+        || object.base_class.eq_ignore_ascii_case("toolbar")
+            && object.parent.eq_ignore_ascii_case(&formset.name)
 }
 
 pub(super) fn object_path(object: &Object) -> String {
@@ -922,10 +928,12 @@ pub(crate) fn project_source(
     let (index, formset) = primary_form(objects.iter())?;
     let form = &objects[index];
     let formset_object = formset.map(|index| &objects[index]);
-    let form_names: HashSet<_> = std::iter::once(form)
+    let formset_members: HashSet<_> = std::iter::once(form)
         .chain(objects.iter().enumerate().filter_map(|(row, object)| {
-            (live && row != index && formset_object.is_some_and(|set| formset_child(object, set)))
-                .then_some(object)
+            (live
+                && row != index
+                && formset_object.is_some_and(|set| formset_live_member(object, set)))
+            .then_some(object)
         }))
         .map(|object| object.name.to_ascii_lowercase())
         .collect();
@@ -947,7 +955,7 @@ pub(crate) fn project_source(
             || Some(row) == formset
             || live && formset_object.is_some_and(|set| formset_child(object, set))
             || runtime_class(&object.base_class)
-                && (form_names.contains(&owner.to_ascii_lowercase())
+                && (formset_members.contains(&owner.to_ascii_lowercase())
                     || live && in_formset && object.parent.eq_ignore_ascii_case(head)
                     || standalone_environment(object)
                     || under_environment(object, &environments)))
@@ -1719,6 +1727,79 @@ mod tests {
         assert!(
             matches!(session.property(tree, "BaseClass"), Ok(FormValue::Character(class)) if &*class == "olecontrol")
         );
+    }
+
+    #[test]
+    fn live_formset_loads_toolbar_and_its_stored_and_inherited_children() {
+        let workspace = Workspace::new();
+        let toolbar_library = workspace.objects(
+            "toolbar.vcx",
+            &[
+                ["toolbar", "", "toolbar", "EditingTools", "", "Top = 12", ""],
+                [
+                    "separator",
+                    "",
+                    "separator",
+                    "Divider",
+                    "EditingTools",
+                    "",
+                    "",
+                ],
+                [
+                    "commandbutton",
+                    "",
+                    "commandbutton",
+                    "Edit",
+                    "EditingTools",
+                    "",
+                    "",
+                ],
+            ],
+        );
+        let combo_library = workspace.objects(
+            "choices.vcx",
+            &[["combobox", "", "combobox", "Choice", "", "", ""]],
+        );
+        let path = workspace.objects(
+            "group.scx",
+            &[
+                ["formset", "", "formset", "Suite", "", "", "PROCEDURE Init\n? THIS.tbrEditing.Left, THIS.tbrEditing.Top, THIS.tbrEditing.Height\nENDPROC"],
+                ["EditingTools", "toolbar.vcx", "toolbar", "tbrEditing", "Suite", "Left = 8", ""],
+                ["form", "", "form", "Demo", "Suite", "", "PROCEDURE Init\nTHISFORMSET.tbrEditing.Refresh(THIS)\nENDPROC"],
+                ["Choice", "choices.vcx", "combobox", "Style", "tBrEdItInG", "Top = 2", ""],
+                ["label", "", "label", "Hint", "Suite.tbrEditing", "", ""],
+            ],
+        );
+        let source = project_source(&workspace.0, &path, true, &[]).unwrap();
+        assert_eq!(source.libraries, [toolbar_library, combo_library]);
+        let session = Session::open(
+            load(source, true).unwrap(),
+            std::rc::Rc::new(std::cell::RefCell::new(Default::default())),
+        )
+        .unwrap();
+        assert_eq!(session.output(), "\r\n8 12 28");
+        let root = FormObject::ROOT;
+        let set = session.parent(root).unwrap();
+        let toolbar = session.child(set, "tbrEditing").unwrap();
+        assert_eq!(session.child(root, "tbrEditing"), None);
+        assert_eq!(session.parent(toolbar), Some(set));
+        assert!(matches!(
+            session.property(toolbar, "ControlCount"),
+            Ok(FormValue::Number(4.0))
+        ));
+        let divider = session.child(toolbar, "Divider").unwrap();
+        assert_eq!(session.parent(divider), Some(toolbar));
+        assert!(matches!(
+            session.property(divider, "BaseClass"),
+            Ok(FormValue::Character(class)) if &*class == "separator"
+        ));
+        let combo = session.child(toolbar, "Style").unwrap();
+        assert!(matches!(
+            session.property(combo, "Top"),
+            Ok(FormValue::Number(2.0))
+        ));
+        assert!(session.child(toolbar, "Edit").is_some());
+        assert!(session.child(toolbar, "Hint").is_some());
     }
 
     impl Drop for Workspace {

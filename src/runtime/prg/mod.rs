@@ -521,11 +521,14 @@ impl CommandSession {
         let suppress_on_error = form_method
             .as_ref()
             .is_some_and(|form| form.suppress_on_error);
-        let frame = Arc::new(ProgramFrame::new(
-            source,
-            Arc::clone(&self.program_name),
-            program.routines.clone(),
-        ));
+        let frame = Arc::new(ProgramFrame {
+            form_method: form_method.is_some(),
+            ..ProgramFrame::new(
+                source,
+                Arc::clone(&self.program_name),
+                program.routines.clone(),
+            )
+        });
         self.procedural
             .objects
             .register(&frame, program.classes.clone(), true, 1)?;
@@ -534,11 +537,8 @@ impl CommandSession {
             host,
             files,
             file_handles: HashSet::new(),
+            execution_stack: vec![(Arc::clone(&self.program_name), Arc::clone(&frame))],
             program: frame,
-            execution_stack: vec![(
-                Arc::clone(&self.program_name),
-                Arc::clone(&self.program_name),
-            )],
             objects: std::mem::take(&mut self.procedural.objects),
             object_method: None,
             procedure: Arc::clone(&self.program_name),
@@ -614,6 +614,7 @@ struct ProgramFrame {
     source: Arc<str>,
     source_offsets: OnceLock<Vec<usize>>,
     routines: HashMap<String, Arc<Routine>>,
+    form_method: bool,
 }
 
 impl ProgramFrame {
@@ -627,6 +628,7 @@ impl ProgramFrame {
             source: source.into(),
             source_offsets: OnceLock::new(),
             routines,
+            form_method: false,
         }
     }
 
@@ -659,7 +661,7 @@ struct Runtime<'out, 'host, 'form> {
     inherited: HashMap<String, Variable>,
     file_handles: HashSet<i64>,
     callers: Vec<HashMap<String, Variable>>,
-    execution_stack: Vec<(Arc<str>, Arc<str>)>,
+    execution_stack: Vec<(Arc<str>, Arc<ProgramFrame>)>,
     program: Arc<ProgramFrame>,
     objects: Objects,
     object_method: Option<MethodContext>,
@@ -683,6 +685,14 @@ struct Runtime<'out, 'host, 'form> {
 
 fn is_form_collection(name: &str) -> bool {
     matches!(name, "PAGES" | "COLUMNS" | "CONTROLS" | "BUTTONS")
+}
+
+fn windows_drive_tail(path: &str) -> Option<&str> {
+    match path.as_bytes() {
+        [b'A'..=b'Z' | b'a'..=b'z', b':', b'/' | b'\\', ..] => Some(&path[3..]),
+        [b'A'..=b'Z' | b'a'..=b'z', b':'] => Some(""),
+        _ => None,
+    }
 }
 
 enum Flow {
@@ -1068,7 +1078,19 @@ impl<'form> Runtime<'_, '_, 'form> {
                         if index > 0 {
                             self.write(" ", line)?;
                         }
-                        self.write(&report::display_value(&value), line)?;
+                        let mut text = report::display_value(&value);
+                        let point = self.standard.settings.point;
+                        if point != '.'
+                            && matches!(value, Value::Number(_) | Value::Currency(_))
+                            && let Some(decimal) = text.find('.')
+                        {
+                            let mut separator = [0; 4];
+                            text.replace_range(
+                                decimal..decimal + 1,
+                                point.encode_utf8(&mut separator),
+                            );
+                        }
+                        self.write(&text, line)?;
                     }
                 }
             }
@@ -1688,7 +1710,7 @@ impl<'form> Runtime<'_, '_, 'form> {
         self.callers
             .push(std::mem::replace(&mut self.variables, frame));
         self.execution_stack
-            .push((Arc::from(name), Arc::clone(&self.program.name)));
+            .push((Arc::from(name), Arc::clone(&self.program)));
         let previous_name = std::mem::replace(&mut self.procedure, Arc::from(name));
         let previous_line = std::mem::replace(&mut self.procedure_line, declaration_line);
         let previous_count = std::mem::replace(&mut self.argument_count, argument_count);
@@ -1815,11 +1837,10 @@ impl<'form> Runtime<'_, '_, 'form> {
             let previous = std::mem::replace(&mut self.form_host(line)?.receiver, receiver);
             let caller = std::mem::replace(
                 &mut self.program,
-                Arc::new(ProgramFrame::new(
-                    method.source.as_str(),
-                    Arc::from(name),
-                    program.routines,
-                )),
+                Arc::new(ProgramFrame {
+                    form_method: true,
+                    ..ProgramFrame::new(method.source.as_str(), Arc::from(name), program.routines)
+                }),
             );
             let result = self.run_frame(
                 name,
@@ -1833,19 +1854,39 @@ impl<'form> Runtime<'_, '_, 'form> {
             self.form_host(line)?.receiver = previous;
             return result;
         }
-        let arguments = arguments
+        let native_arguments = arguments
             .iter()
             .map(|argument| FormValue::from_value(argument.value.borrow().clone()))
             .collect::<Vec<_>>();
-        if !self
+        match self
             .form_host(line)?
             .host
-            .native_method(receiver, name, &arguments)
-            .map_err(|message| Error::new(line, message))?
+            .native_method(receiver, name, &native_arguments)
         {
-            return Err(Error::new(line, format!("missing form method {name}")));
+            Ok(true) => return Ok(Value::Logical(true)),
+            Ok(false) => {}
+            Err(message) => {
+                if name == "ADDOBJECT"
+                    && message.starts_with("unknown control class")
+                    && let Some(value) =
+                        self.add_prg_form_child(reference, &native_arguments, line)?
+                {
+                    return Ok(value);
+                }
+                return Err(Error::new(line, message));
+            }
         }
-        Ok(Value::Logical(true))
+        // Parentheses can introduce either a method call or a property subscript.
+        if let [index] = arguments.as_slice()
+            && let Value::Number(index) = *index.value.borrow()
+            && index.fract() == 0.0
+            && (1.0..i64::MAX as f64).contains(&index)
+            && let Ok(index) = usize::try_from(index as i64)
+            && let Some(value) = self.read_form_indexed_property(receiver, name, index, line)?
+        {
+            return Ok(value);
+        }
+        Err(Error::new(line, format!("missing form method {name}")))
     }
 
     fn form_collection_item(
@@ -1991,23 +2032,29 @@ impl<'form> Runtime<'_, '_, 'form> {
                 let source = self.macro_value(name, line)?;
                 self.evaluate_text(&source, line)
             }
-            ExprKind::Variable(name) if name == "THIS" && self.object_method.is_some() => Ok(
-                Value::Object(self.object_method.as_ref().expect("object method").receiver),
-            ),
-            ExprKind::Variable(name) if self.form_method.is_some() && name == "THIS" => {
-                let form = self.form_host(line)?;
-                Ok(Value::FormObject(
-                    form.receiver,
-                    Arc::clone(form.host.identity()),
+            ExprKind::Variable(name) | ExprKind::MemoryVariable(name)
+                if name == "THIS" && self.object_method.is_some() =>
+            {
+                Ok(Value::Object(
+                    self.object_method.as_ref().expect("object method").receiver,
                 ))
             }
-            ExprKind::Variable(name)
+            ExprKind::Variable(name) | ExprKind::MemoryVariable(name)
                 if self.form_method.is_some()
-                    && matches!(name.as_str(), "THISFORM" | "THISFORMSET") =>
+                    && matches!(name.as_str(), "THIS" | "THISFORM" | "THISFORMSET") =>
             {
+                let form = self.form_host(line)?;
+                let receiver = match name.as_str() {
+                    "THIS" => form.receiver,
+                    "THISFORMSET" => form
+                        .host
+                        .parent(FormObject::ROOT)
+                        .unwrap_or(FormObject::ROOT),
+                    _ => FormObject::ROOT,
+                };
                 Ok(Value::FormObject(
-                    FormObject::ROOT,
-                    Arc::clone(self.form_host(line)?.host.identity()),
+                    receiver,
+                    Arc::clone(form.host.identity()),
                 ))
             }
             ExprKind::Variable(name) | ExprKind::MemoryVariable(name) => {

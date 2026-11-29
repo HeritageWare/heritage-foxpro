@@ -805,6 +805,41 @@ impl Runtime<'_, '_, '_> {
         character(value)
     }
 
+    pub(super) fn form_procedure_path(
+        &self,
+        method: &str,
+        frame: &super::ProgramFrame,
+    ) -> Option<Arc<str>> {
+        if !frame.form_method {
+            return None;
+        }
+        let source = self.form_method.as_ref()?.host.source_path()?;
+        let drive = super::windows_drive_tail(source).map_or("C:", |_| &source[..2]);
+        let canonical_relative = self.workspace_root().and_then(|root| {
+            let canonical_root = root.canonicalize().ok()?;
+            let canonical_source = Path::new(source).canonicalize().ok()?;
+            canonical_source
+                .strip_prefix(&canonical_root)
+                .ok()
+                .map(|path| path.to_string_lossy().into_owned())
+        });
+        let relative = self
+            .workspace_root()
+            .and_then(|root| Path::new(source).strip_prefix(root).ok())
+            .and_then(Path::to_str)
+            .or(canonical_relative.as_deref())
+            .or_else(|| super::windows_drive_tail(source))
+            .unwrap_or_else(|| source.trim_start_matches(['/', '\\']));
+        Some(
+            format!(
+                "PROCEDURE {} {drive}\\{}",
+                method.to_ascii_uppercase(),
+                relative.replace('/', "\\")
+            )
+            .into(),
+        )
+    }
+
     fn sys_function(&mut self, args: Args<'_>) -> Result<Value, Error> {
         let io = |error: std::io::Error| Error::new(args.line, error.to_string());
         let len = args.values.len();
