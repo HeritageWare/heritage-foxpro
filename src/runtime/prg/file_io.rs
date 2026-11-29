@@ -54,6 +54,10 @@ pub(super) struct FileIo {
 }
 
 impl FileIo {
+    pub(super) fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub(super) fn call(
         &mut self,
         function: FileFunction,

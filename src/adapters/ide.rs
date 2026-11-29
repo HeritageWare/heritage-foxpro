@@ -340,12 +340,21 @@ impl Workspace {
                 | "/api/class-designer/method/save"
                 | "/api/debugger/start"
                 | "/api/debugger/step"
-                | "/api/report/preview"),
+                | "/api/report/preview"
+                | "/api/query-designer/open"
+                | "/api/query-designer/save"
+                | "/api/report-designer/open"
+                | "/api/report-designer/save"
+                | "/api/code-references/search"
+                | "/api/class-browser/inspect"),
             ) => {
                 let route = route.to_owned();
                 let limit = match route.as_str() {
                     "/api/class-designer/method/save" => 1024 * 1024,
-                    "/api/table-designer/save" | "/api/menu-designer/save" => 256 * 1024,
+                    "/api/table-designer/save"
+                    | "/api/menu-designer/save"
+                    | "/api/query-designer/save"
+                    | "/api/report-designer/save" => 512 * 1024,
                     _ => 4096,
                 };
                 match action_body(request, origin, limit) {

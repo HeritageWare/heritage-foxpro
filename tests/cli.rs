@@ -3375,3 +3375,220 @@ fn transaction_commit_failure_restores_previously_published_table() {
         "{rollback}"
     );
 }
+
+#[test]
+fn live_prg_standard_commands_operate_on_workspace_files_and_tables() {
+    let source = br#"
+        CREATE TABLE inventory (item C(10), qty N(5), notes M)
+        INSERT INTO inventory (item, qty, notes) VALUES ("first", 2, "memo")
+        INSERT INTO inventory (item, qty) VALUES ("second", 3)
+        INSERT INTO inventory (item, qty) VALUES ("third", 5)
+        sumSeen = 0
+        SCAN ALL FOR qty >= 2 WHILE qty < 6
+            IF qty = 3
+                LOOP
+            ENDIF
+            sumSeen = sumSeen + qty
+            IF qty = 5
+                EXIT
+            ENDIF
+        ENDSCAN
+        ? sumSeen, RECNO()
+        GO TOP
+        SCATTER MEMVAR MEMO
+        ? m.qty, m.notes
+        m.qty = 4
+        GATHER MEMVAR MEMO
+        SCATTER TO row MEMO
+        STORE 6 TO row(2)
+        GATHER FROM row MEMO
+        SCATTER NAME rowObject MEMO
+        WITH rowObject
+            .qty = 8
+        ENDWITH
+        GATHER NAME rowObject MEMO
+        SCATTER NAME blankRow MEMO BLANK
+        ? qty, blankRow.qty, EMPTY(blankRow.notes)
+        SUM qty TO sumQty
+        AVERAGE qty TO avgQty
+        CALCULATE MIN(qty), MAX(qty) TO ARRAY stats
+        ? sumQty, ROUND(avgQty,2), stats(1), stats(2)
+        ? AFIELDS(columns), columns(1,1), AUSED(areas), areas(1,1)
+        COPY TO stock.csv TYPE CSV
+        COPY TO stock.txt TYPE DELIMITED
+        COPY TO fixed.txt TYPE SDF
+        COPY TO backup
+        ? FILE("stock.csv"), DIRECTORY("."), FILETOSTR("stock.csv") $ FILETOSTR("stock.csv")
+        ? JUSTFNAME(FULLPATH("fixed.txt")), ADIR(files, "stock.*"), FSIZE("stock.csv") > 0
+        SET SAFETY OFF
+        ZAP
+        ? RECCOUNT()
+        APPEND FROM stock.csv TYPE CSV FOR qty > 3
+        APPEND FROM stock.txt TYPE DELIMITED
+        APPEND FROM fixed.txt TYPE SDF
+        APPEND FROM backup FOR qty = 8
+        ? RECCOUNT(), FCOUNT(), FIELD(2)
+        ? STRTOFILE("abc", "file.ext"), FILETOSTR("file.ext"), LEFT(SYS(2015), 1)
+    "#;
+    let input = Fixture::new("standard.prg", source);
+    let root = input.0.parent().unwrap();
+    let result = input.invoke(&["run"], &["--data-dir", root.to_str().unwrap()]);
+    assert!(result.status.success(), "{result:?}");
+    let output = String::from_utf8(result.stdout).unwrap();
+    assert!(
+        output.starts_with("\r\n7 3\r\n2 memo\r\n8 0 .T.\r\n16 5.33 3 8\r\n3 ITEM 1 INVENTORY"),
+        "{output:?}"
+    );
+    assert!(
+        output.contains("\r\n.T. .T. .T.\r\nfixed.txt 2 .T.\r\n0\r\n9 3 QTY\r\n3 abc _"),
+        "{output:?}"
+    );
+    assert_eq!(fs::read(root.join("file.ext")).unwrap(), b"abc");
+}
+
+#[test]
+fn stage_four_ide_designer_routes_round_trip_and_search_project_assets() {
+    let input = Fixture::new("main.prg", b"? 'Needle from PRG'\n");
+    let root = input.0.parent().unwrap();
+    let query = b"* Query header\nSELECT DISTINCT id, PADL(name, 8) AS label ;\n  FROM items WHERE id > 1 ORDER BY id DESC INTO CURSOR result\n";
+    fs::write(root.join("select.qpr"), query).unwrap();
+    for (table, memo, name, kind, object) in [
+        (
+            "screen.scx",
+            "screen.sct",
+            "Screen",
+            "form",
+            "Needle from SCX",
+        ),
+        (
+            "classes.vcx",
+            "classes.vct",
+            "Widget",
+            "custom",
+            "Needle from VCX",
+        ),
+    ] {
+        let method = format!("PROCEDURE Init\n? '{object}'\nENDPROC\n");
+        let (bytes, sidecar) =
+            object_pair_with_methods(&[[kind, "", kind, name, "", "Caption = 'Needle'", &method]]);
+        fs::write(root.join(table), bytes).unwrap();
+        fs::write(root.join(memo), sidecar).unwrap();
+    }
+    let (table, memo) = heritage_foxpro::reports::starter().unwrap();
+    fs::write(root.join("print.frx"), table).unwrap();
+    fs::write(root.join("print.frt"), memo).unwrap();
+    let _project = bundle_project(
+        root,
+        &[
+            ("main.prg", b'P'),
+            ("select.qpr", b'Q'),
+            ("screen.scx", b'K'),
+            ("classes.vcx", b'V'),
+            ("print.frx", b'R'),
+        ],
+    );
+    let (_server, origin) = start_project_ide(root);
+    let post = |route: &str, body: &str| post_local(&origin, route, body);
+
+    let command = post(
+        "/api/command",
+        "PUBLIC ARRAY values[2]\nvalues(2) = 9\nSET CENTURY ON\n? STRTOFILE('test', 'note.txt')",
+    );
+    assert!(
+        json_response(&command).contains(r#""output":"\r\n4""#),
+        "{command}"
+    );
+    let command = post(
+        "/api/command",
+        "? ALEN(values), values[2], SET('CENTURY'), FILETOSTR('note.txt')",
+    );
+    assert!(
+        json_response(&command).contains(r#""output":"\r\n2 9 ON test""#),
+        "{command}"
+    );
+
+    let opened = post("/api/query-designer/open", "0\n1");
+    let reply = json_response(&opened);
+    for part in [
+        r#""path":"select.qpr""#,
+        r#""source":"* Query header\nSELECT DISTINCT"#,
+        r#""tables":["items"]"#,
+        r#""fields":["id","PADL(name, 8) AS label"]"#,
+        r#""filter":"id > 1""#,
+        r#""orderBy":"id DESC""#,
+        r#""distinct":true"#,
+        r#""into":"CURSOR result""#,
+    ] {
+        assert!(reply.contains(part), "{part}: {opened}");
+    }
+    let source = "SELECT * FROM stock a JOIN items b ON a.id = b.id WHERE b.name = 'Needle' INTO ARRAY results\n";
+    let saved = post("/api/query-designer/save", &format!("0\n1\n{source}"));
+    assert!(json_response(&saved).contains(r#""saved":true"#), "{saved}");
+    assert!(
+        saved.contains(r#""tables":["stock a","items b"],"fields":["*"]"#),
+        "{saved}"
+    );
+    assert_eq!(fs::read_to_string(root.join("select.qpr")).unwrap(), source);
+    assert!(post("/api/query-designer/open", "0\n0").starts_with("HTTP/1.1 422"));
+
+    let report = post("/api/report-designer/open", "0\n4");
+    assert!(
+        json_response(&report).contains(r#""kind":"pageHeader","height":200"#),
+        "{report}"
+    );
+    let updated = post(
+        "/api/report-designer/save",
+        "0\n4\npageHeader\tlabel\tUpdated Needle\t0\t0\t1800\t200\ndetail\tfield\t123 + 4\t0\t0\t1000\t200\nsummary\tline\t\t0\t0\t400\t200",
+    );
+    assert!(
+        json_response(&updated).contains(r#""saved":true"#),
+        "{updated}"
+    );
+    assert!(
+        updated.contains(r#""kind":"summary","height":200"#),
+        "{updated}"
+    );
+    assert!(updated.contains(r#""kind":"line","expr":"""#), "{updated}");
+    let preview = post("/api/report/preview", "0\n4");
+    let reply = json_response(&preview);
+    for part in ["Updated Needle", "127", "----"] {
+        assert!(reply.contains(part), "{preview}");
+    }
+    let invalid = post(
+        "/api/report-designer/save",
+        "0\n4\ndetail\tfield\t0\tNaN\t0\t1\t1",
+    );
+    assert!(invalid.starts_with("HTTP/1.1 422"), "{invalid}");
+    assert_eq!(post("/api/report/preview", "0\n4"), preview);
+
+    let matches = post("/api/code-references/search", "0\nneedle\n0");
+    assert!(
+        json_response(&matches).contains(r#""count":5"#),
+        "{matches}"
+    );
+    for (kind, location) in [
+        ("prg", "source"),
+        ("qpr", "source"),
+        ("scx", "Screen.Init"),
+        ("vcx", "Widget.Init"),
+    ] {
+        assert!(
+            matches.contains(&format!(
+                r#""kind":"{kind}","location":"{location}","line":1"#
+            )),
+            "{matches}"
+        );
+    }
+    let sensitive = post("/api/code-references/search", "0\nneedle\n1");
+    assert!(
+        json_response(&sensitive).contains(r#""count":0"#),
+        "{sensitive}"
+    );
+    let classes = post("/api/class-browser/inspect", "0");
+    assert!(
+        json_response(&classes).contains(r#""memberId":3,"path":"classes.vcx""#),
+        "{classes}"
+    );
+    assert!(classes.contains(r#""name":"Widget","base":"custom","parentClass":"custom","parentLibrary":"","methods":["Init"]"#), "{classes}");
+    assert!(classes.contains(r#"["Caption","'Needle'"]"#), "{classes}");
+}

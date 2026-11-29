@@ -212,7 +212,18 @@ impl Runtime<'_, '_, '_> {
             })
             .find(|entry| !hide || !area.table.deleted_at(entry.1))
             .map(|entry| entry.1);
-        area.position = found.unwrap_or(area.table.record_count);
+        let near = self
+            .standard
+            .settings
+            .near
+            .then(|| {
+                active.entries[start..]
+                    .iter()
+                    .find(|entry| !hide || !area.table.deleted_at(entry.1))
+                    .map(|entry| entry.1)
+            })
+            .flatten();
+        area.position = found.or(near).unwrap_or(area.table.record_count);
         area.found = found.is_some();
         area.before_first = area.table.record_count == 0;
         Ok(())
@@ -410,7 +421,7 @@ fn date_number(date: [u8; 8]) -> f64 {
 fn pure_key(expr: &Expr) -> bool {
     match &expr.kind {
         ExprKind::Literal(_) | ExprKind::Variable(_) => true,
-        ExprKind::Unary(_, expr) => pure_key(expr),
+        ExprKind::Unary(_, expr) | ExprKind::Grouped(expr) => pure_key(expr),
         ExprKind::Binary(_, left, right) => pure_key(left) && pure_key(right),
         ExprKind::Call(
             Function::Len
@@ -434,6 +445,7 @@ fn pure_key(expr: &Expr) -> bool {
 
 fn estimate_kind(expr: &Expr, area: &WorkArea) -> KeyKind {
     match &expr.kind {
+        ExprKind::Grouped(expr) => estimate_kind(expr, area),
         ExprKind::Variable(name) => match area
             .table
             .fields
@@ -456,6 +468,7 @@ fn estimate_kind(expr: &Expr, area: &WorkArea) -> KeyKind {
 
 fn estimate_key_width(expr: &Expr, area: &WorkArea) -> usize {
     match &expr.kind {
+        ExprKind::Grouped(expr) => estimate_key_width(expr, area),
         ExprKind::Variable(name) => area
             .table
             .fields

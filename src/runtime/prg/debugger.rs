@@ -355,7 +355,14 @@ impl Runtime<'_, '_, '_> {
 pub(super) fn read_only(expr: &Expr) -> bool {
     match &expr.kind {
         ExprKind::Literal(_) | ExprKind::Variable(_) | ExprKind::MemoryVariable(_) => true,
-        ExprKind::Unary(_, value) | ExprKind::Property(value, _) => read_only(value),
+        ExprKind::Unary(_, value)
+        | ExprKind::Property(value, _)
+        | ExprKind::Cast(value, _)
+        | ExprKind::Grouped(value) => read_only(value),
+        ExprKind::Builtin(name, args) => {
+            super::standard_functions::read_only(name) && args.iter().all(read_only)
+        }
+        ExprKind::ArrayIndex(_, args) => args.iter().all(read_only),
         ExprKind::Binary(_, left, right) => read_only(left) && read_only(right),
         ExprKind::Call(function, args) => {
             matches!(
@@ -398,6 +405,10 @@ fn kind(value: &Value) -> &'static str {
         Value::Character(_) => "Character",
         Value::Number(_) => "Numeric",
         Value::Date(_) => "Date",
+        Value::DateTime(_) => "DateTime",
+        Value::Binary(_) => "Varbinary",
+        Value::Currency(_) => "Currency",
+        Value::Array(_) => "Array",
         Value::Logical(_) => "Logical",
         Value::Null => "Null",
         _ => "Object",

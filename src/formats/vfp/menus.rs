@@ -61,6 +61,29 @@ pub fn parse(bytes: &[u8], memo: &[u8]) -> Result<Vec<Item>, String> {
     Ok(items)
 }
 
+/// Read saved search text together with its physical memo field location.
+pub fn references(bytes: &[u8], memo: &[u8]) -> Result<Vec<(usize, String, String)>, String> {
+    let table = Table::parse(bytes).map_err(|error| error.to_string())?;
+    if table.record_count > 8192 {
+        return Err("Menu record limit exceeded.".into());
+    }
+    let mut output = Vec::new();
+    let mut remaining = 4 * 1024 * 1024usize;
+    for (index, row) in table.records().enumerate().filter(|(_, row)| !row.deleted) {
+        for field in ["PROMPT", "COMMAND", "PROCEDURE"] {
+            let value = text(&table, &row, memo, field)?;
+            if value.is_empty() {
+                continue;
+            }
+            remaining = remaining
+                .checked_sub(value.len())
+                .ok_or("Menu text limit exceeded.")?;
+            output.push((index, field.to_owned(), value));
+        }
+    }
+    Ok(output)
+}
+
 fn item_rows<'a>(
     table: &'a Table<'_>,
     memo: &[u8],

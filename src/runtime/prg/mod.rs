@@ -1,8 +1,8 @@
 //! A bounded, independent subset of Visual FoxPro 9.0 SP2 PRG source.
 //!
-//! Supports scalar memory variables, expression output, IF, DO WHILE, FOR,
-//! DO CASE, and a small set of scalar functions. Same-file procedures and functions support
-//! scalar parameters, LOCAL scopes and nested calls. A caller can supply a
+//! Supports memory variables and arrays, expression output, control blocks,
+//! and scalar standard-library functions. Procedures and functions support
+//! parameters, LOCAL scopes and nested calls. A caller can supply a
 //! read-only work area for metadata, record counts, and relative navigation.
 //! Source character literals
 //! and identifiers are ASCII. Numeric expressions use finite f64 values and
@@ -16,14 +16,16 @@
 //! SET ENGINEBEHAVIOR across work areas and retains each record pointer.
 //! Scoped PRGs can edit supported free tables, use indexes and materialize
 //! SELECT results. The preprocessor and dynamic expressions are bounded.
-//! Private/public declarations, external procedure lookup and arrays remain open.
+//! Array declarations support LOCAL, PRIVATE and PUBLIC scope. A session
+//! retains SET options, along with procedure and class libraries it has loaded.
 //!
 //! A routine accepts untyped signature parameters or a leading [LPARAMETERS]
 //! declaration. Missing parameters default to false. Routine expressions pass
-//! scalars by value. Same-file [DO] WITH passes bare memory variables by
-//! reference and expressions, including parenthesized variables, by value.
-//! Typed parameters, explicit `@` references and SET UDFPARMS are pending.
-//! Low-level file functions require an explicitly supplied file directory.
+//! scalars by value unless SET UDFPARMS TO REFERENCE applies to a bare variable.
+//! [DO] WITH passes bare memory variables by reference and expressions,
+//! including parenthesized variables, by value. Typed parameters and explicit
+//! `@` references remain outside this profile. Low-level file functions
+//! require an explicitly supplied file directory.
 //! FOR accepts a scalar counter and a nonzero numeric STEP. Its bounds and
 //! increment are evaluated once. ENDFOR and NEXT both terminate the loop.
 //! [ASC] and [CHR] use the runtime's Windows-1252 byte projection. ASC
@@ -68,6 +70,10 @@ mod indexing;
 pub mod ir;
 mod objects;
 mod preprocessor;
+mod standard_commands;
+mod standard_functions;
+#[cfg(test)]
+mod standard_tests;
 pub mod stdlib;
 mod syntax;
 
@@ -249,6 +255,11 @@ pub trait ProjectHost {
         Err("#INCLUDE requires a scoped project workspace".into())
     }
 
+    /// Directory authorized for standard-library file access.
+    fn file_workspace(&self) -> Option<&Path> {
+        None
+    }
+
     /// Resolve a table or index within a workspace that allows data commands.
     fn data_path(
         &mut self,
@@ -361,6 +372,7 @@ pub struct ProceduralState {
     inherited: HashMap<String, Value>,
     startup_work_left: Option<usize>,
     objects: Objects,
+    standard: standard_functions::StandardState,
     data: DataSession,
 }
 
@@ -377,12 +389,11 @@ impl ProceduralState {
     }
 }
 
-/// A bounded Command Window data session. Memory variables and SET EXACT
-/// persist between successful parses. Each command has a fresh step budget.
+/// A bounded Command Window data session. Memory variables, arrays and SET
+/// options persist between commands. Each command has a fresh step budget.
 pub struct CommandSession {
     data: DataSession,
     variables: HashMap<String, Variable>,
-    exact: bool,
     string_work_left: usize,
     procedural: ProceduralState,
     program_name: Arc<str>,
@@ -393,7 +404,6 @@ impl Default for CommandSession {
         Self {
             data: DataSession::default(),
             variables: HashMap::new(),
-            exact: false,
             string_work_left: MAX_STRING_WORK_BYTES,
             procedural: ProceduralState::default(),
             program_name: Arc::from(""),
@@ -460,7 +470,9 @@ impl CommandSession {
             Some(host) => preprocessor::preprocess(source, &self.program_name, Some(&mut **host))?,
             None => preprocessor::preprocess(source, &self.program_name, None)?,
         };
-        let program = syntax::parse_for_session(&expanded, self.data.database().is_some())?;
+        let external =
+            self.data.database().is_some() || !self.procedural.standard.procedures.is_empty();
+        let program = syntax::parse_for_session(&expanded, external)?;
         self.run_parsed(&expanded, &program, host, files, output, None)
             .map(drop)
     }
@@ -535,7 +547,10 @@ impl CommandSession {
                 .collect(),
             callers: Vec::new(),
             data: self.data.clone(),
-            exact: self.exact,
+            exact: self.procedural.standard.settings.exact,
+            standard: std::mem::take(&mut self.procedural.standard),
+            with_receivers: Vec::new(),
+            transfer_row: None,
             steps_left: MAX_STEPS,
             nesting: 0,
             scan: None,
@@ -555,7 +570,8 @@ impl CommandSession {
             .into_iter()
             .map(|(name, variable)| (name, variable.value.borrow().clone()))
             .collect();
-        self.exact = runtime.exact;
+        runtime.standard.settings.exact = runtime.exact;
+        self.procedural.standard = runtime.standard;
         self.string_work_left = runtime.string_work_left;
         self.procedural.on_error = runtime.handlers.on_error;
         self.procedural.last_message = runtime.handlers.last_message;
@@ -637,6 +653,9 @@ struct Runtime<'out, 'host, 'form> {
     suppress_on_error: bool,
     data: DataSession,
     exact: bool,
+    standard: standard_functions::StandardState,
+    with_receivers: Vec<Value>,
+    transfer_row: Option<HashMap<String, Value>>,
     steps_left: usize,
     nesting: usize,
     string_work_left: usize,
@@ -881,6 +900,7 @@ impl<'form> Runtime<'_, '_, 'form> {
                     Ok(flow) => return Ok(flow),
                     Err(error) => {
                         let error = self.capture_error(error);
+                        self.standard.last_error = Some(error.clone());
                         if !self.dispatch_error(error)? {
                             break;
                         }
@@ -914,6 +934,29 @@ impl<'form> Runtime<'_, '_, 'form> {
                     self.store(name, value.clone());
                 }
             }
+            Command::StoreTargets(targets, expr) => {
+                let value = self.eval(expr)?;
+                for target in targets {
+                    self.store_target(target, value.clone(), line)?;
+                }
+            }
+            Command::Dimension(scope, targets) => self.dimension(*scope, targets, line)?,
+            Command::Standard(statement) => self.standard_command(&statement.command, line)?,
+            Command::Scan(scope, body) => return self.scan_block(scope, body, line),
+            Command::Text(options, body) => self.text_block(options, body, line)?,
+            Command::With(expression, body) => {
+                let receiver = self.eval(expression)?;
+                if !matches!(receiver, Value::Object(_) | Value::FormObject(..)) {
+                    return Err(Error::new(line, "WITH requires an object"));
+                }
+                self.with_receivers.push(receiver);
+                let result = self.block(body);
+                self.with_receivers.pop();
+                return result;
+            }
+            Command::ForEach(name, collection, body) => {
+                return self.for_each(name, collection, body, line);
+            }
             Command::SetProperty(object, name, expression) => {
                 let receiver = self.eval(object)?;
                 let value = self.eval(expression)?;
@@ -945,15 +988,17 @@ impl<'form> Runtime<'_, '_, 'form> {
                 self.eval(expr)?;
             }
             Command::Print(newline, expressions) => {
-                if *newline {
+                if *newline && self.standard.settings.console {
                     self.write("\r\n", line)?;
                 }
                 for (index, expr) in expressions.iter().enumerate() {
                     let value = self.eval(expr)?;
-                    if index > 0 {
-                        self.write(" ", line)?;
+                    if self.standard.settings.console {
+                        if index > 0 {
+                            self.write(" ", line)?;
+                        }
+                        self.write(&report::display_value(&value), line)?;
                     }
-                    self.write(&report::display_value(&value), line)?;
                 }
             }
             Command::If(condition, yes, no) => {
@@ -1025,7 +1070,10 @@ impl<'form> Runtime<'_, '_, 'form> {
             }
             Command::ReadEvents => self.form_events(None, line)?,
             Command::ClearEvents => self.project_command(ProjectCommand::ClearEvents, line)?,
-            Command::Exact(on) => self.exact = *on,
+            Command::Exact(on) => {
+                self.exact = *on;
+                self.standard.settings.exact = *on;
+            }
             Command::Deleted(on) => {
                 self.data.set_deleted(*on);
             }
@@ -1243,6 +1291,7 @@ impl<'form> Runtime<'_, '_, 'form> {
                 .collect(),
             startup_work_left: Some(self.string_work_left),
             objects: std::mem::take(&mut self.objects),
+            standard: std::mem::take(&mut self.standard),
             data: self.data.clone(),
         };
         let result = match form {
@@ -1250,6 +1299,8 @@ impl<'form> Runtime<'_, '_, 'form> {
             None => host.read_events(&mut state, self.output, line),
         };
         self.objects = state.objects;
+        self.standard = state.standard;
+        self.exact = self.standard.settings.exact;
         self.handlers.on_error = state.on_error;
         self.handlers.last_message = state.last_message;
         self.string_work_left = state.startup_work_left.unwrap_or(self.string_work_left);
@@ -1297,6 +1348,11 @@ impl<'form> Runtime<'_, '_, 'form> {
     ) -> Result<(), Error> {
         if self.callers.len() >= MAX_CALL_DEPTH {
             return Err(Error::new(line, "routine call depth limit exceeded"));
+        }
+        let procedure = path.to_ascii_uppercase();
+        if let Some(frame) = self.procedure_frame(&procedure) {
+            self.run_database_routine(frame, &procedure, arguments, line)?;
+            return Ok(());
         }
         if let Some(frame) = self.database_routine(path, line)? {
             self.run_database_routine(frame, &path.to_ascii_uppercase(), arguments, line)?;
@@ -1438,13 +1494,25 @@ impl<'form> Runtime<'_, '_, 'form> {
         arguments: Vec<Variable>,
         line: usize,
     ) -> Result<Value, Error> {
-        if !self.program.routines.contains_key(name)
-            && let Some(frame) = self.database_routine(name, line)?
-        {
-            return self.run_database_routine(frame, name, arguments, line);
+        if !self.program.routines.contains_key(name) {
+            let frame = match self.procedure_frame(name) {
+                Some(frame) => Some(frame),
+                None => self.database_routine(name, line)?,
+            };
+            if let Some(frame) = frame {
+                return self.run_database_routine(frame, name, arguments, line);
+            }
         }
         let routine = self.resolve_routine(name, arguments.len(), line)?;
         self.run_routine(name, &routine, arguments)
+    }
+
+    fn procedure_frame(&self, name: &str) -> Option<Arc<ProgramFrame>> {
+        self.standard
+            .procedures
+            .iter()
+            .rev()
+            .find_map(|(_, frame)| frame.routines.contains_key(name).then(|| Arc::clone(frame)))
     }
 
     fn resolve_routine(
@@ -1619,6 +1687,11 @@ impl<'form> Runtime<'_, '_, 'form> {
     }
 
     fn field(&self, alias: Option<&str>, name: &str, line: usize) -> Result<Option<Value>, Error> {
+        if alias.is_none()
+            && let Some(value) = self.transfer_row.as_ref().and_then(|row| row.get(name))
+        {
+            return Ok(Some(value.clone()));
+        }
         let data = self.data.lock();
         let number = match alias {
             Some(alias) => {
@@ -1680,6 +1753,7 @@ impl<'form> Runtime<'_, '_, 'form> {
         let line = expr.line;
         match &expr.kind {
             ExprKind::Literal(value) => Ok(value.clone()),
+            ExprKind::Grouped(expression) => self.eval(expression),
             ExprKind::Macro(name) => {
                 let source = self.macro_value(name, line)?;
                 self.evaluate_text(&source, line)
@@ -1719,6 +1793,11 @@ impl<'form> Runtime<'_, '_, 'form> {
             ExprKind::Unary(op, arg) => match (op, self.eval(arg)?) {
                 (_, Value::Null) => Ok(Value::Null),
                 (Op::Not, Value::Logical(value)) => Ok(Value::Logical(!value)),
+                (Op::Add, Value::Currency(amount)) => Ok(Value::Currency(amount)),
+                (Op::Subtract, Value::Currency(amount)) => amount
+                    .checked_neg()
+                    .map(Value::Currency)
+                    .ok_or_else(|| Error::new(line, "currency result out of range")),
                 (Op::Add, Value::Number(number)) => Ok(Value::Number(number)),
                 (Op::Subtract, Value::Number(number)) => finite(-number, line),
                 _ => Err(Error::new(line, "invalid type for unary operator")),
@@ -1735,7 +1814,11 @@ impl<'form> Runtime<'_, '_, 'form> {
                 self.binary(*op, left, right, line)
             }
             ExprKind::Property(object, name) => {
-                if let ExprKind::Variable(alias) = &object.kind {
+                let root = match &object.kind {
+                    ExprKind::Grouped(root) => root,
+                    _ => object,
+                };
+                if let ExprKind::Variable(alias) = &root.kind {
                     if alias == "_VFP" && name == "ACTIVEFORM" && self.form_method.is_some() {
                         return Ok(if self.form_host(line)?.host.released() {
                             Value::Null
@@ -1763,7 +1846,18 @@ impl<'form> Runtime<'_, '_, 'form> {
             }
             ExprKind::MemberCall(object, name, args) => self.call_member(object, name, args, line),
             ExprKind::Call(function, args) => self.call(*function, args, line),
+            ExprKind::Builtin(name, args) => self.standard_function(name, args, line),
+            ExprKind::Cast(expr, kind) => self.cast_value(expr, *kind, line),
+            ExprKind::ArrayIndex(name, args) => self.array_element(name, args, line),
+            ExprKind::WithReceiver => self
+                .with_receivers
+                .last()
+                .cloned()
+                .ok_or_else(|| Error::new(line, "object member requires a WITH block")),
             ExprKind::RoutineCall(name, args) => {
+                if self.has_array(name) {
+                    return self.array_element(name, args, line);
+                }
                 let routine = self
                     .program
                     .routines
@@ -1772,7 +1866,30 @@ impl<'form> Runtime<'_, '_, 'form> {
                     .transpose()?;
                 let mut bound = Vec::with_capacity(args.len());
                 for expr in args {
-                    bound.push(Variable::new(true, self.eval(expr)?));
+                    let reference = if self.standard.settings.udf_parms
+                        == stdlib::commands::UdfParms::Reference
+                    {
+                        match &expr.kind {
+                            ExprKind::MemoryVariable(name) => self.variable(name),
+                            ExprKind::Variable(name)
+                                if self.field(None, name, expr.line)?.is_none() =>
+                            {
+                                self.variable(name)
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let argument = if let Some(variable) = reference {
+                        Variable {
+                            local: true,
+                            value: Rc::clone(&variable.value),
+                        }
+                    } else {
+                        Variable::new(true, self.eval(expr)?)
+                    };
+                    bound.push(argument);
                 }
                 if let Some(routine) = routine {
                     self.run_routine(name, &routine, bound)
@@ -1789,6 +1906,38 @@ impl<'form> Runtime<'_, '_, 'form> {
         }
         match (left, right) {
             (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
+            (Value::Currency(left), Value::Currency(right))
+                if matches!(op, Op::Add | Op::Subtract) =>
+            {
+                let result = if op == Op::Add {
+                    left.checked_add(right)
+                } else {
+                    left.checked_sub(right)
+                };
+                result
+                    .map(Value::Currency)
+                    .ok_or_else(|| Error::new(line, "currency result out of range"))
+            }
+            (Value::Currency(left), Value::Currency(right))
+                if matches!(
+                    op,
+                    Op::Equal
+                        | Op::ExactEqual
+                        | Op::NotEqual
+                        | Op::Less
+                        | Op::LessEqual
+                        | Op::Greater
+                        | Op::GreaterEqual
+                ) =>
+            {
+                comparison(op, left.cmp(&right), line)
+            }
+            (Value::Currency(left), right) => {
+                self.binary(op, Value::Number(left as f64 / 10_000.0), right, line)
+            }
+            (left, Value::Currency(right)) => {
+                self.binary(op, left, Value::Number(right as f64 / 10_000.0), line)
+            }
             (Value::Number(left), Value::Number(right)) => {
                 let number = match op {
                     Op::Add => left + right,
@@ -1846,6 +1995,10 @@ impl<'form> Runtime<'_, '_, 'form> {
             }
             (Value::Logical(left), Value::Logical(right)) => comparison(op, left.cmp(&right), line),
             (Value::Date(left), Value::Date(right)) => comparison(op, left.cmp(&right), line),
+            (Value::DateTime(left), Value::DateTime(right)) => {
+                comparison(op, left.cmp(&right), line)
+            }
+            (Value::Binary(left), Value::Binary(right)) => comparison(op, left.cmp(&right), line),
             _ => Err(Error::vfp(
                 line,
                 DATA_TYPE_MISMATCH,
@@ -1939,6 +2092,10 @@ impl<'form> Runtime<'_, '_, 'form> {
                     Value::Number(number) => number == 0.0,
                     Value::Logical(logical) => !logical,
                     Value::Date(date) => date == *b"        ",
+                    Value::DateTime(date) => date.date.is_blank(),
+                    Value::Currency(amount) => amount == 0,
+                    Value::Binary(bytes) => bytes.is_empty(),
+                    Value::Array(_) => false,
                     Value::Null
                     | Value::Object(_)
                     | Value::FormObject(..)
@@ -1959,6 +2116,10 @@ impl<'form> Runtime<'_, '_, 'form> {
                         Value::Character(_) => "C",
                         Value::Number(_) => "N",
                         Value::Date(_) => "D",
+                        Value::DateTime(_) => "T",
+                        Value::Currency(_) => "Y",
+                        Value::Binary(_) => "Q",
+                        Value::Array(_) => "A",
                         Value::Logical(_) => "L",
                         Value::Null => "X",
                         Value::Object(_) | Value::FormObject(..) | Value::Exception(_) => "O",
@@ -2428,6 +2589,9 @@ USE
             suppress_on_error: false,
             data: DataSession::default(),
             exact: false,
+            standard: Default::default(),
+            with_receivers: Vec::new(),
+            transfer_row: None,
             steps_left: MAX_STEPS,
             nesting: 0,
             scan: None,

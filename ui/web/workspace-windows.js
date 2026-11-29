@@ -246,6 +246,11 @@
     "table-designer": (s) => ({ x: 96, y: 40, w: Math.min(600, s.w - 120), h: Math.min(360, s.h - 56) }),
     "menu-designer": (s) => ({ x: 112, y: 52, w: Math.min(680, s.w - 136), h: Math.min(440, s.h - 68) }),
     "class-designer": (s) => ({ x: 80, y: 44, w: Math.min(680, s.w - 104), h: Math.min(420, s.h - 60) }),
+    "query-designer": (s) => ({ x: 112, y: 64, w: Math.min(660, s.w - 136), h: Math.min(410, s.h - 80) }),
+    "report-designer": (s) => ({ x: 74, y: 44, w: Math.min(740, s.w - 98), h: Math.min(518, s.h - 60) }),
+    "code-references": (s) => ({ x: 94, y: 76, w: Math.min(730, s.w - 118), h: Math.min(400, s.h - 92) }),
+    "class-browser": (s) => ({ x: 96, y: 54, w: Math.min(700, s.w - 120), h: Math.min(436, s.h - 70) }),
+    "toolbox-window": (s) => ({ x: Math.max(8, s.w - 278), y: 36, w: Math.min(258, s.w - 16), h: Math.min(370, s.h - 52) }),
     "debugger-window": (s) => ({ x: 24, y: 20, w: Math.min(900, s.w - 48), h: Math.min(580, s.h - 36) }),
     "report-preview": (s) => ({ x: 56, y: 28, w: Math.min(720, s.w - 80), h: Math.min(560, s.h - 44) }),
   };

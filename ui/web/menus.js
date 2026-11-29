@@ -135,7 +135,8 @@
       case "align-left": case "align-right": case "align-top": case "align-bottom":
       case "center-horizontal": case "center-vertical": return state.designerSelection;
       case "same-width": case "same-height": return state.designerMultiple;
-      case "document-view": return true;
+      case "document-view": case "toolbox": return true;
+      case "code-references": case "class-browser": return state.project;
       case "debugger": return true;
       case "report-preview": return state.report;
       case "debug-resume": case "debug-over": case "debug-into": case "debug-cancel": return state.debugPaused;
@@ -154,7 +155,7 @@
       case "toggle-form-controls": return state.formControls;
       case "layout-toolbar": return state.layoutToolbar;
       case "data-session-toggle": return state.dataSessionOpen;
-      case "toolbox": return false;
+      case "toolbox": return state.toolboxOpen;
       default: return null;
     }
   }

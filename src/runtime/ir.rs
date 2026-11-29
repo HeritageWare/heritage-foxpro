@@ -9,6 +9,8 @@ use std::sync::Arc;
 
 use crate::data_session::EngineBehavior;
 
+use super::stdlib::commands::{Pretext, TextOptions};
+use super::stdlib::filesys::CastType;
 use super::syntax::*;
 use super::{Error, ProjectHost};
 
@@ -410,10 +412,39 @@ structure!(FieldDefinition {
     decimals
 });
 
+structure!(Target { name, indices });
+structure!(TextOptions {
+    target,
+    additive,
+    merge,
+    no_show,
+    flags,
+    pretext
+});
+impl Wire for StandardStatement {
+    fn encode(&self, out: &mut Vec<u8>) -> Result<(), Error> {
+        self.source.encode(out)
+    }
+
+    fn decode(input: &mut Input<'_>) -> Result<Self, Error> {
+        let source = String::decode(input)?;
+        let command = parse_standard_command(&source).map_err(|_| invalid())?;
+        Ok(Self { source, command })
+    }
+}
+
+opcodes!(ArrayScope { 0 => Existing, 1 => Local, 2 => Private, 3 => Public });
+opcodes!(Pretext { 0 => Flags(flags), 1 => Prefix(prefix), 2 => Expression(source) });
+opcodes!(CastType {
+    0 => Character { width }, 1 => Numeric { width, decimals }, 2 => Integer,
+    3 => Logical, 4 => Currency, 5 => Date, 6 => Blob,
+});
+
 opcodes!(ExprKind {
     0 => Literal(value), 1 => Variable(name), 2 => MemoryVariable(name), 3 => Macro(name),
     4 => Unary(op, arg), 5 => Binary(op, left, right), 6 => Call(function, args),
     7 => RoutineCall(name, args), 8 => Property(object, name), 9 => MemberCall(object, name, args),
+    10 => Builtin(name, args), 11 => ArrayIndex(name, args), 12 => Cast(expr, kind), 13 => WithReceiver, 14 => Grouped(expr),
 });
 opcodes!(Argument { 0 => Value(expr), 1 => Reference(name, line) });
 opcodes!(AreaSelector { 0 => Number(number), 1 => Alias(name) });
@@ -462,6 +493,9 @@ opcodes!(Command {
     41 => ReadEvents, 42 => ClearEvents, 43 => MultiLocks(on),
     44 => Transaction(action), 45 => OpenDatabase(path), 46 => SetDatabase(name),
     47 => CloseDatabases, 48 => Mutation(table, mutation), 49 => Report(name, output, preview),
+    50 => StoreTargets(targets, expr), 51 => Dimension(scope, targets), 52 => Standard(command),
+    53 => Scan(scope, body), 54 => Text(options, body), 55 => With(expr, body),
+    56 => ForEach(name, collection, body),
 });
 
 #[cfg(test)]

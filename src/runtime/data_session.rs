@@ -27,6 +27,7 @@ pub struct DataSession(Arc<Mutex<State>>);
 pub(super) struct State {
     pub(super) areas: HashMap<u16, WorkArea>,
     pub(super) active: u16,
+    next_open_order: u64,
     pub(super) deleted: bool,
     pub(super) engine_behavior: EngineBehavior,
     pub(super) multilocks: bool,
@@ -40,6 +41,7 @@ impl Default for State {
         Self {
             areas: HashMap::new(),
             active: 1,
+            next_open_order: 0,
             deleted: false,
             engine_behavior: EngineBehavior::V90,
             multilocks: false,
@@ -419,6 +421,11 @@ impl State {
         self.validate_insert(number, alias.as_deref(), &table)?;
         let mut area = WorkArea::new(alias, table.into_owned(), self.deleted);
         area.path = path;
+        area.open_order = self.next_open_order;
+        self.next_open_order = self
+            .next_open_order
+            .checked_add(1)
+            .ok_or("work area order limit exceeded")?;
         self.areas.insert(number, area);
         Ok(&self.areas[&number])
     }
@@ -595,6 +602,7 @@ pub(super) struct TableUpdate {
 #[derive(Clone, Debug)]
 pub(super) struct WorkArea {
     pub(super) alias: Option<String>,
+    pub(super) open_order: u64,
     pub(super) path: Option<String>,
     pub(super) database: Option<std::path::PathBuf>,
     pub(super) table: Arc<Table<'static>>,
@@ -617,6 +625,7 @@ impl WorkArea {
         let count = table.record_count;
         let mut area = Self {
             alias,
+            open_order: 0,
             path: None,
             database: None,
             table: Arc::new(table),

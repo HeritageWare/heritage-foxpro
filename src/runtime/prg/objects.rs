@@ -175,6 +175,51 @@ impl Objects {
             .ok_or_else(|| Error::new(line, "object is no longer available"))
     }
 
+    pub(super) fn members(
+        &self,
+        id: ObjectId,
+        line: usize,
+    ) -> Result<Vec<(String, super::stdlib::arrays::MemberKind)>, Error> {
+        use super::stdlib::arrays::MemberKind;
+        let instance = self.instance(id, line)?;
+        let mut members = std::collections::BTreeMap::new();
+        for (name, value) in &instance.properties {
+            let kind = if matches!(value, Value::Object(_)) && name != "PARENT" {
+                MemberKind::Object
+            } else {
+                MemberKind::Property
+            };
+            members.insert(name.clone(), kind);
+        }
+        let mut class = instance.class.as_ref();
+        while let Some(definition) = class {
+            for name in definition.definition.class.methods.keys() {
+                members.entry(name.clone()).or_insert(MemberKind::Method);
+            }
+            class = definition.parent.as_ref();
+        }
+        Ok(members.into_iter().collect())
+    }
+
+    pub(super) fn empty_object(&mut self, line: usize) -> Result<ObjectId, Error> {
+        if self.instances.len() >= MAX_OBJECTS {
+            return Err(Error::new(line, "object heap limit exceeded"));
+        }
+        let id = ObjectId(self.next_id);
+        self.next_id = self
+            .next_id
+            .checked_add(1)
+            .ok_or_else(|| Error::new(line, "object identity limit exceeded"))?;
+        self.instances.insert(
+            id,
+            Instance {
+                class: None,
+                properties: HashMap::new(),
+            },
+        );
+        Ok(id)
+    }
+
     fn find(&self, source: &str, name: &str, visible: bool) -> Option<Definition> {
         self.definitions
             .get(source)
@@ -256,7 +301,7 @@ impl Runtime<'_, '_, '_> {
         }
     }
 
-    fn load_library(
+    pub(super) fn load_library(
         &mut self,
         library: &str,
         source: &Arc<str>,
@@ -311,7 +356,17 @@ impl Runtime<'_, '_, '_> {
         depth: usize,
         line: usize,
     ) -> Result<Option<Arc<Resolved>>, Error> {
-        if let Some(definition) = self.objects.find(source, name, !external) {
+        let definition = self.objects.find(source, name, !external).or_else(|| {
+            if external {
+                return None;
+            }
+            self.standard
+                .class_libraries
+                .iter()
+                .rev()
+                .find_map(|(_, source)| self.objects.find(source, name, false))
+        });
+        if let Some(definition) = definition {
             return self.resolve_definition(definition, depth, line).map(Some);
         }
         if !external && native_class(name) {
@@ -591,7 +646,8 @@ impl Runtime<'_, '_, '_> {
 fn native_class(name: &str) -> bool {
     matches!(
         name,
-        "CUSTOM"
+        "EMPTY"
+            | "CUSTOM"
             | "SESSION"
             | "FORM"
             | "CONTAINER"

@@ -496,6 +496,10 @@
   }
 
   function currentRunTarget() {
+    if (mdi()?.active === queryWindow && queryState) {
+      const { project, entry, loaded, saving } = queryState;
+      return { project, entry, dirty: queryDirty() || !loaded || saving || !querySql.value.trim() };
+    }
     const doc = activeDocument();
     if (doc === "designer") return { project: window.formDesigner.project, entry: window.formDesigner.member, dirty: window.formDesigner.dirty };
     if (doc === "code") return { project: window.codeEditor.project, entry: window.codeEditor.member, dirty: window.codeEditor.dirty };
@@ -511,6 +515,7 @@
   }
 
   function updateUI() {
+    updateQueryControls();
     const entry = selectedEntry();
     modifyButton.disabled = !canModify(entry);
     const context = contextAction();
@@ -540,7 +545,7 @@
       runnable: canRun(entry) && !running,
       modifiable: canModify(entry),
       designer: window.formDesigner.open,
-      dirty: window.formDesigner.dirty || window.codeEditor.dirty,
+      dirty: window.formDesigner.dirty || window.codeEditor.dirty || queryDirty() || Boolean(reportDesign?.dirty),
     });
   }
 
@@ -556,6 +561,8 @@
 
   async function selectProject(id) {
     projectRequest?.abort();
+    closeReferences();
+    closeClassBrowser();
     setProjectCollapsed(false);
     project = id;
     entries = [];
@@ -699,13 +706,26 @@
     if (kind === "table") return void openTableDesigner(entry);
     if (kind === "menu") return void openMenuDesigner(entry);
     if (kind === "class") return void openClassDesigner(entry);
-    const { editor, busy, win } = editorFor(entry);
-    if (busy) {
-      mdi().activate(win);
-      return;
+    if (kind === "query") return void openQueryDesigner(entry);
+    if (kind === "report") return void openReportDesigner(entry);
+    return openMemberEditor(entry);
+  }
+
+  async function openMemberEditor(entry, id = project, line = 0) {
+    const { editor, win } = editorFor(entry);
+    const isCurrent = () => editor.member?.id === entry.id && editor.project === id && !editor.method;
+    if (!isCurrent()) {
+      if (editor.active || editor.open === true) {
+        editor.close();
+        if (editor.active || editor.open === true) return false;
+      }
+      if (entry.view === "source") await editor.open(id, entry, updateUI, updateUI);
+      else await editor.show(id, entry, updateUI, updateUI);
     }
-    if (entry.view === "source") editor.open(project, entry, updateUI, updateUI);
-    else editor.show(project, entry, updateUI, updateUI);
+    if (!isCurrent()) return false;
+    mdi().open(win);
+    if (entry.view === "source" && line > 0) editor.jumpToLine(line);
+    return true;
   }
 
   // Catalog, Open and Create ------------------------------------------------------
@@ -1472,11 +1492,13 @@
   document.addEventListener("mdi-activate", scheduleDocumentView);
 
   // Designers shared helpers ---------------------------------------------------------------
-  // MODIFY STRUCTURE, MODIFY MENU and MODIFY CLASS open non-modal MDI designers inside _SCREEN.
-  const DESIGNER_KIND = { dbf: "table", mnx: "menu", vcx: "class" };
+  // Member-specific designers and tools open inside _SCREEN.
+  const DESIGNER_KIND = { dbf: "table", mnx: "menu", vcx: "class", qpr: "query", frx: "report" };
   const DESIGNER_TITLES = {
     "table-designer": "Table Designer", "menu-designer": "Menu Designer", "class-designer": "Class Designer",
-    "debugger-window": "Debugger", "report-preview": "Report Preview",
+    "query-designer": "Query Designer", "report-designer": "Report Designer", "report-preview": "Report Preview",
+    "code-references": "Code References", "class-browser": "Class Browser", "toolbox-window": "Toolbox",
+    "debugger-window": "Debugger",
   };
 
   function extensionOf(entry) {
@@ -1502,11 +1524,13 @@
     return designerDirty() ? `${DESIGNER_TITLES[id]} · Unsaved` : DESIGNER_TITLES[id];
   }
 
-  // Returns null when the active window is not a Table or Menu Designer.
+  // Returns null for windows without an editable designer document.
   function designerDirty() {
     const id = mdi()?.active?.id;
     if (id === "table-designer") return Boolean(tableState?.dirty);
     if (id === "menu-designer") return Boolean(menuState?.dirty);
+    if (id === "query-designer") return queryDirty();
+    if (id === "report-designer") return Boolean(reportDesign?.dirty);
     return null;
   }
 
@@ -2038,11 +2062,14 @@
     $("class-designer-code").disabled = !classState?.method || classState.busy;
   }
 
-  async function openClassDesigner(entry, id = project) {
+  async function openClassDesigner(entry, id = project, target = null) {
+    const indexOfClass = (classes) => classes.findIndex((item) => typeof target === "number"
+      ? item.row === target : item.name.toLowerCase() === target?.toLowerCase());
     if (classState?.busy) return;
     if (classState && classWindow.open) {
       if (classState.entry.id === entry.id && classState.project === id) {
-        mdi().activate(classWindow);
+        mdi().open(classWindow);
+        if (target !== null) selectClass(indexOfClass(classState.classes));
         return;
       }
       if (!closeClassDesigner()) return;
@@ -2058,7 +2085,7 @@
       owner.id = data.id;
       owner.path = data.path ?? "";
       owner.classes = data.classes ?? [];
-      owner.selected = owner.classes.length ? 0 : -1;
+      owner.selected = owner.classes.length ? Math.max(0, indexOfClass(owner.classes)) : -1;
       status(classStatus, owner.classes.length ? `${owner.classes.length} classes` : "This class library has no classes.");
     } catch (error) {
       if (classState === owner) status(classStatus, error.message, true);
@@ -2443,6 +2470,375 @@
     closeDebugger();
   });
 
+  // Query Designer --------------------------------------------------------------
+  const queryWindow = $("query-designer");
+  const queryCriteria = $("query-designer-criteria");
+  const querySql = $("query-designer-sql");
+  const queryStatus = $("query-designer-status");
+  let queryState = null;
+
+  function queryDirty() {
+    return Boolean(queryState?.loaded && querySql.value !== queryState.source);
+  }
+
+  function updateQueryControls() {
+    const ready = Boolean(queryState?.loaded && !queryState.saving);
+    queryCriteria.disabled = !ready || !queryState.parts;
+    querySql.disabled = !ready;
+    $("query-designer-save").disabled = !ready || !queryDirty() || !querySql.value.trim();
+    $("query-designer-run").disabled = !ready || queryDirty() || !querySql.value.trim() || running;
+  }
+
+  // Only map statements the criteria can represent. Quoted values and nested
+  // expressions may contain clause keywords, so only inspect top-level tokens.
+  function queryParts(source) {
+    const prefix = source.match(/^(?:[ \t]*(?:(?:\*|&&|--|NOTE\b)[^\n]*)?\r?\n)*/i)[0];
+    const sql = source.slice(prefix.length).trim();
+    const parts = { prefix, tables: "", fields: "", filter: "", orderBy: "", into: "", distinct: false };
+    if (!sql) return parts;
+    const select = sql.match(/^SELECT\b(?:\s+DISTINCT\b)?/i);
+    if (!select) return null;
+    parts.distinct = /DISTINCT$/i.test(select[0]);
+    const tokens = /'(?:[^']|'')*'|"(?:[^"]|"")*"|\[[^\]]*\]|\{[^}]*\}|&&|--|[A-Za-z_][\w]*|[().;'"[\]]/g;
+    tokens.lastIndex = select[0].length;
+    let depth = 0;
+    let start = tokens.lastIndex;
+    let clause = "fields";
+    let end = sql.length;
+    const clauseNames = { FROM: "tables", WHERE: "filter", ORDER: "orderBy", INTO: "into" };
+    const clauseOrder = Object.values(clauseNames);
+    const read = (stop) => sql.slice(start, stop).replace(/[ \t]*;[ \t]*\r?\n[ \t]*/g, " ").trim();
+    if (/^\s+(?:TOP|ALL)\b/i.test(sql.slice(start))) return null;
+    for (const token of sql.matchAll(tokens)) {
+      const word = token[0].toUpperCase();
+      if (word === "&&" || word === "--" || /^['"\[\]]$/.test(word)) return null;
+      if (word === "(") depth++;
+      if (word === ")") depth--;
+      if (depth < 0) return null;
+      if (depth || sql[token.index - 1] === "." || sql[token.index + word.length] === ".") continue;
+      if (word === ";") {
+        const rest = sql.slice(token.index + 1);
+        if (!rest.trim()) {
+          end = token.index;
+          break;
+        }
+        if (/^[ \t]*\r?\n/.test(rest)) continue;
+        return null;
+      }
+      if (token.index < start) continue;
+      if (["GROUP", "HAVING", "UNION"].includes(word)) return null;
+      const next = Object.hasOwn(clauseNames, word) ? clauseNames[word] : "";
+      if (!next) continue;
+      const stop = token.index + word.length;
+      const by = word === "ORDER" ? sql.slice(stop).match(/^\s+BY\b/i) : null;
+      if (word === "ORDER" && !by) continue;
+      if (clauseOrder.indexOf(next) <= clauseOrder.indexOf(clause)) return null;
+      parts[clause] = read(token.index);
+      clause = next;
+      start = stop + (by?.[0].length ?? 0);
+    }
+    if (depth !== 0) return null;
+    parts[clause] = read(end);
+    return parts;
+  }
+
+  function showQueryParts(fallback = {}) {
+    const display = queryState.parts ?? fallback;
+    for (const control of queryCriteria.elements) {
+      const value = display[control.name];
+      if (control.type === "checkbox") control.checked = Boolean(value);
+      else control.value = Array.isArray(value) ? value.join(", ") : value ?? "";
+    }
+  }
+
+  function queryChanged() {
+    status(queryStatus, queryState.parts
+      ? (queryDirty() ? "Unsaved changes." : "")
+      : "Edit this statement in SQL Preview.");
+    updateUI();
+  }
+
+  function loadQuery(data) {
+    querySql.value = data.source;
+    queryState.source = querySql.value;
+    queryState.baseline = data;
+    queryState.parts = queryParts(querySql.value);
+    queryState.loaded = true;
+    showQueryParts(data);
+  }
+
+  async function openQueryDesigner(entry, id = project) {
+    if (queryState?.entry.id === entry.id && queryState.project === id && (queryState.loaded || queryWindow.hasAttribute("aria-busy"))) {
+      mdi().open(queryWindow);
+      return;
+    }
+    if (!closeQueryDesigner()) return;
+    const owner = queryState = { project: id, entry, loaded: false, saving: false, source: "", parts: null };
+    $("query-designer-title").textContent = `Query Designer - ${baseName(entry.name)}`;
+    querySql.value = "";
+    showQueryParts();
+    status(queryStatus, "Reading query…");
+    queryWindow.setAttribute("aria-busy", "true");
+    mdi().open(queryWindow, false);
+    try {
+      const data = await post("/api/query-designer/open", `${id}\n${entry.id}`);
+      if (queryState !== owner) return;
+      loadQuery(data);
+      queryChanged();
+      if (mdi().active === queryWindow) (owner.parts ? queryCriteria.elements.tables : querySql).focus({ preventScroll: true });
+    } catch (error) {
+      if (queryState === owner) status(queryStatus, error.message, true);
+    } finally {
+      if (queryState === owner) queryWindow.removeAttribute("aria-busy");
+    }
+  }
+
+  function closeQueryDesigner() {
+    if (queryState?.saving || (queryDirty() && !window.confirm("Discard unsaved query changes?"))) return false;
+    queryState = null;
+    queryWindow.removeAttribute("aria-busy");
+    if (queryWindow.open) queryWindow.close();
+    return true;
+  }
+
+  async function saveQueryDesigner() {
+    const owner = queryState;
+    if ($("query-designer-save").disabled) return false;
+    owner.saving = true;
+    queryWindow.setAttribute("aria-busy", "true");
+    updateUI();
+    status(queryStatus, "Saving query…");
+    try {
+      const data = await post("/api/query-designer/save", `${owner.project}\n${owner.entry.id}\n${querySql.value}`);
+      loadQuery(data);
+      status(queryStatus, "Query saved.");
+      return true;
+    } catch (error) {
+      status(queryStatus, error.message, true);
+      return false;
+    } finally {
+      owner.saving = false;
+      queryWindow.removeAttribute("aria-busy");
+      updateUI();
+    }
+  }
+
+  queryCriteria.addEventListener("input", (event) => {
+    const parts = queryState?.parts;
+    if (!parts || queryCriteria.disabled) return;
+    const { name, type, value, checked } = event.target;
+    parts[name] = type === "checkbox" ? checked : value;
+    const lines = [`SELECT ${parts.distinct ? "DISTINCT " : ""}${parts.fields.trim() || "*"}`];
+    if (parts.tables.trim()) lines.push(`FROM ${parts.tables.trim()}`);
+    if (parts.filter.trim()) lines.push(`WHERE ${parts.filter.trim()}`);
+    if (parts.orderBy.trim()) lines.push(`ORDER BY ${parts.orderBy.trim()}`);
+    if (parts.into.trim()) lines.push(`INTO ${parts.into.trim()}`);
+    querySql.value = parts.prefix + lines.join(" ;\n");
+    queryChanged();
+  });
+  querySql.addEventListener("input", () => {
+    if (!queryState?.loaded || queryState.saving) return;
+    queryState.parts = queryParts(querySql.value);
+    showQueryParts();
+    queryChanged();
+  });
+  $("query-designer-save").addEventListener("click", saveQueryDesigner);
+  $("query-designer-run").addEventListener("click", () => runMember(queryState.entry, queryState.project));
+
+  // Report Designer -------------------------------------------------------------
+  const reportDesignWindow = $("report-designer");
+  const reportCanvas = $("report-designer-canvas");
+  const reportInspector = $("report-designer-inspector");
+  const reportDesignStatus = $("report-designer-status");
+  const reportBands = new Map([
+    ["title", "Title"], ["pageHeader", "Page Header"], ["detail", "Detail"],
+    ["pageFooter", "Page Footer"], ["summary", "Summary"],
+  ]);
+  let reportDesign = null;
+  reportInspector.elements.band.replaceChildren(...Array.from(reportBands, ([kind, name]) => new Option(name, kind)));
+
+  function renderReportCanvas() {
+    const owner = reportDesign;
+    if (!owner?.loaded) {
+      reportCanvas.replaceChildren();
+      return;
+    }
+    const { items, bands, scale, selected } = owner;
+    const width = items.reduce((extent, item) => Math.max(extent, (item.x + item.width) * scale), 360);
+    reportCanvas.style.width = `${Math.min(100000, width)}px`;
+    reportCanvas.replaceChildren(...Array.from(reportBands, ([kind, title]) => {
+      const section = element("section", "", "report-band");
+      section.dataset.band = kind;
+      const bandItems = items.filter((item) => item.band === kind);
+      const height = bandItems.reduce((extent, item) => Math.max(extent, item.y + item.height), bands.get(kind) ?? 0);
+      const surface = element("div", "", "report-band-surface");
+      surface.style.height = `${Math.min(100000, Math.max(24, height * scale))}px`;
+      for (const item of bandItems) {
+        const label = item.kind === "label" ? item.expr.replace(/^(["'])(.*)\1$/, "$2") : item.expr;
+        const button = element("button", item.kind === "line" ? "" : label, `report-item report-item-${item.kind}`);
+        button.type = "button";
+        button.setAttribute("aria-label", `${item.kind} ${label}`.trim());
+        button.setAttribute("aria-pressed", String(item === selected));
+        button.disabled = owner.saving;
+        button.style.left = `${item.x * scale}px`;
+        button.style.top = `${item.y * scale}px`;
+        button.style.width = `${Math.max(8, item.width * scale)}px`;
+        button.style.height = `${Math.max(item.kind === "line" ? 8 : 16, item.height * scale)}px`;
+        button.addEventListener("click", () => {
+          if (owner.saving) return;
+          owner.selected = item;
+          reportCanvas.querySelector('[aria-pressed="true"]')?.setAttribute("aria-pressed", "false");
+          button.setAttribute("aria-pressed", "true");
+          showReportInspector();
+        });
+        surface.append(button);
+      }
+      section.append(surface, element("h3", title, "report-band-caption"));
+      return section;
+    }));
+  }
+
+  function showReportInspector() {
+    const selected = reportDesign?.selected;
+    for (const control of reportInspector.elements) control.value = selected?.[control.name] ?? "";
+    updateReportControls();
+  }
+
+  function updateReportControls() {
+    const ready = Boolean(reportDesign?.loaded && !reportDesign.saving);
+    const editable = ready && Boolean(reportDesign.selected);
+    reportInspector.disabled = !editable;
+    $("report-designer-add-label").disabled = !ready;
+    $("report-designer-add-field").disabled = !ready;
+    $("report-designer-delete").disabled = !editable;
+    $("report-designer-save").disabled = !ready || !reportDesign.dirty;
+    $("report-designer-preview").disabled = !ready;
+  }
+
+  function loadReportDesign(data, previous) {
+    const owner = reportDesign;
+    owner.bands = new Map(data.bands.map((band) => [band.kind, band.height]));
+    owner.items = data.items.map((item) => ({ ...item }));
+    owner.scale ??= 360 / owner.items.reduce((extent, item) => Math.max(extent, item.x + item.width), 6000);
+    owner.selected = previous ? owner.items.filter((item) => item.band === previous.band)[previous.index] ?? null : null;
+    owner.loaded = true;
+    owner.dirty = false;
+    owner.baseline = data;
+    showReportInspector();
+    renderReportCanvas();
+  }
+
+  async function openReportDesigner(entry, id = project) {
+    if (reportDesign?.entry.id === entry.id && reportDesign.project === id &&
+        (reportDesign.loaded || reportDesignWindow.hasAttribute("aria-busy"))) {
+      mdi().open(reportDesignWindow);
+      return;
+    }
+    if (!closeReportDesigner()) return;
+    const owner = reportDesign = { project: id, entry, loaded: false, saving: false, selected: null, dirty: false };
+    $("report-designer-title").textContent = `Report Designer - ${baseName(entry.name)}`;
+    renderReportCanvas();
+    showReportInspector();
+    status(reportDesignStatus, "Reading report…");
+    reportDesignWindow.setAttribute("aria-busy", "true");
+    mdi().open(reportDesignWindow, false);
+    try {
+      const data = await post("/api/report-designer/open", `${id}\n${entry.id}`);
+      if (reportDesign !== owner) return;
+      loadReportDesign(data);
+      status(reportDesignStatus, "");
+    } catch (error) {
+      if (reportDesign === owner) status(reportDesignStatus, error.message, true);
+    } finally {
+      if (reportDesign === owner) reportDesignWindow.removeAttribute("aria-busy");
+    }
+  }
+
+  function closeReportDesigner() {
+    if (reportDesign?.saving || (reportDesign?.dirty && !window.confirm("Discard unsaved report changes?"))) return false;
+    reportDesign = null;
+    reportDesignWindow.removeAttribute("aria-busy");
+    if (reportDesignWindow.open) reportDesignWindow.close();
+    return true;
+  }
+
+  function reportChanged() {
+    reportDesign.dirty = true;
+    status(reportDesignStatus, "Unsaved changes.");
+    renderReportCanvas();
+    updateReportControls();
+    updateUI();
+  }
+
+  function addReportItem(kind) {
+    const owner = reportDesign;
+    const band = owner.selected?.band ?? "detail";
+    const y = owner.items.filter((item) => item.band === band)
+      .reduce((end, item) => Math.max(end, item.y + item.height), 0);
+    const item = {
+      band, kind, expr: kind === "label" ? '"Label"' : "0",
+      x: 0, y, width: Math.round(100 / owner.scale), height: Math.round(18 / owner.scale),
+    };
+    owner.items.push(item);
+    owner.selected = item;
+    showReportInspector();
+    reportChanged();
+    reportInspector.elements.expr.focus();
+  }
+
+  async function saveReportDesigner() {
+    const owner = reportDesign;
+    if (!owner?.loaded || owner.saving || !owner.dirty) return;
+    if (!Array.from(reportInspector.elements).every((control) => control.reportValidity())) return;
+    if (owner.items.some(({ expr }) => /[\t\r\n]/.test(expr))) {
+      status(reportDesignStatus, "Expressions must fit on one line and contain no tabs.", true);
+      return;
+    }
+    const items = owner.items.map(({ band, kind, expr, x, y, width, height }) =>
+      [band, kind, expr, x, y, width, height].join("\t"));
+    const band = owner.selected?.band;
+    const previous = band ? { band, index: owner.items.filter((item) => item.band === band).indexOf(owner.selected) } : null;
+    owner.saving = true;
+    reportDesignWindow.setAttribute("aria-busy", "true");
+    updateReportControls();
+    updateUI();
+    status(reportDesignStatus, "Saving report…");
+    try {
+      const data = await post("/api/report-designer/save", `${owner.project}\n${owner.entry.id}\n${items.join("\n")}`);
+      loadReportDesign(data, previous);
+      status(reportDesignStatus, "Report saved.");
+    } catch (error) {
+      status(reportDesignStatus, error.message, true);
+    } finally {
+      owner.saving = false;
+      reportDesignWindow.removeAttribute("aria-busy");
+      updateReportControls();
+      renderReportCanvas();
+      updateUI();
+    }
+  }
+
+  reportInspector.addEventListener("input", (event) => {
+    const owner = reportDesign;
+    const control = event.target;
+    if (!owner?.selected || owner.saving || !control.checkValidity()) return;
+    owner.selected[control.name] = control.type === "number" ? control.valueAsNumber : control.value;
+    reportChanged();
+  });
+  $("report-designer-add-label").addEventListener("click", () => addReportItem("label"));
+  $("report-designer-add-field").addEventListener("click", () => addReportItem("field"));
+  $("report-designer-delete").addEventListener("click", () => {
+    reportDesign.items = reportDesign.items.filter((item) => item !== reportDesign.selected);
+    reportDesign.selected = null;
+    showReportInspector();
+    reportChanged();
+  });
+  $("report-designer-save").addEventListener("click", saveReportDesigner);
+  $("report-designer-preview").addEventListener("click", () => {
+    if (reportDesign.dirty) status(reportDesignStatus, "Preview uses the saved report.");
+    openReportPreview(reportDesign.entry, reportDesign.project);
+  });
+
   // Report Preview (REPORT FORM … PREVIEW) ----------------------------------------------------
   const reportWindow = $("report-preview");
   const reportDesk = $("report-preview-desk");
@@ -2526,6 +2922,276 @@
     closeReportPreview();
   });
 
+  // Code References -------------------------------------------------------------
+  const referenceWindow = $("code-references");
+  const referenceSearch = $("code-references-search");
+  const referenceResults = $("code-references-results");
+  const referenceStatus = $("code-references-status");
+  let referenceRequest = null;
+
+  function showReferences() {
+    if (project === null) return;
+    mdi().open(referenceWindow, false);
+    referenceSearch.elements.query.focus();
+  }
+
+  function closeReferences() {
+    referenceRequest = null;
+    referenceResults.replaceChildren();
+    referenceWindow.removeAttribute("aria-busy");
+    status(referenceStatus, "");
+    if (referenceWindow.open) referenceWindow.close();
+  }
+
+  async function openReference(match, id) {
+    const entry = entries.find((item) => item.id === match.memberId && item.available);
+    if (id !== project || !entry) {
+      status(referenceStatus, "This project member is no longer available.", true);
+      return;
+    }
+    switch (extensionOf(entry)) {
+      case "prg": case "qpr": case "scx":
+        if (!await openMemberEditor(entry, id, match.line) && referenceWindow.open && project === id) {
+          status(referenceStatus, `Could not open ${baseName(entry.name)}.`, true);
+        }
+        break;
+      case "vcx": await openClassDesigner(entry, id, match.location.split(".")[0]); break;
+      case "mnx": await openMenuDesigner(entry, id); break;
+      case "frx": await openReportDesigner(entry, id); break;
+    }
+  }
+
+  function referenceRow(match, id) {
+    const row = document.createElement("tr");
+    const file = row.insertCell();
+    const button = element("button", match.path, "reference-file");
+    button.type = "button";
+    file.append(button);
+    row.insertCell().textContent = match.kind.toUpperCase();
+    row.insertCell().textContent = match.location === "source" ? `Line ${match.line}` : `${match.location}, line ${match.line}`;
+    row.insertCell().textContent = match.snippet;
+    row.addEventListener("click", () => openReference(match, id));
+    return row;
+  }
+
+  referenceSearch.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (project === null || !referenceWindow.open) return;
+    const { query, matchCase } = referenceSearch.elements;
+    if (!query.value.trim()) return status(referenceStatus, "Enter text to search for.", true);
+    const owner = referenceRequest = { project };
+    referenceResults.replaceChildren();
+    referenceWindow.setAttribute("aria-busy", "true");
+    status(referenceStatus, "Searching project…");
+    try {
+      const data = await post("/api/code-references/search", `${owner.project}\n${query.value}\n${matchCase.checked ? "1" : "0"}`);
+      if (referenceRequest !== owner) return;
+      referenceResults.replaceChildren(...data.matches.map((match) => referenceRow(match, owner.project)));
+      status(referenceStatus, data.count === 1 ? "1 match" : `${data.count} matches`);
+    } catch (error) {
+      if (referenceRequest === owner) status(referenceStatus, error.message, true);
+    } finally {
+      if (referenceRequest === owner) referenceWindow.removeAttribute("aria-busy");
+    }
+  });
+
+  // Class Browser ---------------------------------------------------------------
+  const browserWindow = $("class-browser");
+  const browserLibraries = $("class-browser-libraries");
+  const browserInfo = $("class-browser-info");
+  const browserProperties = $("class-browser-properties").tBodies[0];
+  const browserMethods = $("class-browser-methods");
+  const browserStatus = $("class-browser-status");
+  const browserModify = $("class-browser-modify");
+  let classBrowser = null;
+
+  function selectBrowserClass(library, item, button) {
+    classBrowser?.selected?.button.removeAttribute("aria-current");
+    if (classBrowser) classBrowser.selected = item ? { library, item, button } : null;
+    button?.setAttribute("aria-current", "true");
+    const facts = item ? [
+      ["Name", item.name], ["Base Class", item.base], ["Parent Class", item.parentClass || item.base],
+      ["Parent Library", item.parentLibrary],
+    ].filter(([, value]) => value) : [];
+    browserInfo.replaceChildren(...facts.flatMap(([name, value]) => [element("dt", name), element("dd", value)]));
+    browserProperties.replaceChildren(...(item?.properties ?? []).map(([name, value]) => {
+      const row = document.createElement("tr");
+      row.append(element("td", name), element("td", value, "pane-value"));
+      return row;
+    }));
+    browserMethods.replaceChildren(...(item?.methods ?? []).map((method) => {
+      const row = element("li", "", "cd-option");
+      row.append(icon("method-box"), element("span", method, "cd-name"));
+      return row;
+    }));
+    browserModify.disabled = !item;
+  }
+
+  function classLibraryTree(library) {
+    const details = document.createElement("details");
+    details.open = true;
+    const caption = element("summary", "", "tool-disclosure");
+    caption.title = library.path;
+    caption.append(icon("classlib-vcx"), element("span", baseName(library.path)));
+    details.append(caption);
+
+    const names = new Map(library.classes.map((item) => [item.name.toLowerCase(), item]));
+    const children = new Map();
+    const parentPath = (path) => path.replaceAll("\\", "/").replace(/^\.\//, "").toLowerCase();
+    const libPath = parentPath(library.path);
+    for (const item of library.classes) {
+      const path = parentPath(item.parentLibrary);
+      const external = path && path !== libPath && path !== baseName(libPath);
+      const parent = external ? `${item.parentClass} (${baseName(item.parentLibrary)})`
+        : names.get(item.parentClass.toLowerCase());
+      const key = parent !== item ? parent : undefined;
+      if (!children.has(key)) children.set(key, []);
+      children.get(key).push(item);
+    }
+
+    const rendered = new Set();
+    function branch(list, item) {
+      if (rendered.has(item)) return;
+      rendered.add(item);
+      const node = list.appendChild(document.createElement("li"));
+      const button = element("button", "", "cd-option class-browser-class");
+      button.type = "button";
+      button.append(icon("classlib-vcx"), element("span", item.name, "cd-name"));
+      button.addEventListener("click", () => selectBrowserClass(library, item, button));
+      node.append(button);
+      if (!classBrowser.selected) selectBrowserClass(library, item, button);
+      if (children.has(item)) {
+        const descendants = node.appendChild(document.createElement("ul"));
+        for (const child of children.get(item)) branch(descendants, child);
+      }
+    }
+
+    const root = details.appendChild(document.createElement("ul"));
+    for (const item of children.get(undefined) ?? []) branch(root, item);
+    for (const [key, items] of children) {
+      if (typeof key !== "string") continue;
+      const external = root.appendChild(element("li", key, "class-browser-parent"));
+      const list = external.appendChild(document.createElement("ul"));
+      for (const item of items) branch(list, item);
+    }
+    // A cycle has no root. Show its classes once without following the loop.
+    for (const item of library.classes) branch(root, item);
+    return details;
+  }
+
+  async function showClassBrowser() {
+    if (project === null) return;
+    mdi().open(browserWindow, false);
+    if (classBrowser?.loading) return;
+    const owner = classBrowser = { project, loading: true, selected: null };
+    selectBrowserClass();
+    browserLibraries.replaceChildren();
+    browserWindow.setAttribute("aria-busy", "true");
+    status(browserStatus, "Reading class libraries…");
+    try {
+      const { libraries } = await post("/api/class-browser/inspect", String(owner.project));
+      if (classBrowser !== owner) return;
+      browserLibraries.replaceChildren(...libraries.map(classLibraryTree));
+      const count = libraries.reduce((total, library) => total + library.classes.length, 0);
+      status(browserStatus, count === 1 ? "1 class" : `${count} classes`);
+      if (mdi().active === browserWindow) owner.selected?.button.focus({ preventScroll: true });
+    } catch (error) {
+      if (classBrowser === owner) status(browserStatus, error.message, true);
+    } finally {
+      if (classBrowser === owner) {
+        owner.loading = false;
+        browserWindow.removeAttribute("aria-busy");
+      }
+    }
+  }
+
+  function closeClassBrowser() {
+    classBrowser = null;
+    browserWindow.removeAttribute("aria-busy");
+    if (browserWindow.open) browserWindow.close();
+  }
+
+  browserModify.addEventListener("click", () => {
+    const { library, item } = classBrowser.selected;
+    const entry = entries.find((member) => member.id === library.memberId && member.available);
+    if (entry) openClassDesigner(entry, classBrowser.project, item.row);
+    else status(browserStatus, "This class library is no longer available.", true);
+  });
+
+  // Toolbox ---------------------------------------------------------------------
+  const toolboxWindow = $("toolbox-window");
+  const toolboxStatus = $("toolbox-status");
+  const toolboxTools = new Map();
+  const controlToolbar = $("form-controls");
+
+  function toolboxItem(label, glyph, activate) {
+    const button = element("button", "", "toolbox-item");
+    button.type = "button";
+    button.append(icon(glyph), element("span", label));
+    button.addEventListener("click", activate);
+    return button;
+  }
+
+  for (const name of ["Label", "TextBox", "EditBox", "CommandButton", "CheckBox", "ComboBox", "ListBox",
+    "Shape", "Container", "Grid", "PageFrame", "OptionGroup", "Spinner", "Timer", "Image"]) {
+    const key = name.toLowerCase();
+    const tool = controlToolbar.querySelector(`[data-control-tool="${key}"]`);
+    const button = toolboxItem(name, CONTROL_ICON[key] ?? "other-file", () => {
+      if (!tool) return status(toolboxStatus, `${name} is unavailable in Form Designer.`, true);
+      if (!window.formDesigner.open) return status(toolboxStatus, `Open a form to place a ${name}.`, true);
+      if (tool.disabled) return status(toolboxStatus, "The Form Designer is busy.", true);
+      if (!mdi().toolbarVisible("form-controls")) mdi().toggleToolbar("form-controls");
+      tool.click();
+      const placing = tool.getAttribute("aria-pressed") === "true";
+      status(toolboxStatus, placing ? `Click the form to place a ${name}.` : "Placement cancelled.");
+      if (placing) mdi().open("form-designer");
+    });
+    if (tool) {
+      button.setAttribute("aria-pressed", "false");
+      toolboxTools.set(tool, button);
+    }
+    $("toolbox-classes").append(button);
+  }
+
+  for (const [name, snippet] of [
+    ["IF…ENDIF", "IF .T.\n    \nENDIF"], ["FOR…ENDFOR", "FOR lnIndex = 1 TO 10\n    \nENDFOR"],
+    ["PROCEDURE…ENDPROC", "PROCEDURE MyProcedure\n    \nENDPROC"],
+  ]) {
+    $("toolbox-snippets").append(toolboxItem(name, "method-box", () => {
+      if (window.codeEditor.insertSnippet(snippet)) status(toolboxStatus, "Snippet inserted.");
+      else status(toolboxStatus, "Open an editable document in the Code Editor to insert a snippet.", true);
+    }));
+  }
+
+  new MutationObserver((records) => {
+    for (const { target } of records) {
+      toolboxTools.get(target)?.setAttribute("aria-pressed", target.getAttribute("aria-pressed"));
+    }
+  }).observe(controlToolbar, { subtree: true, attributes: true, attributeFilter: ["aria-pressed"] });
+
+  function toggleToolbox() {
+    if (toolboxWindow.open && mdi().active === toolboxWindow && !toolboxWindow.classList.contains("is-minimized")) {
+      toolboxWindow.close();
+    } else {
+      if (!toolboxWindow.open) status(toolboxStatus, "");
+      mdi().open(toolboxWindow);
+    }
+  }
+
+  for (const [win, close] of [[queryWindow, closeQueryDesigner], [reportDesignWindow, closeReportDesigner],
+    [referenceWindow, closeReferences], [browserWindow, closeClassBrowser]]) {
+    win.addEventListener("mdi-close", (event) => {
+      event.preventDefault();
+      close();
+    });
+  }
+  window.addEventListener("beforeunload", (event) => {
+    if (queryDirty() || reportDesign?.dirty) {
+      event.preventDefault();
+      event.returnValue = "";
+    }
+  });
+
   // Window and document commands -------------------------------------------------------
   function closeWindow(win) {
     switch (win?.id) {
@@ -2538,6 +3204,10 @@
       case "table-designer": closeTableDesigner(); break;
       case "menu-designer": closeMenuDesigner(); break;
       case "class-designer": closeClassDesigner(); break;
+      case "query-designer": closeQueryDesigner(); break;
+      case "report-designer": closeReportDesigner(); break;
+      case "code-references": closeReferences(); break;
+      case "class-browser": closeClassBrowser(); break;
       case "debugger-window": closeDebugger(); break;
       case "report-preview": closeReportPreview(); break;
       case "project-manager": closeProject(); break;
@@ -2560,7 +3230,11 @@
       window.formDesigner.close();
       if (window.formDesigner.open) return;
     }
-    if (!closeClassDesigner() || !closeTableDesigner() || !closeMenuDesigner()) return;
+    if (!closeClassDesigner() || !closeTableDesigner() || !closeMenuDesigner() ||
+        !closeQueryDesigner() || !closeReportDesigner()) return;
+    closeReferences();
+    closeClassBrowser();
+    toolboxWindow.close();
     closeDebugger();
     closeReportPreview();
     browseWindow.close();
@@ -2581,12 +3255,30 @@
     const tool = mdi()?.active?.id;
     if (tool === "table-designer") return void saveTableDesigner();
     if (tool === "menu-designer") return void generateMenu();
+    if (tool === "query-designer") return void saveQueryDesigner();
+    if (tool === "report-designer") return void saveReportDesigner();
     const doc = activeDocument();
     if (doc === "code") window.codeEditor.save();
     else if (doc === "designer") window.formDesigner.save();
   }
 
   function revertDocument() {
+    const tool = mdi()?.active?.id;
+    if (tool === "query-designer") {
+      if (queryDirty() && !queryState.saving && window.confirm("Discard unsaved query changes?")) {
+        loadQuery(queryState.baseline);
+        queryChanged();
+      }
+      return;
+    }
+    if (tool === "report-designer") {
+      if (reportDesign?.dirty && !reportDesign.saving && window.confirm("Discard unsaved report changes?")) {
+        loadReportDesign(reportDesign.baseline);
+        status(reportDesignStatus, "");
+        updateUI();
+      }
+      return;
+    }
     const doc = activeDocument();
     if (doc === "code") window.codeEditor.revert();
     else if (doc === "designer" && window.confirm("Discard unsaved form changes?")) window.formDesigner.discard();
@@ -2608,6 +3300,9 @@
     "document-view": showDocumentView,
     debugger: showDebugger,
     "report-preview": () => openReportPreview(),
+    "class-browser": showClassBrowser,
+    "code-references": showReferences,
+    toolbox: toggleToolbox,
     "debug-resume"() { debugStep("resume"); },
     "debug-over"() { debugStep("over"); },
     "debug-into"() { debugStep("into"); },
@@ -2691,6 +3386,7 @@
         formControls: Boolean(mdi()?.toolbarVisible("form-controls")),
         layoutToolbar: Boolean(mdi()?.toolbarVisible("layout-tools")),
         documentViewOpen: documentView.open,
+        toolboxOpen: toolboxWindow.open,
         report: canPreview(entry),
         debuggerOpen: debuggerWindow.open,
         debugPaused: debugPaused() && !debugBusy,

@@ -307,6 +307,8 @@ pub enum Toggle {
     Bell,
     Century,
     Confirm,
+    Console,
+    Null,
     Deleted,
     Escape,
     Exact,
@@ -328,6 +330,8 @@ impl Toggle {
             "BELL" => Self::Bell,
             "CENTURY" => Self::Century,
             "CONFIRM" => Self::Confirm,
+            "CONSOLE" => Self::Console,
+            "NULL" => Self::Null,
             "DELETED" => Self::Deleted,
             "ESCAPE" => Self::Escape,
             "EXACT" => Self::Exact,
@@ -524,6 +528,8 @@ pub enum SetAction {
     EngineBehavior(EngineBehavior),
     ReportBehavior(ReportBehavior),
     Point(char),
+    Mark(Option<char>),
+    Collate(String),
     Separator(char),
     CurrencySymbol(String),
     CurrencyPosition(CurrencyPosition),
@@ -544,6 +550,10 @@ pub struct SetEnvironment {
     pub century_number: u8,
     pub rollover: u8,
     pub confirm: bool,
+    pub console: bool,
+    pub null: bool,
+    pub collate: String,
+    pub mark: Option<char>,
     pub date: DateFormat,
     pub decimals: u8,
     pub default_directory: String,
@@ -593,6 +603,10 @@ impl Default for SetEnvironment {
             century_number: 0,
             rollover: 0,
             confirm: false,
+            console: true,
+            null: false,
+            collate: "MACHINE".into(),
+            mark: None,
             date: DateFormat::American,
             decimals: 2,
             default_directory: String::new(),
@@ -654,12 +668,20 @@ impl SetEnvironment {
         self.rollover = ((self.reference_year + 50) % 100) as u8;
     }
 
+    pub(in crate::runtime::prg) fn century_window(&self) -> Option<i32> {
+        let default = Self::default();
+        (self.century_number != default.century_number || self.rollover != default.rollover)
+            .then(|| i32::from(self.century_number) * 100 + i32::from(self.rollover) - 100)
+    }
+
     fn toggle(&mut self, option: Toggle) -> &mut bool {
         match option {
             Toggle::Asserts => &mut self.asserts,
             Toggle::Bell => &mut self.bell,
             Toggle::Century => &mut self.century,
             Toggle::Confirm => &mut self.confirm,
+            Toggle::Console => &mut self.console,
+            Toggle::Null => &mut self.null,
             Toggle::Deleted => &mut self.deleted,
             Toggle::Escape => &mut self.escape,
             Toggle::Exact => &mut self.exact,
@@ -703,6 +725,8 @@ impl SetEnvironment {
             SetAction::EngineBehavior(behavior) => self.engine_behavior = behavior,
             SetAction::ReportBehavior(behavior) => self.report_behavior = behavior,
             SetAction::Point(point) => self.point = point,
+            SetAction::Mark(mark) => self.mark = mark,
+            SetAction::Collate(collate) => self.collate = collate,
             SetAction::Separator(separator) => self.separator = separator,
             SetAction::CurrencySymbol(symbol) => self.currency_symbol = symbol,
             SetAction::CurrencyPosition(position) => self.currency_position = position,
@@ -777,6 +801,15 @@ impl SetEnvironment {
                 "BELL" => return status(self.bell),
                 "CENTURY" => return status(self.century),
                 "CONFIRM" => return status(self.confirm),
+                "CONSOLE" => return status(self.console),
+                "NULL" => return status(self.null),
+                "COLLATE" => &self.collate,
+                "MARK" => {
+                    return self
+                        .mark
+                        .unwrap_or_else(|| self.date.separator())
+                        .to_string();
+                }
                 "CURRENCY" => match self.currency_position {
                     CurrencyPosition::Left => "LEFT",
                     CurrencyPosition::Right => "RIGHT",
@@ -911,6 +944,24 @@ pub fn parse_set_command(line: &str) -> CommandResult<SetAction> {
                 "LEFT" => CurrencyPosition::Left,
                 "RIGHT" => CurrencyPosition::Right,
                 _ => return Err("expected CURRENCY LEFT or RIGHT".into()),
+            })
+        }
+        "COLLATE" => {
+            parts.require("TO")?;
+            let value = argument(parts.pop());
+            SetAction::Collate(if value.is_empty() {
+                "MACHINE".into()
+            } else {
+                value.to_ascii_uppercase()
+            })
+        }
+        "MARK" => {
+            parts.require("TO")?;
+            let value = argument(parts.pop());
+            SetAction::Mark(if value.is_empty() {
+                None
+            } else {
+                Some(character(&value, '/')?)
             })
         }
         "POINT" | "SEPARATOR" => {
@@ -2347,7 +2398,7 @@ fn parse_record_transfer(
             return Err("multiple record transfer modes".into());
         }
     }
-    let mut mode = mode.ok_or("expected a record transfer mode")?;
+    let mut mode = mode.unwrap_or(ScatterMode::Memvar);
     if additive {
         let ScatterMode::Name { additive, .. } = &mut mode else {
             return Err("SCATTER ADDITIVE requires NAME".into());
@@ -2492,6 +2543,7 @@ impl GatherSpec {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CopyFormat {
+    Dbf,
     /// `with_char` surrounds character values. `delimiter` separates columns.
     Delimited {
         with_char: Option<u8>,
@@ -2529,7 +2581,7 @@ impl CopyFormat {
         match self {
             Self::Delimited { .. } | Self::Sdf => "txt",
             Self::Csv => "csv",
-            Self::TypeFox2x => "dbf",
+            Self::Dbf | Self::TypeFox2x => "dbf",
         }
     }
 
@@ -2636,7 +2688,23 @@ pub fn parse_copy_to(line: &str) -> CommandResult<CopySpec> {
 
 pub fn parse_copy_to_with(
     line: &str,
+    evaluate_scope: impl FnMut(&str) -> CommandResult<usize>,
+) -> CommandResult<CopySpec> {
+    parse_copy(line, evaluate_scope, None)
+}
+
+pub(in crate::runtime::prg) fn parse_copy_runtime(line: &str) -> CommandResult<CopySpec> {
+    parse_copy(
+        line,
+        |expression| number(expression, "scope count or record number"),
+        Some(CopyFormat::Dbf),
+    )
+}
+
+fn parse_copy(
+    line: &str,
     mut evaluate_scope: impl FnMut(&str) -> CommandResult<usize>,
+    default_format: Option<CopyFormat>,
 ) -> CommandResult<CopySpec> {
     let mut parts = Parts::new(line)?;
     parts.require("COPY")?;
@@ -2664,7 +2732,9 @@ pub fn parse_copy_to_with(
     }
     Ok(CopySpec {
         file: file.ok_or("expected COPY TO file name")?,
-        format: format.ok_or("expected an explicit COPY TO format")?,
+        format: format
+            .or(default_format)
+            .ok_or("expected an explicit COPY TO format")?,
         fields: fields.unwrap_or_default(),
         scope,
         code_page,
@@ -2672,6 +2742,14 @@ pub fn parse_copy_to_with(
 }
 
 pub fn parse_append_from(line: &str) -> CommandResult<AppendFromSpec> {
+    parse_append(line, None)
+}
+
+pub(in crate::runtime::prg) fn parse_append_runtime(line: &str) -> CommandResult<AppendFromSpec> {
+    parse_append(line, Some(CopyFormat::Dbf))
+}
+
+fn parse_append(line: &str, default_format: Option<CopyFormat>) -> CommandResult<AppendFromSpec> {
     let mut parts = Parts::new(line)?;
     parts.require("APPEND")?;
     parts.require("FROM")?;
@@ -2707,7 +2785,7 @@ pub fn parse_append_from(line: &str) -> CommandResult<AppendFromSpec> {
         }
     }
     if !has_format {
-        return Err("expected an explicit APPEND FROM text format".into());
+        spec.format = default_format.ok_or("expected an explicit APPEND FROM text format")?;
     }
     Ok(spec)
 }
@@ -2729,6 +2807,9 @@ pub fn serialize_copy(
 ) -> CommandResult<CopyOutput> {
     if format == CopyFormat::TypeFox2x {
         return serialize_fox2x(fields, rows, Fox2xHeader::default());
+    }
+    if format == CopyFormat::Dbf {
+        return Err("VFP DBF copy requires a source table image".into());
     }
     let selected: Vec<_> = fields
         .iter()
@@ -2949,7 +3030,12 @@ fn transfer_bytes(
 }
 
 fn display_date(date: &[u8; 8], environment: &SetEnvironment) -> CommandResult<Vec<u8>> {
-    let separator = environment.date.separator() as u8;
+    let separator = environment
+        .mark
+        .unwrap_or_else(|| environment.date.separator());
+    let mut character = [0; 4];
+    let separator = crate::text::encode_windows_1252(separator.encode_utf8(&mut character))
+        .ok_or("date mark requires Windows-1252")?[0];
     if date == b"        " {
         return Ok(vec![separator, b' ', b' ', separator]);
     }

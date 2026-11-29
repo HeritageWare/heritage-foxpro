@@ -4,4 +4,6 @@ pub mod arrays;
 pub mod commands;
 pub mod filesys;
 pub mod math_date;
+pub mod oop_events;
 pub mod strings;
+pub mod xml_cursor;

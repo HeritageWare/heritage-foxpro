@@ -458,6 +458,159 @@
         </div>
       </dialog>
 
+      <dialog id="query-designer" class="mdi-window" aria-labelledby="query-designer-title">
+        <header class="mdi-titlebar">
+          <svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-query-qpr"/></svg>
+          <h2 id="query-designer-title" class="mdi-title" data-window-handle>Query Designer</h2>
+          <div class="mdi-controls">
+            <button type="button" class="caption-button" data-mdi-minimize aria-label="Minimize Query Designer"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-minimize"/></svg></button>
+            <button type="button" class="caption-button" data-mdi-maximize aria-label="Maximize Query Designer"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-maximize"/></svg></button>
+            <button type="button" class="caption-button" data-mdi-close aria-label="Close Query Designer"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-close-x"/></svg></button>
+          </div>
+        </header>
+        <div class="mdi-body ide-tool-body">
+          <fieldset id="query-designer-criteria" class="win-group query-criteria" disabled>
+            <legend>Query criteria</legend>
+            <label>Tables <input type="text" name="tables" class="win-input" placeholder="Table names or JOIN expression"></label>
+            <label>Fields <input type="text" name="fields" class="win-input" placeholder="*"></label>
+            <label>Filter (WHERE) <input type="text" name="filter" class="win-input"></label>
+            <label>Order By <input type="text" name="orderBy" class="win-input"></label>
+            <label>Into Cursor/Table <input type="text" name="into" class="win-input" placeholder="CURSOR results"></label>
+            <label class="tool-check"><input type="checkbox" name="distinct"> Distinct</label>
+          </fieldset>
+          <label class="query-preview"><span class="pane-caption">SQL Preview</span><textarea id="query-designer-sql" class="win-input" spellcheck="false" disabled></textarea></label>
+          <div class="ide-tool-footer">
+            <p id="query-designer-status" class="dsg-status" role="status"></p>
+            <button type="button" id="query-designer-run" class="win-button" disabled>Run</button>
+            <button type="button" id="query-designer-save" class="win-button is-default" disabled>Save</button>
+          </div>
+        </div>
+      </dialog>
+
+      <dialog id="report-designer" class="mdi-window" aria-labelledby="report-designer-title">
+        <header class="mdi-titlebar">
+          <svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-report-frx"/></svg>
+          <h2 id="report-designer-title" class="mdi-title" data-window-handle>Report Designer</h2>
+          <div class="mdi-controls">
+            <button type="button" class="caption-button" data-mdi-minimize aria-label="Minimize Report Designer"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-minimize"/></svg></button>
+            <button type="button" class="caption-button" data-mdi-maximize aria-label="Maximize Report Designer"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-maximize"/></svg></button>
+            <button type="button" class="caption-button" data-mdi-close aria-label="Close Report Designer"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-close-x"/></svg></button>
+          </div>
+        </header>
+        <div class="mdi-body ide-tool-body">
+          <div class="ide-tool-bar" role="group" aria-label="Report items">
+            <button type="button" id="report-designer-add-label" class="win-button" disabled>Add Label</button>
+            <button type="button" id="report-designer-add-field" class="win-button" disabled>Add Field</button>
+            <button type="button" id="report-designer-delete" class="win-button" disabled>Delete Item</button>
+          </div>
+          <div class="report-layout">
+            <div class="report-desk" role="region" aria-label="Report layout" tabindex="0"><div id="report-designer-canvas"></div></div>
+            <fieldset id="report-designer-inspector" class="win-group report-inspector" disabled>
+              <legend>Item properties</legend>
+              <label>Band <select name="band" class="win-combo"></select></label>
+              <label>Kind <select name="kind" class="win-combo"><option value="label">Label</option><option value="field">Field</option><option value="line">Line</option></select></label>
+              <label>Expression <input type="text" name="expr" class="win-input"></label>
+              <div class="report-dimensions">
+                <label>X <input type="number" name="x" class="win-input" min="0" step="any" required></label>
+                <label>Y <input type="number" name="y" class="win-input" min="0" step="any" required></label>
+                <label>Width <input type="number" name="width" class="win-input" min="0" step="any" required></label>
+                <label>Height <input type="number" name="height" class="win-input" min="0" step="any" required></label>
+              </div>
+            </fieldset>
+          </div>
+          <div class="ide-tool-footer">
+            <p id="report-designer-status" class="dsg-status" role="status"></p>
+            <button type="button" id="report-designer-preview" class="win-button" disabled>Preview</button>
+            <button type="button" id="report-designer-save" class="win-button is-default" disabled>Save</button>
+          </div>
+        </div>
+      </dialog>
+
+      <dialog id="code-references" class="mdi-window" aria-labelledby="code-references-title">
+        <header class="mdi-titlebar">
+          <svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-code-references"/></svg>
+          <h2 id="code-references-title" class="mdi-title" data-window-handle>Code References</h2>
+          <div class="mdi-controls">
+            <button type="button" class="caption-button" data-mdi-minimize aria-label="Minimize Code References"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-minimize"/></svg></button>
+            <button type="button" class="caption-button" data-mdi-maximize aria-label="Maximize Code References"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-maximize"/></svg></button>
+            <button type="button" class="caption-button" data-mdi-close aria-label="Close Code References"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-close-x"/></svg></button>
+          </div>
+        </header>
+        <div class="mdi-body ide-tool-body">
+          <form id="code-references-search" class="ide-tool-bar references-search">
+            <label>Look for <input type="search" name="query" class="win-input" required></label>
+            <label class="tool-check"><input type="checkbox" name="matchCase"> Match case</label>
+            <button type="submit" class="win-button is-default">Search</button>
+          </form>
+          <div class="cd-table-scroll">
+            <table class="pane-table references-table" aria-label="Code reference matches">
+              <thead><tr><th scope="col">File</th><th scope="col">Kind</th><th scope="col">Location</th><th scope="col">Snippet</th></tr></thead>
+              <tbody id="code-references-results"></tbody>
+            </table>
+          </div>
+          <p id="code-references-status" class="dsg-status" role="status"></p>
+        </div>
+      </dialog>
+
+      <dialog id="class-browser" class="mdi-window" aria-labelledby="class-browser-title">
+        <header class="mdi-titlebar">
+          <svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-class-browser"/></svg>
+          <h2 id="class-browser-title" class="mdi-title" data-window-handle>Class Browser</h2>
+          <div class="mdi-controls">
+            <button type="button" class="caption-button" data-mdi-minimize aria-label="Minimize Class Browser"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-minimize"/></svg></button>
+            <button type="button" class="caption-button" data-mdi-maximize aria-label="Maximize Class Browser"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-maximize"/></svg></button>
+            <button type="button" class="caption-button" data-mdi-close aria-label="Close Class Browser"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-close-x"/></svg></button>
+          </div>
+        </header>
+        <div class="mdi-body cd-body">
+          <section class="cd-pane" aria-labelledby="class-browser-libraries-title">
+            <h3 id="class-browser-libraries-title" class="pane-caption">Class libraries</h3>
+            <div id="class-browser-libraries" class="cd-list class-hierarchy"></div>
+          </section>
+          <section class="cd-pane cd-inspector" aria-label="Class details">
+            <dl id="class-browser-info" class="cd-info"></dl>
+            <div class="cd-split">
+              <section class="cd-pane" aria-labelledby="class-browser-properties-title">
+                <h3 id="class-browser-properties-title" class="pane-caption">Properties</h3>
+                <div class="cd-table-scroll"><table id="class-browser-properties" class="pane-table" aria-labelledby="class-browser-properties-title">
+                  <thead><tr><th scope="col">Property</th><th scope="col">Value</th></tr></thead><tbody></tbody>
+                </table></div>
+              </section>
+              <section class="cd-pane" aria-labelledby="class-browser-methods-title">
+                <h3 id="class-browser-methods-title" class="pane-caption">Methods</h3>
+                <ul id="class-browser-methods" class="cd-list browser-methods" aria-labelledby="class-browser-methods-title"></ul>
+              </section>
+            </div>
+            <button type="button" id="class-browser-modify" class="win-button cd-code" disabled>Modify Class</button>
+          </section>
+          <p id="class-browser-status" class="dsg-status cd-status" role="status"></p>
+        </div>
+      </dialog>
+
+      <dialog id="toolbox-window" class="mdi-window" aria-labelledby="toolbox-title">
+        <header class="mdi-titlebar">
+          <svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-toolbox"/></svg>
+          <h2 id="toolbox-title" class="mdi-title" data-window-handle>Toolbox</h2>
+          <div class="mdi-controls">
+            <button type="button" class="caption-button" data-mdi-minimize aria-label="Minimize Toolbox"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-minimize"/></svg></button>
+            <button type="button" class="caption-button" data-mdi-close aria-label="Close Toolbox"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-close-x"/></svg></button>
+          </div>
+        </header>
+        <div class="mdi-body ide-tool-body">
+          <div class="toolbox-categories">
+            <details open>
+              <summary class="tool-disclosure">Base Classes</summary>
+              <div id="toolbox-classes" class="toolbox-items"></div>
+            </details>
+            <details>
+              <summary class="tool-disclosure">Code Snippets</summary>
+              <div id="toolbox-snippets" class="toolbox-items"></div>
+            </details>
+          </div>
+          <p id="toolbox-status" class="dsg-status" role="status"></p>
+        </div>
+      </dialog>
+
       <dialog id="debugger-window" class="mdi-window dbg-window" aria-labelledby="debugger-title">
         <header class="mdi-titlebar">
           <svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-debugger"/></svg>

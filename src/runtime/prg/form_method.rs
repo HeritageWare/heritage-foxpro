@@ -37,9 +37,13 @@ impl FormValue {
             Value::Date(value) => Ok(Self::Character(
                 String::from_utf8_lossy(&value).into_owned().into(),
             )),
-            Value::Object(_) | Value::FormObject(..) | Value::Exception(_) => {
-                Err(Error::new(line, "form properties require scalar values"))
-            }
+            Value::Currency(value) => Ok(Self::Number(value as f64 / 10_000.0)),
+            Value::DateTime(_) => Ok(Self::Character(super::report::display_value(&value).into())),
+            Value::Object(_)
+            | Value::FormObject(..)
+            | Value::Exception(_)
+            | Value::Array(_)
+            | Value::Binary(_) => Err(Error::new(line, "form properties require scalar values")),
         }
     }
 
@@ -197,9 +201,15 @@ impl FormMethod {
 
 fn moves_record(body: &[Statement]) -> bool {
     body.iter().any(|statement| match &statement.value {
-        Command::GoTop | Command::GoBottom | Command::GoRecord(_) | Command::Skip(_) => true,
+        Command::GoTop
+        | Command::GoBottom
+        | Command::GoRecord(_)
+        | Command::Skip(_)
+        | Command::Scan(..) => true,
         Command::If(_, yes, no) => moves_record(yes) || moves_record(no),
-        Command::While(_, body) => moves_record(body),
+        Command::While(_, body) | Command::With(_, body) | Command::ForEach(_, _, body) => {
+            moves_record(body)
+        }
         Command::For(loop_) => moves_record(&loop_.body),
         Command::Case(cases, otherwise) => {
             cases.iter().any(|(_, body)| moves_record(body)) || moves_record(otherwise)

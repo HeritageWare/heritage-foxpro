@@ -1013,6 +1013,13 @@
   });
   window.codeEditor = { open, openMethod, close, save, revert, preview, focusFind, bookmark,
     outline: outlineSymbols,
+    insertSnippet(text) {
+      if (!state || state.saving || !state.code) return false;
+      window.workspaceWindows?.open(dialog);
+      input.focus();
+      insert(text);
+      return true;
+    },
     get title() { return state ? title.textContent : ""; },
     jumpToLine(number) {
       if (!state) return;

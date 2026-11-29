@@ -281,6 +281,10 @@ impl CommandTables {
 }
 
 impl prg::ProjectHost for CommandTables {
+    fn file_workspace(&self) -> Option<&Path> {
+        Some(&self.0.directory)
+    }
+
     fn execute(&mut self, _: prg::ProjectCommand<'_>, _: &mut dyn Write) -> Result<(), String> {
         Err("Project execution is unavailable in the Command Window.".into())
     }
@@ -536,6 +540,10 @@ impl ProjectProgram {
 }
 
 impl prg::ProjectHost for ProjectProgram {
+    fn file_workspace(&self) -> Option<&Path> {
+        Some(&self.directory)
+    }
+
     fn read_events(
         &mut self,
         state: &mut prg::ProceduralState,

@@ -33,6 +33,9 @@ pub(super) enum Edit<'a> {
     Replace(&'a [(String, Expr)], Option<&'a Expr>),
     Mark(bool, Option<&'a Expr>),
     Pack,
+    Gather(Vec<(String, Value)>),
+    AppendRows(Vec<Vec<(usize, Value)>>),
+    Zap(&'a super::stdlib::commands::ZapSpec),
 }
 
 impl Runtime<'_, '_, '_> {
@@ -141,7 +144,12 @@ impl Runtime<'_, '_, '_> {
         self.edit_area(number, edit, line).map(drop)
     }
 
-    fn edit_area(&mut self, number: u16, edit: Edit<'_>, line: usize) -> Result<usize, Error> {
+    pub(super) fn edit_area(
+        &mut self,
+        number: u16,
+        edit: Edit<'_>,
+        line: usize,
+    ) -> Result<usize, Error> {
         if self.scan.is_some() {
             return Err(Error::new(
                 line,
@@ -149,7 +157,10 @@ impl Runtime<'_, '_, '_> {
             ));
         }
         let fail = |message: String| Error::new(line, message);
-        if matches!(edit, Edit::Append | Edit::Insert(..)) {
+        if matches!(
+            edit,
+            Edit::Append | Edit::Insert(..) | Edit::AppendRows(_) | Edit::Zap(_)
+        ) {
             self.flush_row(number, line)?;
         }
         let (snapshot, image, hide_deleted) = {
@@ -162,7 +173,8 @@ impl Runtime<'_, '_, '_> {
                     "table editing requires an open work area",
                 )
             })?;
-            if area.buffering > 1 && matches!(edit, Edit::Pack | Edit::AddColumn(_)) {
+            if area.buffering > 1 && matches!(edit, Edit::Pack | Edit::AddColumn(_) | Edit::Zap(_))
+            {
                 return Err(Error::new(
                     line,
                     "structure changes require an unbuffered table",
@@ -202,7 +214,65 @@ impl Runtime<'_, '_, '_> {
                 .map(|index| index + 1)
                 .expect("edited field is present")
         };
+        let packed = matches!(edit, Edit::Pack | Edit::Zap(_));
+        let conditional = matches!(edit, Edit::Mark(..) | Edit::Replace(..));
         match edit {
+            Edit::Gather(fields) => {
+                if position >= count {
+                    return Err(Error::vfp(
+                        line,
+                        super::END_OF_FILE,
+                        "GATHER requires a current record",
+                    ));
+                }
+                if fields.is_empty() {
+                    return Ok(0);
+                }
+                for (name, value) in fields {
+                    write_value(&mut editor, position, &name, value, &snapshot, &mut memo)
+                        .map_err(fail)?;
+                    if image.buffering > 1 {
+                        changes
+                            .entry(position)
+                            .or_default()
+                            .insert(field_number(&name));
+                    }
+                }
+                affected = 1;
+            }
+            Edit::AppendRows(rows) => {
+                if rows.is_empty() {
+                    return Ok(0);
+                }
+                for values in rows {
+                    self.step(line)?;
+                    next = editor.append_blank().map_err(fail)?;
+                    for (index, value) in values {
+                        let field = &image.table.fields[index];
+                        write_value(&mut editor, next, &field.name, value, &snapshot, &mut memo)
+                            .map_err(fail)?;
+                    }
+                    if image.buffering > 1 {
+                        changes.insert(next, (1..=image.table.fields.len()).collect());
+                    }
+                    affected += 1;
+                }
+            }
+            Edit::Zap(spec) => {
+                let output = spec
+                    .execute(
+                        &snapshot.bytes,
+                        self.standard.settings.exclusive,
+                        &self.standard.settings,
+                        |_| Ok(true),
+                    )
+                    .map_err(fail)?;
+                let Some(output) = output else { return Ok(0) };
+                editor = dbf::Editor::new(output.data).map_err(fail)?;
+                memo = output.memo;
+                next = 0;
+                affected = count;
+            }
             Edit::Append => {
                 next = editor.append_blank().map_err(fail)?;
                 if image.buffering > 1 {
@@ -313,7 +383,7 @@ impl Runtime<'_, '_, '_> {
                 }
             }
         }
-        if affected == 0 && matches!(edit, Edit::Mark(..) | Edit::Replace(..)) {
+        if affected == 0 && conditional {
             return Ok(0);
         }
         let bytes = editor.finish();
@@ -351,7 +421,7 @@ impl Runtime<'_, '_, '_> {
                 bytes,
                 memo,
                 position: next,
-                packed: matches!(edit, Edit::Pack),
+                packed,
                 indexes,
                 changes,
             },
@@ -526,6 +596,14 @@ fn write_value(
         {
             editor.set(row, name, &(value.round() as i32).to_le_bytes(), false)
         }
+        (b'Y', Value::Currency(value)) => editor.set(row, name, &value.to_le_bytes(), false),
+        (b'T', Value::DateTime(value)) => {
+            let mut bytes = [0; 8];
+            let day = value.date.to_julian_day().ok_or("invalid DateTime date")?;
+            bytes[..4].copy_from_slice(&day.to_le_bytes());
+            bytes[4..].copy_from_slice(&(value.seconds * 1000).to_le_bytes());
+            editor.set(row, name, &bytes, false)
+        }
         (b'Y', Value::Number(value))
             if (i64::MIN as f64..i64::MAX as f64).contains(&(value * 10_000.0).round()) =>
         {
@@ -666,6 +744,16 @@ pub(super) fn field_value(
                 .unwrap_or_default();
             Value::Character(dbf::read_memo(memo, raw).map_err(fail)?.into())
         }
+        dbf::Value::Bytes(raw) if field.kind == b'T' && raw.len() == 8 => {
+            use super::stdlib::math_date::{VfpDate, VfpDateTime};
+            let day = i32::from_le_bytes(raw[..4].try_into().expect("DateTime day width"));
+            let ms = u32::from_le_bytes(raw[4..].try_into().expect("DateTime time width"));
+            Value::DateTime(
+                VfpDate::from_julian_day(day)
+                    .and_then(|date| VfpDateTime::new(date, ms / 1000))
+                    .ok_or_else(|| fail("invalid DateTime value"))?,
+            )
+        }
         dbf::Value::Bytes(raw) if field.kind == b'D' => {
             Value::Date(raw.try_into().map_err(|_| fail("invalid Date width"))?)
         }
@@ -727,7 +815,7 @@ pub(super) fn date_literal(text: &str) -> Option<[u8; 8]> {
 
 pub(super) fn routine_names(runtime: &Runtime<'_, '_, '_>) -> HashSet<String> {
     let mut names: HashSet<_> = runtime.program.routines.keys().cloned().collect();
-    if runtime.data.database().is_some() {
+    if runtime.data.database().is_some() || !runtime.standard.procedures.is_empty() {
         names.insert(String::new());
     }
     names

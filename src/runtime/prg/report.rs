@@ -97,7 +97,9 @@ impl Runtime<'_, '_, '_> {
         for band in &report.bands {
             let mut objects = Vec::new();
             for object in &band.objects {
-                let expression = if object.label {
+                let expression = if object.line {
+                    PreparedExpression::Label("-".repeat(units(object.width, 100.0, PAGE_WIDTH)))
+                } else if object.label {
                     let trimmed = object.expression.trim();
                     let literal = trimmed
                         .strip_prefix('"')
@@ -266,6 +268,19 @@ pub(super) fn display_value(value: &Value) -> String {
         Value::Character(text) => text.to_string(),
         Value::Number(number) => number.to_string(),
         Value::Date(date) => String::from_utf8_lossy(date).into_owned(),
+        Value::DateTime(time) if time.date.is_blank() => String::new(),
+        Value::DateTime(time) => format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            time.date.year,
+            time.date.month,
+            time.date.day,
+            time.seconds / 3600,
+            time.seconds / 60 % 60,
+            time.seconds % 60
+        ),
+        Value::Currency(value) => format!("{:.4}", *value as f64 / 10_000.0),
+        Value::Binary(value) => value.iter().map(|byte| format!("{byte:02X}")).collect(),
+        Value::Array(_) => "(Array)".into(),
         Value::Logical(true) => ".T.".into(),
         Value::Logical(false) => ".F.".into(),
         Value::Null => ".NULL.".into(),

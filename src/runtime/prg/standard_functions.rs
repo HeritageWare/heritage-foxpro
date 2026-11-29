@@ -1,0 +1,1068 @@
+//! Bridges between PRG expressions and the standalone standard library.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use super::stdlib::arrays::{self, ArrayError, ArrayValue, VfpArray};
+use super::stdlib::commands::{DateFormat, Hours, SetEnvironment, TextDelimiters, TextMergeEngine};
+use super::stdlib::filesys::{self, CastType, FileSearch, Value as FileValue};
+use super::stdlib::math_date::{self, MathDateContext, MathDateValue, VfpDate, VfpDateTime};
+use super::stdlib::strings::{self, StdVal};
+use super::syntax::{ArrayScope, Expr, ExprKind, Target, Value};
+use super::{Error, Runtime, decode_windows_1252, encode_windows_1252};
+
+const MAX_LIVE_CELLS: usize = 1_000_000;
+
+type Library = (usize, usize);
+
+fn math_arity(name: &str) -> Option<Library> {
+    Some(match name {
+        "PI" | "SECONDS" => (0, 0),
+        "DATE" => (0, 3),
+        "DATETIME" => (0, 6),
+        "RAND" => (0, 1),
+        "ABS" | "INT" | "FLOOR" | "CEILING" | "SQRT" | "EXP" | "LOG" | "LOG10" | "SIN" | "COS"
+        | "TAN" | "ASIN" | "ACOS" | "ATAN" | "DTOR" | "RTOD" | "SIGN" | "BITNOT" | "CTOD"
+        | "HOUR" | "MINUTE" | "SEC" | "TTOD" | "DTOT" | "YEAR" | "MONTH" | "DAY" | "CDOW"
+        | "CMONTH" | "DTOS" | "DMY" | "MDY" | "QUARTER" => (1, 1),
+        "DTOC" | "TTOC" | "DOW" => (1, 2),
+        "WEEK" => (1, 3),
+        "ATN2" | "ROUND" | "MOD" | "BITLSHIFT" | "BITRSHIFT" | "BITSET" | "BITCLEAR"
+        | "BITTEST" | "GOMONTH" => (2, 2),
+        "MAX" | "MIN" | "BITAND" | "BITOR" | "BITXOR" => (2, 26),
+        "BETWEEN" | "PAYMENT" | "PV" | "FV" => (3, 3),
+        _ => return None,
+    })
+}
+
+fn array_arity(name: &str) -> Option<Library> {
+    Some(match name {
+        "ALEN" | "AFIELDS" | "AUSED" | "AERROR" => (1, 2),
+        "AELEMENT" | "ADEL" | "AINS" => (2, 3),
+        "ASUBSCRIPT" => (3, 3),
+        "ASCAN" => (2, 6),
+        "ASORT" => (1, 5),
+        "ACOPY" | "AMEMBERS" => (2, 5),
+        "ALINES" => (2, 26),
+        "ADIR" => (1, 4),
+        _ => return None,
+    })
+}
+
+pub(super) fn arity(name: &str) -> Option<Library> {
+    strings::arity(name)
+        .or_else(|| math_arity(name))
+        .or_else(|| array_arity(name))
+        .or_else(|| {
+            Some(match name {
+                "ISBLANK" | "FILETOSTR" | "FSIZE" => (1, 1),
+                "VARTYPE" | "FILE" | "DIRECTORY" | "FULLPATH" | "FIELD" | "SET" => (1, 2),
+                "EVL" => (2, 2),
+                "ICASE" => (2, 201),
+                "RGB" => (3, 3),
+                "STRTOFILE" => (2, 3),
+                "CURDIR" | "VERSION" | "OS" => (0, 1),
+                "SYS" | "TEXTMERGE" => (1, 4),
+                _ => return None,
+            })
+        })
+}
+
+pub(super) fn read_only(name: &str) -> bool {
+    strings::arity(name).is_some()
+        || (math_arity(name).is_some() && name != "RAND")
+        || matches!(
+            name,
+            "ISBLANK"
+                | "VARTYPE"
+                | "EVL"
+                | "ICASE"
+                | "RGB"
+                | "SET"
+                | "VERSION"
+                | "FIELD"
+                | "ALEN"
+                | "AELEMENT"
+                | "ASUBSCRIPT"
+                | "ASCAN"
+        )
+}
+
+#[derive(Clone, Default)]
+pub(super) struct StandardState {
+    pub(super) settings: SetEnvironment,
+    pub(super) last_error: Option<Error>,
+    pub(super) class_libraries: Vec<(String, Arc<str>)>,
+    pub(super) procedures: Vec<(String, Arc<super::ProgramFrame>)>,
+    calendar: MathDateContext,
+    search: Option<(PathBuf, FileSearch)>,
+}
+
+impl Runtime<'_, '_, '_> {
+    pub(super) fn file_workspace(&self, line: usize) -> Result<PathBuf, Error> {
+        let root = self
+            .files
+            .as_ref()
+            .map(|files| files.root())
+            .or_else(|| self.host.as_deref().and_then(|host| host.file_workspace()))
+            .ok_or_else(|| Error::new(line, "file access requires a scoped directory"))?;
+        let default = &self.standard.settings.default_directory;
+        if default.is_empty() {
+            Ok(root.to_path_buf())
+        } else {
+            filesys::fullpath(root, default, None).map_err(|err| Error::new(line, err.to_string()))
+        }
+    }
+
+    pub(super) fn standard_function(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        line: usize,
+    ) -> Result<Value, Error> {
+        if !arity(name).is_some_and(|(min, max)| (min..=max).contains(&args.len())) {
+            return Err(Error::new(
+                line,
+                "invalid standard function name or argument count",
+            ));
+        }
+        if array_arity(name).is_some() {
+            return self.array_function(name, args, line);
+        }
+        if name == "ICASE" {
+            let (pairs, remainder) = args.as_chunks::<2>();
+            for [condition, result] in pairs {
+                if super::truth(&self.eval(condition)?, line)? {
+                    return self.eval(result);
+                }
+            }
+            return match remainder {
+                [otherwise] => self.eval(otherwise),
+                _ => Ok(Value::Null),
+            };
+        }
+        let values = args
+            .iter()
+            .enumerate()
+            .map(|(index, arg)| match self.eval(arg) {
+                Err(error)
+                    if index == 0
+                        && name == "VARTYPE"
+                        && error.code() == Some(super::VARIABLE_NOT_FOUND) =>
+                {
+                    Ok(None)
+                }
+                result => result.map(Some),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if name == "VARTYPE" && values[0].is_none() {
+            return Ok(character("U"));
+        }
+        let values = values.into_iter().flatten().collect::<Vec<_>>();
+        if strings::arity(name).is_some() {
+            let args = values
+                .iter()
+                .map(|value| string_value(value, line))
+                .collect::<Result<Vec<_>, _>>()?;
+            let result = strings::eval_with_memo_width(
+                name,
+                &args,
+                usize::from(self.standard.settings.memo_width),
+            )
+            .expect("registered function")
+            .map_err(|err| Error::new(line, err))?;
+            let value = match result {
+                StdVal::Character(value) => {
+                    self.string_work(value.len(), line)?;
+                    character(value)
+                }
+                StdVal::Varbinary(value) => Value::Binary(value.into()),
+                StdVal::Number(value) => Value::Number(value),
+                StdVal::Currency(value) => Value::Currency(value),
+                StdVal::Date(value) => Value::Date(value),
+                StdVal::Logical(value) => Value::Logical(value),
+                StdVal::Null => Value::Null,
+            };
+            return Ok(value);
+        }
+        if math_arity(name).is_some() {
+            let fail =
+                |error: math_date::MathDateError| Error::new(line, format!("{name}: {error}"));
+            let args = values
+                .into_iter()
+                .map(MathDateValue::try_from)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(fail)?;
+            self.update_calendar();
+            return math_date::eval_math_date_function(name, &args, &mut self.standard.calendar)
+                .and_then(Value::try_from)
+                .map_err(fail);
+        }
+        self.file_function(name, &values, line)
+    }
+
+    fn update_calendar(&mut self) {
+        use math_date::DateFormat as Format;
+        let settings = &self.standard.settings;
+        let calendar = &mut self.standard.calendar;
+        calendar.date_format = match settings.date {
+            DateFormat::Ansi | DateFormat::Japan | DateFormat::Taiwan => Format::Ansi,
+            DateFormat::British | DateFormat::German | DateFormat::Italian | DateFormat::Dmy => {
+                Format::Dmy
+            }
+            DateFormat::Ymd => Format::Ymd,
+            _ => Format::Mdy,
+        };
+        calendar.century = settings.century;
+        calendar.date_mark = settings.mark.or(match settings.date {
+            DateFormat::German => Some('.'),
+            DateFormat::Italian | DateFormat::Usa => Some('-'),
+            _ => None,
+        });
+        calendar.two_digit_year_start = settings.century_window();
+        calendar.twenty_four_hour = settings.hours == Hours::TwentyFour;
+        calendar.show_seconds = settings.seconds;
+    }
+
+    pub(super) fn cast_value(
+        &mut self,
+        expr: &Expr,
+        target: CastType,
+        line: usize,
+    ) -> Result<Value, Error> {
+        let value = self.eval(expr)?;
+        filesys::cast(&file_value(&value), target)
+            .map_err(|error| Error::new(line, error.to_string()))
+            .map(from_file_value)
+    }
+
+    fn file_function(&mut self, name: &str, values: &[Value], line: usize) -> Result<Value, Error> {
+        let args = Args { values, line };
+        let io = |error: std::io::Error| Error::new(line, format!("{name}: {error}"));
+        let invalid = || args.invalid();
+        Ok(match name {
+            "VARTYPE" => {
+                let kind = args.values[0].clone();
+                let null_type = args.values.get(1).map(|_| args.flag(1)).transpose()?;
+                character(filesys::vartype(&file_value(&kind), null_type))
+            }
+            "ISBLANK" => Value::Logical(filesys::isblank(&file_value(&values[0]))),
+            "EVL" => {
+                filesys::evl(file_value(&values[0]), file_value(&values[1]))
+                    .map_err(|error| Error::new(line, error.to_string()))?;
+                let index = usize::from(filesys::empty(&file_value(&values[0])));
+                values[index].clone()
+            }
+            "RGB" => Value::Number(f64::from(filesys::rgb(
+                args.integer(0)?,
+                args.integer(1)?,
+                args.integer(2)?,
+            ))),
+            "VERSION" => from_file_value(
+                filesys::version(args.optional(0)?)
+                    .map_err(|err| Error::new(line, err.to_string()))?,
+            ),
+            "OS" => character(
+                filesys::os(args.optional(0)?).map_err(|err| Error::new(line, err.to_string()))?,
+            ),
+            "SET" => self.set_query(args.text(0)?, args.optional(1)?.unwrap_or(0)),
+            "FIELD" => {
+                let index: usize = args.integer(0)?;
+                let data = self.data.lock();
+                let number = if values.len() == 1 {
+                    Some(data.active)
+                } else {
+                    match &values[1] {
+                        Value::Character(alias) => data.alias_number(alias),
+                        Value::Number(_) => Some(args.integer(1)?),
+                        _ => return Err(invalid()),
+                    }
+                };
+                character(
+                    number
+                        .and_then(|area| data.areas.get(&area))
+                        .and_then(|area| area.table.fields.get(index.checked_sub(1)?))
+                        .map_or("", |field| field.name.as_str()),
+                )
+            }
+            "TEXTMERGE" => {
+                let recursive = if values.len() >= 2 {
+                    args.flag(1)?
+                } else {
+                    false
+                };
+                let delimiters = match values.len() {
+                    3 => return Err(invalid()),
+                    4 => Some(
+                        TextDelimiters::new(args.text(2)?, args.text(3)?)
+                            .map_err(|err| Error::new(line, err))?,
+                    ),
+                    _ => None,
+                };
+                let engine = TextMergeEngine::from_environment(&self.standard.settings);
+                let result = engine
+                    .textmerge(args.text(0)?, recursive, delimiters.as_ref(), |expr| {
+                        self.evaluate_text(expr, line)
+                            .map(|value| super::report::display_value(&value))
+                            .map_err(|err| err.to_string())
+                    })
+                    .map_err(|err| Error::new(line, err))?;
+                self.string_work(result.len(), line)?;
+                character(result)
+            }
+            "SYS" => return self.sys_function(args),
+            "FILE" | "DIRECTORY" => {
+                let root = self.file_workspace(line)?;
+                let test = if name == "FILE" {
+                    filesys::file
+                } else {
+                    filesys::directory
+                };
+                let operand = args.text(0)?;
+                let flag = args.optional(1)?;
+                let mut found = test(&root, operand, flag).map_err(io)?;
+                if !found
+                    && name == "FILE"
+                    && Path::new(operand)
+                        .parent()
+                        .is_some_and(|path| path.as_os_str().is_empty())
+                {
+                    for directory in self
+                        .standard
+                        .settings
+                        .path
+                        .split(';')
+                        .filter(|path| !path.is_empty())
+                    {
+                        if test(&root, &format!("{directory}/{operand}"), flag).map_err(io)? {
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+                Value::Logical(found)
+            }
+            "FILETOSTR" => {
+                let bytes =
+                    filesys::filetostr(&self.file_workspace(line)?, args.text(0)?).map_err(io)?;
+                let text = decode_windows_1252(&bytes);
+                self.string_work(text.len(), line)?;
+                character(text)
+            }
+            "STRTOFILE" => {
+                let mode = match values.get(2) {
+                    None => false.into(),
+                    Some(Value::Logical(flag)) => (*flag).into(),
+                    Some(_) => filesys::WriteMode::try_from(args.integer::<u8>(2)?).map_err(io)?,
+                };
+                let bytes = args.bytes(0)?;
+                Value::Number(
+                    filesys::strtofile(&self.file_workspace(line)?, &bytes, args.text(1)?, mode)
+                        .map_err(io)? as f64,
+                )
+            }
+            "FULLPATH" => {
+                let relative = values.get(1).map(|_| args.text(1)).transpose()?;
+                path_value(
+                    filesys::fullpath(&self.file_workspace(line)?, args.text(0)?, relative)
+                        .map_err(io)?,
+                )
+            }
+            "CURDIR" => path_value(filesys::curdir(&self.file_workspace(line)?).map_err(io)?),
+            "FSIZE" => Value::Number(
+                filesys::fsize(&self.file_workspace(line)?, args.text(0)?).map_err(io)? as f64,
+            ),
+            _ => unreachable!("registered file function"),
+        })
+    }
+
+    fn set_query(&self, name: &str, mode: u8) -> Value {
+        let name = name.trim().to_ascii_uppercase();
+        let data = self.data.lock();
+        let settings = &self.standard.settings;
+        let value = match (name.as_str(), mode) {
+            ("EXACT", 0) => on_off(self.exact).into(),
+            ("DELETED", 0) => on_off(data.deleted).into(),
+            ("MULTILOCKS", 0) => on_off(data.multilocks).into(),
+            ("ENGINEBEHAVIOR", 0) => match data.engine_behavior {
+                crate::data_session::EngineBehavior::V70 => "70",
+                crate::data_session::EngineBehavior::V80 => "80",
+                crate::data_session::EngineBehavior::V90 => "90",
+            }
+            .into(),
+            ("ORDER", 0) => data
+                .areas
+                .get(&data.active)
+                .and_then(|area| area.order.clone())
+                .unwrap_or_default(),
+            ("DATABASE", 0) => data.active_database.clone().unwrap_or_default(),
+            ("CLASSLIB", 0) => self
+                .standard
+                .class_libraries
+                .iter()
+                .map(|(path, _)| path.as_str())
+                .collect::<Vec<_>>()
+                .join(","),
+            ("PROCEDURE", 0) => self
+                .standard
+                .procedures
+                .iter()
+                .map(|(path, _)| path.as_str())
+                .collect::<Vec<_>>()
+                .join(","),
+            _ => settings.query_set(&name, mode),
+        };
+        character(value)
+    }
+
+    fn sys_function(&mut self, args: Args<'_>) -> Result<Value, Error> {
+        let io = |error: std::io::Error| Error::new(args.line, error.to_string());
+        let len = args.values.len();
+        Ok(match args.integer::<u32>(0)? {
+            5 if len == 1 => {
+                path_value(filesys::sys_5(&self.file_workspace(args.line)?).map_err(io)?)
+            }
+            15 if len == 3 => character(decode_windows_1252(&filesys::sys_15(
+                &args.bytes(1)?,
+                &args.bytes(2)?,
+            ))),
+            2000 if (2..=3).contains(&len) => {
+                let root = self.file_workspace(args.line)?;
+                if self
+                    .standard
+                    .search
+                    .as_ref()
+                    .is_none_or(|(path, _)| *path != root)
+                {
+                    self.standard.search =
+                        Some((root.clone(), FileSearch::new(&root).map_err(io)?));
+                }
+                let (_, search) = self.standard.search.as_mut().expect("initialized search");
+                character(
+                    search
+                        .sys_2000(args.text(1)?, args.optional(2)?)
+                        .map_err(io)?,
+                )
+            }
+            2003 if len == 1 => {
+                path_value(filesys::sys_2003(&self.file_workspace(args.line)?).map_err(io)?)
+            }
+            2007 if len >= 2 => character(filesys::sys_2007(
+                &args.bytes(1)?,
+                args.optional(2)?,
+                args.optional(3)?,
+            )),
+            2015 if len == 1 => character(filesys::sys_2015()),
+            2023 if len == 1 => {
+                path_value(filesys::sys_2023(&self.file_workspace(args.line)?).map_err(io)?)
+            }
+            2029 if len == 1 => {
+                let data = self.data.lock();
+                character(filesys::sys_2029(
+                    data.areas.get(&data.active).map(|area| area.table.marker),
+                ))
+            }
+            _ => return Err(args.invalid()),
+        })
+    }
+
+    pub(super) fn has_array(&self, name: &str) -> bool {
+        self.variable(name)
+            .is_some_and(|variable| matches!(*variable.value.borrow(), Value::Array(_)))
+    }
+
+    pub(super) fn array(&self, name: &str, line: usize) -> Result<Arc<VfpArray>, Error> {
+        if let Some(variable) = self.variable(name)
+            && let Value::Array(array) = &*variable.value.borrow()
+        {
+            return Ok(Arc::clone(array));
+        }
+        Err(Error::new(line, format!("{name} is not an array")))
+    }
+
+    fn with_array_mut<T>(
+        &mut self,
+        name: &str,
+        line: usize,
+        apply: impl FnOnce(&mut VfpArray) -> Result<T, ArrayError>,
+    ) -> Result<T, Error> {
+        let variable = self
+            .variable(name)
+            .ok_or_else(|| Error::new(line, format!("unknown array {name}")))?;
+        let mut value = variable.value.borrow_mut();
+        let Value::Array(array) = &mut *value else {
+            return Err(Error::new(line, format!("{name} is not an array")));
+        };
+        apply(Arc::make_mut(array)).map_err(|error| array_error(line, error))
+    }
+
+    fn indices(&mut self, indices: &[Expr], line: usize) -> Result<(usize, Option<usize>), Error> {
+        let values = self.evaluate_arguments(indices)?;
+        let args = Args {
+            values: &values,
+            line,
+        };
+        if !(1..=2).contains(&values.len()) {
+            return Err(array_error(line, ArrayError::InvalidSubscript));
+        }
+        Ok((args.integer(0)?, args.optional(1)?))
+    }
+
+    pub(super) fn array_element(
+        &mut self,
+        name: &str,
+        indices: &[Expr],
+        line: usize,
+    ) -> Result<Value, Error> {
+        let (row, column) = self.indices(indices, line)?;
+        let array = self.array(name, line)?;
+        let value = match column {
+            Some(column) => array.get_2d(row, column),
+            None => array.get_1d(row),
+        }
+        .map_err(|error| array_error(line, error))?;
+        Ok(from_array_value(value))
+    }
+
+    pub(super) fn store_target(
+        &mut self,
+        target: &Target,
+        value: Value,
+        line: usize,
+    ) -> Result<(), Error> {
+        if target.indices.is_empty() {
+            self.store(&target.name, value);
+            return Ok(());
+        }
+        let (row, column) = self.indices(&target.indices, line)?;
+        let value = array_value(value, line)?;
+        self.with_array_mut(&target.name, line, |array| match column {
+            Some(column) => array.set_2d(row, column, value),
+            None => array.set_1d(row, value),
+        })
+    }
+
+    pub(super) fn dimension(
+        &mut self,
+        scope: ArrayScope,
+        targets: &[Target],
+        line: usize,
+    ) -> Result<(), Error> {
+        for target in targets {
+            let (rows, cols) = self.indices(&target.indices, line)?;
+            if cols == Some(0) || rows.saturating_mul(cols.unwrap_or(1)) > MAX_LIVE_CELLS {
+                return Err(array_error(line, ArrayError::InvalidDimensions));
+            }
+            let cols = cols.unwrap_or(0);
+            let variable = match scope {
+                ArrayScope::Existing => self.variable(&target.name),
+                ArrayScope::Local => self
+                    .variables
+                    .get(&target.name)
+                    .filter(|variable| variable.local),
+                ArrayScope::Private => self
+                    .variables
+                    .get(&target.name)
+                    .filter(|variable| !variable.local),
+                ArrayScope::Public => self.inherited.get(&target.name),
+            };
+            if let Some(variable) = variable {
+                let mut value = variable.value.borrow_mut();
+                if let Value::Array(array) = &mut *value {
+                    Arc::make_mut(array)
+                        .redimension(rows, cols)
+                        .map_err(|error| array_error(line, error))?;
+                } else {
+                    *value = make_array(rows, cols, line)?;
+                }
+            } else {
+                let value = make_array(rows, cols, line)?;
+                let local = matches!(scope, ArrayScope::Local);
+                let variables = if matches!(scope, ArrayScope::Public) {
+                    &mut self.inherited
+                } else {
+                    &mut self.variables
+                };
+                variables.insert(target.name.clone(), super::Variable::new(local, value));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn evaluate_arguments(&mut self, args: &[Expr]) -> Result<Vec<Value>, Error> {
+        args.iter().map(|arg| self.eval(arg)).collect()
+    }
+
+    fn array_function(
+        &mut self,
+        name: &str,
+        expressions: &[Expr],
+        line: usize,
+    ) -> Result<Value, Error> {
+        let array_name = array_operand(&expressions[0], line)?;
+        if name == "ACOPY" {
+            let destination = array_operand(&expressions[1], line)?;
+            let values = self.evaluate_arguments(&expressions[2..])?;
+            let args = Args {
+                values: &values,
+                line,
+            };
+            let first = args.optional(0)?;
+            let count = args.optional(1)?;
+            let to = args.optional(2)?;
+            let result = if array_name == destination {
+                self.with_array_mut(array_name, line, |array| {
+                    arrays::acopy_within(array, first, count, to)
+                })?
+            } else {
+                let array = self.array(array_name, line)?;
+                let mut output = self.array(destination, line).ok().map(Arc::unwrap_or_clone);
+                let result = arrays::acopy(&array, &mut output, first, count, to);
+                if let Some(output) = output {
+                    self.store(destination, Value::Array(output.into()));
+                }
+                result.map_err(|err| array_error(line, err))?
+            };
+            return Ok(Value::Number(result as f64));
+        }
+        let values = self.evaluate_arguments(&expressions[1..])?;
+        let args = Args {
+            values: &values,
+            line,
+        };
+        let error = |err| array_error(line, err);
+        let metadata = match name {
+            "ALINES" => {
+                let text = if matches!(values[0], Value::Null) {
+                    None
+                } else {
+                    Some(args.text(0)?)
+                };
+                let flags = match values.get(1) {
+                    Some(Value::Logical(flag)) => Some(u8::from(*flag)),
+                    _ => args.optional(1)?,
+                };
+                let delimiters = (2..values.len())
+                    .map(|index| args.text(index))
+                    .collect::<Result<Vec<_>, _>>()?;
+                arrays::alines(text, flags, &delimiters).map_err(error)?
+            }
+            "AFIELDS" => self.field_metadata(&args)?,
+            "AUSED" => {
+                let data = self.data.lock();
+                let mut areas = data
+                    .areas
+                    .iter()
+                    .filter_map(|(&number, area)| {
+                        Some((
+                            area.open_order,
+                            arrays::WorkAreaDescriptor {
+                                alias: area.alias.as_deref()?,
+                                number,
+                            },
+                        ))
+                    })
+                    .collect::<Vec<_>>();
+                areas.sort_unstable_by_key(|(order, _)| *order);
+                let areas = areas.into_iter().map(|(_, area)| area).collect::<Vec<_>>();
+                arrays::aused(&areas).map_err(error)?
+            }
+            "ADIR" => self.directory_metadata(&args)?,
+            "AMEMBERS" => self.member_metadata(&args)?,
+            "AERROR" => arrays::aerror(self.standard.last_error.as_ref().and_then(|error| {
+                Some(arrays::ErrorDescriptor::FoxPro {
+                    code: error.code()?,
+                    message: error.message(),
+                    parameter: None,
+                    work_area: None,
+                    trigger: None,
+                })
+            }))
+            .map_err(error)?,
+            _ => return self.array_operation(name, array_name, args),
+        };
+        let rows = if let Some(array) = metadata {
+            let rows = arrays::alen(&array, Some(1)).map_err(error)?;
+            if arrays::alen(&array, None).map_err(error)? > MAX_LIVE_CELLS {
+                return Err(array_error(line, ArrayError::OutOfMemory));
+            }
+            self.store(array_name, Value::Array(array.into()));
+            rows
+        } else {
+            0
+        };
+        Ok(Value::Number(rows as f64))
+    }
+
+    fn array_operation(
+        &mut self,
+        name: &str,
+        array_name: &str,
+        args: Args<'_>,
+    ) -> Result<Value, Error> {
+        let line = args.line;
+        let error = |err| array_error(line, err);
+        let result = match name {
+            "ASORT" => {
+                let (start, count, order, flags) = (
+                    args.optional(0)?,
+                    args.optional(1)?,
+                    args.optional(2)?,
+                    args.optional(3)?,
+                );
+                return self
+                    .with_array_mut(array_name, line, |array| {
+                        arrays::asort(array, start, count, order, flags)
+                    })
+                    .map(|result| Value::Number(f64::from(result)));
+            }
+            "ADEL" | "AINS" => {
+                let operation = if name == "ADEL" {
+                    arrays::adel
+                } else {
+                    arrays::ains
+                };
+                let (index, axis) = (args.integer(0)?, args.optional(1)?);
+                return self
+                    .with_array_mut(array_name, line, |array| operation(array, index, axis))
+                    .map(|result| Value::Number(f64::from(result)));
+            }
+            _ => {
+                let array = self.array(array_name, line)?;
+                match name {
+                    "ALEN" => arrays::alen(&array, args.optional(0)?),
+                    "AELEMENT" => arrays::aelement(&array, args.integer(0)?, args.optional(1)?),
+                    "ASUBSCRIPT" => arrays::asubscript(&array, args.integer(0)?, args.integer(1)?),
+                    "ASCAN" => arrays::ascan(
+                        &array,
+                        &array_value(args.values[0].clone(), line)?,
+                        arrays::ScanOptions {
+                            start: args.optional(1)?,
+                            count: args.optional(2)?,
+                            column: args.optional(3)?,
+                            flags: args.optional(4)?.unwrap_or(0),
+                            exact: self.exact,
+                        },
+                    ),
+                    _ => unreachable!("registered array operation"),
+                }
+                .map_err(error)?
+            }
+        };
+        Ok(Value::Number(result as f64))
+    }
+
+    fn field_metadata(&self, args: &Args<'_>) -> Result<Option<VfpArray>, Error> {
+        let data = self.data.lock();
+        let area = args.area(&data)?;
+        let Some(area) = area.and_then(|number| data.areas.get(&number)) else {
+            return Ok(None);
+        };
+        let kinds = area
+            .table
+            .fields
+            .iter()
+            .map(|field| char::from(field.kind).to_string())
+            .collect::<Vec<_>>();
+        let fields = area
+            .table
+            .fields
+            .iter()
+            .zip(&kinds)
+            .map(|(field, kind)| arrays::FieldDescriptor {
+                name: &field.name,
+                kind,
+                width: field.width as u32,
+                decimals: u32::from(field.decimals),
+                nullable: field.nullable(),
+                no_code_page_translation: field.flags() & 4 != 0,
+                autoincrement: field.autoincrement(),
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        arrays::afields(&fields, Default::default()).map_err(|error| array_error(args.line, error))
+    }
+
+    fn directory_metadata(&self, args: &Args<'_>) -> Result<Option<VfpArray>, Error> {
+        let pattern = if args.values.is_empty() {
+            "*.*"
+        } else {
+            args.text(0)?
+        };
+        let attributes = if args.values.len() < 2 {
+            String::new()
+        } else {
+            args.text(1)?.to_ascii_uppercase()
+        };
+        let flag: u8 = args.optional(2)?.unwrap_or(0);
+        let entries = filesys::adir_entries(&self.file_workspace(args.line)?, pattern)
+            .map_err(|error| Error::new(args.line, error.to_string()))?;
+        let entries = entries
+            .into_iter()
+            .filter(|entry| {
+                entry
+                    .attributes
+                    .chars()
+                    .filter(|ch| matches!(ch, 'D' | 'H' | 'S'))
+                    .all(|ch| attributes.contains(ch))
+            })
+            .map(|entry| {
+                let name = if flag == 0 {
+                    entry.name.to_ascii_uppercase()
+                } else {
+                    entry.name
+                };
+                let duration = entry
+                    .modified
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default();
+                let seconds = duration.as_secs();
+                let date = i32::try_from(seconds / 86_400)
+                    .ok()
+                    .and_then(|days| days.checked_add(2_440_588))
+                    .and_then(VfpDate::from_julian_day)
+                    .and_then(VfpDate::to_prg_bytes)
+                    .unwrap_or(*b"        ");
+                let time = format!(
+                    "{:02}:{:02}:{:02}",
+                    seconds / 3600 % 24,
+                    seconds / 60 % 60,
+                    seconds % 60
+                );
+                (name, date, time, entry.size, entry.attributes)
+            })
+            .collect::<Vec<_>>();
+        let entries = entries
+            .iter()
+            .map(
+                |(name, date, time, size, attributes)| arrays::FileDescriptor {
+                    name,
+                    size: *size,
+                    modified_date: *date,
+                    modified_time: time,
+                    attributes,
+                },
+            )
+            .collect::<Vec<_>>();
+        arrays::adir(&entries).map_err(|error| array_error(args.line, error))
+    }
+
+    fn member_metadata(&self, args: &Args<'_>) -> Result<Option<VfpArray>, Error> {
+        let Value::Object(id) = args.values[0] else {
+            return Err(args.invalid());
+        };
+        let contents = match args.optional::<u8>(1)?.unwrap_or(0) {
+            0 => arrays::MemberContents::Properties,
+            1 => arrays::MemberContents::Typed,
+            2 => arrays::MemberContents::ChildObjects,
+            3 => arrays::MemberContents::Signatures,
+            _ => return Err(args.invalid()),
+        };
+        let members = self.objects.members(id, args.line)?;
+        let metadata = members
+            .iter()
+            .map(|(name, kind)| arrays::MemberDescriptor {
+                name,
+                kind: *kind,
+                invocation: "",
+                signature: "",
+                help: "",
+            })
+            .collect::<Vec<_>>();
+        arrays::amembers(&metadata, contents).map_err(|error| array_error(args.line, error))
+    }
+}
+
+fn array_operand(expr: &Expr, line: usize) -> Result<&str, Error> {
+    match &expr.kind {
+        ExprKind::Variable(name) | ExprKind::MemoryVariable(name) => Ok(name),
+        _ => Err(array_error(line, ArrayError::InvalidArgument)),
+    }
+}
+
+pub(super) fn make_array(rows: usize, columns: usize, line: usize) -> Result<Value, Error> {
+    if rows.saturating_mul(columns.max(1)) > MAX_LIVE_CELLS {
+        return Err(array_error(line, ArrayError::OutOfMemory));
+    }
+    VfpArray::new(rows, columns)
+        .map(|array| Value::Array(array.into()))
+        .map_err(|error| array_error(line, error))
+}
+
+pub(super) fn array_error(line: usize, error: ArrayError) -> Error {
+    Error::vfp(line, error.code(), error.message())
+}
+
+pub(super) fn array_value(value: Value, line: usize) -> Result<ArrayValue, Error> {
+    Ok(match value {
+        Value::Character(value) => ArrayValue::Character(value),
+        Value::Date(value) => ArrayValue::Date(value),
+        Value::DateTime(value) => {
+            let mut bytes = [b' '; 14];
+            if let Some(date) = value.date.to_prg_bytes().filter(|_| !value.date.is_blank()) {
+                bytes[..8].copy_from_slice(&date);
+                let seconds = value.seconds;
+                let time = format!(
+                    "{:02}{:02}{:02}",
+                    seconds / 3600,
+                    seconds / 60 % 60,
+                    seconds % 60
+                );
+                bytes[8..].copy_from_slice(time.as_bytes());
+            }
+            ArrayValue::DateTime(bytes)
+        }
+        Value::Number(value) => ArrayValue::Number(value),
+        Value::Logical(value) => ArrayValue::Logical(value),
+        Value::Currency(value) => ArrayValue::Currency(value),
+        Value::Binary(value) => ArrayValue::Binary(value),
+        Value::Null => ArrayValue::Null,
+        _ => return Err(array_error(line, ArrayError::InvalidArgument)),
+    })
+}
+
+pub(super) fn from_array_value(value: &ArrayValue) -> Value {
+    match value {
+        ArrayValue::Character(value) => Value::Character(value.clone()),
+        ArrayValue::Date(value) => Value::Date(*value),
+        ArrayValue::DateTime(value) => {
+            let date = VfpDate::from_prg_bytes(value[..8].try_into().expect("date width"));
+            let parse = |range: std::ops::Range<usize>| {
+                std::str::from_utf8(&value[range]).ok()?.parse::<u32>().ok()
+            };
+            let datetime = (|| {
+                VfpDateTime::new(
+                    date?,
+                    parse(8..10)? * 3600 + parse(10..12)? * 60 + parse(12..14)?,
+                )
+            })();
+            Value::DateTime(datetime.unwrap_or(VfpDateTime::BLANK))
+        }
+        ArrayValue::Number(value) => Value::Number(*value),
+        ArrayValue::Logical(value) => Value::Logical(*value),
+        ArrayValue::Currency(value) => Value::Currency(*value),
+        ArrayValue::Binary(value) => Value::Binary(value.clone()),
+        ArrayValue::Null => Value::Null,
+    }
+}
+
+fn string_value(value: &Value, line: usize) -> Result<StdVal, Error> {
+    Ok(match value {
+        Value::Character(value) => StdVal::Character(value.to_string()),
+        Value::Date(value) => StdVal::Date(*value),
+        Value::Number(value) => StdVal::Number(*value),
+        Value::Logical(value) => StdVal::Logical(*value),
+        Value::Currency(value) => StdVal::Currency(*value),
+        Value::Binary(value) => StdVal::Varbinary(value.to_vec()),
+        Value::Null => StdVal::Null,
+        _ => return Err(Error::new(line, "invalid string function argument type")),
+    })
+}
+
+fn file_value(value: &Value) -> FileValue {
+    match value {
+        Value::Character(value) => FileValue::Character(value.to_string()),
+        Value::Date(value) => FileValue::Date((*value != *b"        ").then_some(*value)),
+        Value::DateTime(value) => FileValue::DateTime(
+            value
+                .date
+                .to_prg_bytes()
+                .filter(|_| !value.date.is_blank())
+                .map(|date| filesys::DateTime {
+                    date,
+                    seconds_since_midnight: value.seconds,
+                }),
+        ),
+        Value::Number(value) => FileValue::Number(*value),
+        Value::Logical(value) => FileValue::Logical(*value),
+        Value::Currency(value) => FileValue::Currency(*value),
+        Value::Binary(value) => FileValue::Blob(value.to_vec()),
+        Value::Null => FileValue::Null(None),
+        Value::Object(_) | Value::FormObject(..) | Value::Exception(_) => FileValue::Object(0),
+        Value::Array(_) => FileValue::Unknown,
+    }
+}
+
+fn from_file_value(value: FileValue) -> Value {
+    match value {
+        FileValue::Character(value) => character(value),
+        FileValue::Date(value) => Value::Date(value.unwrap_or(*b"        ")),
+        FileValue::Number(value) => Value::Number(value),
+        FileValue::Integer(value) => Value::Number(f64::from(value)),
+        FileValue::Logical(value) => Value::Logical(value),
+        FileValue::Currency(value) => Value::Currency(value),
+        FileValue::Blob(value) => Value::Binary(value.into()),
+        _ => Value::Null,
+    }
+}
+
+pub(super) fn character(text: impl Into<Arc<str>>) -> Value {
+    Value::Character(text.into())
+}
+
+fn path_value(path: PathBuf) -> Value {
+    character(path.to_string_lossy().into_owned())
+}
+
+fn on_off(value: bool) -> &'static str {
+    if value { "ON" } else { "OFF" }
+}
+
+struct Args<'a> {
+    values: &'a [Value],
+    line: usize,
+}
+
+impl Args<'_> {
+    fn invalid(&self) -> Error {
+        Error::new(self.line, "invalid function argument")
+    }
+
+    fn text(&self, index: usize) -> Result<&str, Error> {
+        match self.values.get(index) {
+            Some(Value::Character(text)) => Ok(text),
+            _ => Err(self.invalid()),
+        }
+    }
+
+    fn bytes(&self, index: usize) -> Result<Vec<u8>, Error> {
+        match self.values.get(index) {
+            Some(Value::Binary(bytes)) => Ok(bytes.to_vec()),
+            _ => encode_windows_1252(self.text(index)?).ok_or_else(|| self.invalid()),
+        }
+    }
+
+    fn flag(&self, index: usize) -> Result<bool, Error> {
+        match self.values.get(index) {
+            Some(Value::Logical(flag)) => Ok(*flag),
+            _ => Err(self.invalid()),
+        }
+    }
+
+    fn integer<T: TryFrom<i64>>(&self, index: usize) -> Result<T, Error> {
+        match self.values.get(index) {
+            Some(Value::Number(value))
+                if value.fract() == 0.0 && (i64::MIN as f64..i64::MAX as f64).contains(value) =>
+            {
+                T::try_from(*value as i64).map_err(|_| self.invalid())
+            }
+            _ => Err(self.invalid()),
+        }
+    }
+
+    fn optional<T: TryFrom<i64>>(&self, index: usize) -> Result<Option<T>, Error> {
+        self.values
+            .get(index)
+            .map(|_| self.integer(index))
+            .transpose()
+    }
+
+    fn area(&self, data: &super::State) -> Result<Option<u16>, Error> {
+        Ok(match self.values.first() {
+            None => Some(data.active),
+            Some(Value::Character(alias)) => data.alias_number(alias),
+            Some(Value::Number(_)) => Some(self.integer(0)?),
+            _ => return Err(self.invalid()),
+        })
+    }
+}

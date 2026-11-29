@@ -18,12 +18,32 @@ pub(super) enum Token<'a> {
     Print(bool),
     LeftParen,
     RightParen,
+    LeftBracket,
+    RightBracket,
     Comma,
     Dot,
     MemoryPrefix,
     Macro(&'a str),
     Dynamic(String),
     Sql(String),
+    Standard(String),
+    TextBlock(String),
+}
+
+enum Raw {
+    Sql,
+    Dynamic,
+    Standard,
+}
+
+pub(in crate::runtime::prg) fn starts_text(code: &str) -> bool {
+    let mut tokens = code.splitn(2, |c: char| c.is_ascii_whitespace());
+    tokens
+        .next()
+        .is_some_and(|word| word.eq_ignore_ascii_case("TEXT"))
+        && !tokens
+            .next()
+            .is_some_and(|tail| tail.trim_ascii_start().starts_with('='))
 }
 
 pub(super) type Line<'a> = Vec<Located<Token<'a>>>;
@@ -49,7 +69,9 @@ fn lex_with_commands(
     let mut tokens = Vec::new();
     let mut continuation = None;
     let mut note_continues = false;
-    let mut raw: Option<(usize, String, bool)> = None;
+    let mut raw: Option<(usize, String, Raw)> = None;
+    let mut text_block: Option<(usize, String)> = None;
+    let mut brackets = 0usize;
     let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     let physical_lines = source
         .split('\n')
@@ -57,6 +79,25 @@ fn lex_with_commands(
     for (index, physical) in physical_lines.enumerate() {
         let line = index + 1;
         let mut rest = physical.trim_ascii_start();
+        if let Some((opening, text)) = &mut text_block {
+            if rest[..preprocessor::code_end(rest)]
+                .trim_end()
+                .eq_ignore_ascii_case("ENDTEXT")
+            {
+                if lines.len() == MAX_STATEMENTS {
+                    return Err(Error::new(line, "statement limit exceeded"));
+                }
+                lines.push(vec![Located {
+                    line: *opening,
+                    value: Token::TextBlock(std::mem::take(text)),
+                }]);
+                text_block = None;
+            } else {
+                text.push_str(physical);
+                text.push_str("\r\n");
+            }
+            continue;
+        }
         if note_continues {
             note_continues = rest.trim_ascii_end().ends_with(';');
             continue;
@@ -84,11 +125,47 @@ fn lex_with_commands(
             ) && !(keyword == "DO"
                 && tail.to_ascii_uppercase().starts_with("WHILE "))
                 && preprocessor::macro_position(code).is_some();
-            if select || dynamic {
-                raw = Some((line, String::new(), dynamic));
+            if starts_text(code) {
+                let mut text = code.to_owned();
+                text.push('\n');
+                text_block = Some((line, text));
+                continue;
+            }
+            let standard = !tail.starts_with('=')
+                && match keyword.as_str() {
+                    "SET" => !tail.split_ascii_whitespace().next().is_some_and(|word| {
+                        matches!(
+                            word.to_ascii_uppercase().as_str(),
+                            "EXACT"
+                                | "DELETED"
+                                | "ENGINEBEHAVIOR"
+                                | "MULTILOCKS"
+                                | "ORDER"
+                                | "DATABASE"
+                        )
+                    }),
+                    "SCAN" | "SUM" | "AVERAGE" | "CALCULATE" | "SCATTER" | "GATHER" | "COPY"
+                    | "ZAP" | "ASSERT" | "WAIT" => true,
+                    "APPEND" => tail
+                        .split_ascii_whitespace()
+                        .next()
+                        .is_some_and(|word| word.eq_ignore_ascii_case("FROM")),
+                    _ => false,
+                };
+            let kind = if standard {
+                Some(Raw::Standard)
+            } else if dynamic {
+                Some(Raw::Dynamic)
+            } else if select {
+                Some(Raw::Sql)
+            } else {
+                None
+            };
+            if let Some(kind) = kind {
+                raw = Some((line, String::new(), kind));
             }
         }
-        if let Some((first, text, dynamic)) = &mut raw {
+        if let Some((first, text, kind)) = &mut raw {
             if let Some(part) = code.strip_suffix(';') {
                 text.push_str(part);
                 text.push(' ');
@@ -96,10 +173,10 @@ fn lex_with_commands(
             } else {
                 text.push_str(code);
                 let source = std::mem::take(text);
-                let value = if *dynamic {
-                    Token::Dynamic(source)
-                } else {
-                    Token::Sql(source)
+                let value = match kind {
+                    Raw::Dynamic => Token::Dynamic(source),
+                    Raw::Sql => Token::Sql(source),
+                    Raw::Standard => Token::Standard(source),
                 };
                 if lines.len() == MAX_STATEMENTS {
                     return Err(Error::new(line, "statement limit exceeded"));
@@ -114,6 +191,7 @@ fn lex_with_commands(
             continue;
         }
         continuation = None;
+        let mut adjacent_word = false;
         while !rest.is_empty() && !rest.starts_with("&&") {
             if let Some(after) = rest.strip_prefix(';') {
                 let after = after.trim_ascii_start();
@@ -134,10 +212,20 @@ fn lex_with_commands(
             }
             let (token, width) = match commands.then(|| command_path(&tokens, rest)).flatten() {
                 Some(path) => (Token::Path(path), path.len()),
+                None if adjacent_word && rest.starts_with('[') => {
+                    brackets += 1;
+                    (Token::LeftBracket, 1)
+                }
+                None if brackets > 0 && rest.starts_with(']') => {
+                    brackets -= 1;
+                    (Token::RightBracket, 1)
+                }
                 None => lex_token(rest, line, form_method)?,
             };
+            let after = &rest[width..];
+            rest = after.trim_ascii_start();
+            adjacent_word = after.len() == rest.len() && matches!(token, Token::Word(_));
             tokens.push(Located { line, value: token });
-            rest = rest[width..].trim_ascii_start();
         }
         if continuation.is_none() {
             if lines.len() == MAX_STATEMENTS {
@@ -145,6 +233,9 @@ fn lex_with_commands(
             }
             lines.push(std::mem::take(&mut tokens));
         }
+    }
+    if let Some((line, _)) = text_block {
+        return Err(Error::new(line, "missing ENDTEXT for this block"));
     }
     if let Some(line) = continuation {
         return Err(Error::new(line, "unfinished line continuation"));
@@ -397,6 +488,8 @@ impl Token<'_> {
             },
             Self::LeftParen => "(",
             Self::RightParen => ")",
+            Self::LeftBracket => "[",
+            Self::RightBracket => "]",
             Self::Comma => ",",
             Self::Dot => ".",
             Self::MemoryPrefix => "M.",

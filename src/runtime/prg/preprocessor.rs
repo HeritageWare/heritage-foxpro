@@ -52,9 +52,21 @@ impl Pass<'_> {
         let mut conditions: Vec<Condition> = Vec::new();
         let mut active = true;
         let mut note_continues = false;
+        let mut text_block = false;
         for (line, text) in lines.enumerate() {
             let line = line + 1;
             let error = |message| Error::new(line, message);
+            if text_block {
+                self.output.push_str(text);
+                self.output.push('\n');
+                text_block = !text[..code_end(text)]
+                    .trim_ascii()
+                    .eq_ignore_ascii_case("ENDTEXT");
+                if self.output.len() > MAX_BYTES {
+                    return Err(error("preprocessor output size limit exceeded"));
+                }
+                continue;
+            }
             if note_continues {
                 self.output.push_str(text);
                 self.output.push('\n');
@@ -137,6 +149,7 @@ impl Pass<'_> {
                 }
             } else if active {
                 let first = text.trim_ascii_start();
+                text_block = super::syntax::starts_text(first[..code_end(first)].trim_ascii_end());
                 let note = head(first).0.eq_ignore_ascii_case("NOTE");
                 note_continues = note && text.trim_ascii_end().ends_with(';');
                 if first.starts_with('*') || note || self.definitions.is_empty() {

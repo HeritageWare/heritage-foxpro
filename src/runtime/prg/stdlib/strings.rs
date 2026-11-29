@@ -37,9 +37,8 @@ pub enum StdVal {
 
 type EvalResult = Result<StdVal, String>;
 
-/// Evaluate a built-in by its uppercase name. An unknown name returns `None`.
-pub fn eval_string_function(name_upper: &str, args: &[StdVal]) -> Option<Result<StdVal, String>> {
-    let (min, max) = match name_upper {
+pub(in crate::runtime::prg) fn arity(name: &str) -> Option<(usize, usize)> {
+    Some(match name {
         "ALLTRIM" | "LTRIM" | "RTRIM" | "TRIM" => (1, 25),
         "PADL" | "PADR" | "PADC" | "SUBSTR" | "AT" | "ATC" | "RAT" | "GETWORDNUM" | "MLINE" => {
             (2, 3)
@@ -58,8 +57,21 @@ pub fn eval_string_function(name_upper: &str, args: &[StdVal]) -> Option<Result<
         "STRCONV" => (2, 4),
         "STREXTRACT" => (2, 5),
         _ => return None,
-    };
+    })
+}
 
+/// Evaluate a built-in by its uppercase name. An unknown name returns `None`.
+pub fn eval_string_function(name_upper: &str, args: &[StdVal]) -> Option<Result<StdVal, String>> {
+    eval_with_memo_width(name_upper, args, MEMO_WIDTH)
+}
+
+pub(in crate::runtime::prg) fn eval_with_memo_width(
+    name_upper: &str,
+    args: &[StdVal],
+    memo_width: usize,
+) -> Option<Result<StdVal, String>> {
+    let (min, max) = arity(name_upper)?;
+    let memo_width = memo_width.max(1);
     Some(
         if !(min..=max).contains(&args.len()) {
             Err("wrong number of arguments".into())
@@ -72,9 +84,9 @@ pub fn eval_string_function(name_upper: &str, args: &[StdVal]) -> Option<Result<
                 .iter()
                 .any(|value| matches!(value, StdVal::Varbinary(_)))
         {
-            evaluate_binary(name_upper, args)
+            evaluate_binary(name_upper, args, memo_width)
         } else {
-            evaluate(name_upper, Args(args))
+            evaluate(name_upper, Args(args), memo_width)
         }
         .map_err(|error| format!("{name_upper}: {error}")),
     )
@@ -152,7 +164,7 @@ fn check_size(characters: usize) -> Result<(), String> {
     Ok(())
 }
 
-fn evaluate(name: &str, args: Args<'_>) -> EvalResult {
+fn evaluate(name: &str, args: Args<'_>, memo_width: usize) -> EvalResult {
     match name {
         "ALLTRIM" | "LTRIM" | "RTRIM" | "TRIM" => trim(name, &args),
         "PADL" | "PADR" | "PADC" => pad(name, &args),
@@ -172,7 +184,7 @@ fn evaluate(name: &str, args: Args<'_>) -> EvalResult {
         }
         "LEFT" | "RIGHT" | "SUBSTR" | "STUFF" => slice(name, &args),
         "LEN" | "LENC" => numeric(args.text(0)?.chars().count()),
-        "AT" | "ATC" | "RAT" | "OCCURS" | "ATLINE" | "ATCLINE" => search(name, &args),
+        "AT" | "ATC" | "RAT" | "OCCURS" | "ATLINE" | "ATCLINE" => search(name, &args, memo_width),
         "LIKE" => logical(wildcard(args.text(0)?, args.text(1)?)),
         "STRTRAN" => replace(&args),
         "CHRTRAN" => translate(&args),
@@ -227,14 +239,14 @@ fn evaluate(name: &str, args: Args<'_>) -> EvalResult {
         "MLINE" => {
             let text = args.text(0)?;
             let offset = byte_offset(text, count(args.int_or(2, 0)?));
-            let mut lines = memo_lines(&text[offset..]);
+            let mut lines = memo_lines(&text[offset..], memo_width);
             character(
                 ordinal(args.int(1)?)
                     .and_then(|n| lines.nth(n))
                     .unwrap_or(""),
             )
         }
-        "MEMLINES" => numeric(memo_lines(args.text(0)?).count()),
+        "MEMLINES" => numeric(memo_lines(args.text(0)?, memo_width).count()),
         "SOUNDEX" => character(String::from_iter(soundex(args.text(0)?))),
         "DIFFERENCE" => numeric(
             soundex(args.text(0)?)
@@ -249,7 +261,7 @@ fn evaluate(name: &str, args: Args<'_>) -> EvalResult {
     }
 }
 
-fn evaluate_binary(name: &str, args: &[StdVal]) -> EvalResult {
+fn evaluate_binary(name: &str, args: &[StdVal], memo_width: usize) -> EvalResult {
     let binary_first = matches!(args[0], StdVal::Varbinary(_));
     let is_trim = matches!(name, "ALLTRIM" | "LTRIM" | "RTRIM" | "TRIM");
     let binary_arguments: &[usize] = match name {
@@ -277,7 +289,7 @@ fn evaluate_binary(name: &str, args: &[StdVal]) -> EvalResult {
         }
         projected.push(StdVal::Character("\0".into()));
     }
-    let result = evaluate(name, Args(&projected))?;
+    let result = evaluate(name, Args(&projected), memo_width)?;
     match result {
         StdVal::Character(text) if binary_first => {
             let bytes = encode_windows_1252(&text).ok_or("result is outside Windows-1252")?;
@@ -455,7 +467,7 @@ fn slice(name: &str, args: &Args<'_>) -> EvalResult {
     }
 }
 
-fn search(name: &str, args: &Args<'_>) -> EvalResult {
+fn search(name: &str, args: &Args<'_>, memo_width: usize) -> EvalResult {
     let insensitive = matches!(name, "ATC" | "ATCLINE");
     let needle = folded(args.text(0)?, insensitive);
     let text = args.text(1)?;
@@ -466,7 +478,7 @@ fn search(name: &str, args: &Args<'_>) -> EvalResult {
 
     if matches!(name, "ATLINE" | "ATCLINE") {
         return numeric(
-            memo_lines(text)
+            memo_lines(text, memo_width)
                 .position(|line| folded(line, insensitive).contains(needle.as_ref()))
                 .map_or(0, |line| line + 1),
         );
@@ -687,14 +699,14 @@ fn extract(args: &Args<'_>) -> EvalResult {
     character(&text[if include { start.start } else { start.end }..end_position])
 }
 
-fn memo_lines(mut remaining: &str) -> impl Iterator<Item = &str> {
+fn memo_lines(mut remaining: &str, width: usize) -> impl Iterator<Item = &str> {
     std::iter::from_fn(move || {
         if remaining.is_empty() {
             return None;
         }
         // A hard break takes precedence within the current memo width.
         // A bare LF is content. CRLF is a single break.
-        let limit = byte_offset(remaining, MEMO_WIDTH);
+        let limit = byte_offset(remaining, width);
         let head = &remaining[..limit];
         let (line_end, next) = if let Some(cr) = head.find('\r') {
             (

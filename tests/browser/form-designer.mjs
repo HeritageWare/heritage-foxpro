@@ -96,7 +96,10 @@ try {
   await expect(standard.getByRole("combobox", { name: "Database" })).toBeVisible();
   await expect(standard.getByRole("button", { name: "Run", exact: true })).toBeVisible();
   await expect(standard.getByRole("button", { name: /Run Project|Float|Dock/ })).toHaveCount(0);
-  await expect(standard.getByRole("button", { name: "Class Browser" })).toBeDisabled();
+  await expect(standard.getByRole("button", { name: "Class Browser" })).toBeEnabled();
+  await expect(standard.getByRole("button", { name: "Code References" })).toBeEnabled();
+  await expect(standard.getByRole("button", { name: "Toolbox" })).toBeEnabled();
+  await expect(standard.getByRole("button", { name: "Component Gallery" })).toBeDisabled();
   await expect(page.getByText("Inspector", { exact: true })).toHaveCount(0);
 
   // Heritage extension: View → Theme switches the appearance live; Modern is the default.
@@ -1170,11 +1173,146 @@ try {
   await debuggerWindow.getByRole("button", { name: "Close Debugger" }).click();
   await expect(debuggerWindow).toBeHidden();
 
-  // Report Preview: New… creates an FRX; the Project Manager's contextual Preview button renders its pages.
+  // Query Designer: structured criteria and SQL Preview edit the same QPR.
+  await newProjectFile("Q", "totals.qpr");
+  await memberModify.click();
+  const queryDesigner = page.getByRole("dialog", { name: "Query Designer - totals.qpr", exact: true });
+  const querySql = queryDesigner.getByLabel("SQL Preview");
+  const queryTables = queryDesigner.getByLabel("Tables", { exact: true });
+  const queryFields = queryDesigner.getByLabel("Fields", { exact: true });
+  await expect(queryTables).toHaveValue("sample_table");
+  await queryTables.fill("designed");
+  await queryFields.fill("AMOUNT");
+  const distinct = queryDesigner.getByRole("checkbox", { name: "Distinct" });
+  await distinct.check();
+  await expect(querySql).toHaveValue(/SELECT DISTINCT AMOUNT ;\nFROM designed/);
+  await distinct.uncheck();
+  await querySql.fill("SELECT AMOUNT FROM designed WHERE AMOUNT >= 0 ORDER BY AMOUNT DESC INTO CURSOR designer_results");
+  await expect(queryDesigner.getByLabel("Filter (WHERE)")).toHaveValue("AMOUNT >= 0");
+  await expect(queryDesigner.getByLabel("Order By")).toHaveValue("AMOUNT DESC");
+  await expect(queryDesigner.getByLabel("Into Cursor/Table")).toHaveValue("CURSOR designer_results");
+  await queryDesigner.getByLabel("Filter (WHERE)").fill("AMOUNT >= 1");
+  const savedQuery = page.waitForResponse((response) => response.url().endsWith("/api/query-designer/save"));
+  await queryDesigner.getByRole("button", { name: "Save", exact: true }).click();
+  const queryReply = await savedQuery;
+  expect(queryReply.ok()).toBe(true);
+  expect(queryReply.request().postData()).toMatch(/^\d+\n\d+\nSELECT AMOUNT ;\nFROM designed ;\nWHERE AMOUNT >= 1 ;\nORDER BY AMOUNT DESC ;\nINTO CURSOR designer_results$/);
+  await expect(queryDesigner.getByRole("status")).toHaveText("Query saved.");
+  const ranQuery = page.waitForResponse((response) => response.url().endsWith("/api/run"));
+  await queryDesigner.getByRole("button", { name: "Run", exact: true }).click();
+  expect((await ranQuery).ok()).toBe(true);
+  await queryDesigner.getByRole("button", { name: "Close Query Designer" }).click();
+  await expect(queryDesigner).toBeHidden();
+  await menu("Project", "Modify File");
+  await expect(queryDesigner.getByLabel("Filter (WHERE)")).toHaveValue("AMOUNT >= 1");
+  await queryDesigner.getByRole("button", { name: "Close Query Designer" }).click();
+
+  // Code References opens a QPR match as source and jumps to the matching line.
+  const references = page.getByRole("dialog", { name: "Code References", exact: true });
+  const referencesToolbar = standard.getByRole("button", { name: "Code References", exact: true });
+  await referencesToolbar.click();
+  await expect(references).toBeVisible();
+  await references.getByRole("button", { name: "Close Code References" }).click();
+  await menu("Tools", "Code References");
+  await references.getByLabel("Look for").fill("designer_results");
+  await references.getByLabel("Match case").check();
+  const searched = page.waitForResponse((response) => response.url().endsWith("/api/code-references/search"));
+  await references.getByRole("button", { name: "Search", exact: true }).click();
+  expect((await searched).request().postData()).toMatch(/^\d+\ndesigner_results\n1$/);
+  const queryMatch = references.getByRole("row", { name: /totals\.qpr QPR Line 5 .*designer_results/i });
+  await expect(queryMatch).toBeVisible();
+  await queryMatch.getByRole("button", { name: /totals\.qpr$/ }).click();
+  const queryEditor = page.getByRole("dialog", { name: "totals.qpr", exact: true });
+  const queryCode = queryEditor.getByRole("textbox", { name: "Source code" });
+  await expect(queryCode).toBeFocused();
+  expect(await queryCode.evaluate((input) => input.value.slice(0, input.selectionStart).split("\n").length)).toBe(5);
+
+  // Toolbox categories can be collapsed, and snippets insert at the editor caret.
+  const toolbox = page.getByRole("dialog", { name: "Toolbox", exact: true });
+  const toolboxToolbar = standard.getByRole("button", { name: "Toolbox", exact: true });
+  await toolboxToolbar.click();
+  await expect(toolbox).toBeVisible();
+  await expect(toolboxToolbar).toHaveAttribute("aria-pressed", "true");
+  const baseClasses = toolbox.getByText("Base Classes", { exact: true });
+  const toolboxLabel = toolbox.getByRole("button", { name: "Label", exact: true });
+  await toolboxLabel.click();
+  await expect(toolbox.getByRole("status")).toHaveText("Open a form to place a Label.");
+  await baseClasses.click();
+  await expect(toolboxLabel).toBeHidden();
+  await toolbox.getByText("Code Snippets", { exact: true }).click();
+  await toolbox.getByRole("button", { name: "IF…ENDIF", exact: true }).click();
+  await expect(queryCode).toHaveValue(/IF \.T\.\n    \nENDIF/);
+  page.once("dialog", (dialog) => dialog.accept());
+  await queryEditor.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(queryEditor).toBeHidden();
+  await references.getByRole("button", { name: "Close Code References" }).click();
+  await toolbox.getByRole("button", { name: "Close Toolbox" }).click();
+
+  // Inspect library inheritance and open the selected class in Class Designer.
+  const classBrowser = page.getByRole("dialog", { name: "Class Browser", exact: true });
+  await menu("Tools", "Class Browser");
+  await expect(classBrowser.getByText("dialogs.vcx", { exact: true })).toBeVisible();
+  await classBrowser.getByRole("button", { name: "Close Class Browser" }).click();
+  const inspected = page.waitForResponse((response) => response.url().endsWith("/api/class-browser/inspect"));
+  await standard.getByRole("button", { name: "Class Browser", exact: true }).click();
+  expect((await inspected).request().postData()).toMatch(/^\d+$/);
+  const inheritedClass = classBrowser.locator("li.class-browser-parent", { hasText: "BaseDialog" })
+    .getByRole("button", { name: "CustomerDialog", exact: true });
+  await inheritedClass.click();
+  await expect(inheritedClass).toHaveAttribute("aria-current", "true");
+  const browserDetails = classBrowser.getByRole("region", { name: "Class details" });
+  await expect(browserDetails).toContainText(/Parent Class\s*BaseDialog/i);
+  await expect(browserDetails.getByRole("table", { name: "Properties" })).toContainText("DialogState");
+  await expect(browserDetails.getByRole("list", { name: "Methods" })).toContainText("Init");
+  await classBrowser.getByRole("button", { name: "Modify Class" }).click();
+  await expect(customerDialog).toHaveAttribute("aria-selected", "true");
+  await classDesigner.getByRole("button", { name: "Close Class Designer" }).click();
+  await classBrowser.getByRole("button", { name: "Close Class Browser" }).click();
+
+  // Selecting a Toolbox base class arms and cancels the matching Form Controls tool.
+  await treeItem("completion.scx").click();
+  await memberModify.click();
+  const completionForm = page.getByRole("dialog", { name: "Form Designer - completion.scx", exact: true });
+  await expect(completionForm).toBeVisible();
+  await menu("Tools", "Toolbox");
+  await expect(toolbox).toBeVisible();
+  await baseClasses.click();
+  const controlLabel = formControls.getByRole("button", { name: "Label", exact: true });
+  await toolboxLabel.click();
+  await expect(controlLabel).toHaveAttribute("aria-pressed", "true");
+  await expect(toolboxLabel).toHaveAttribute("aria-pressed", "true");
+  await toolboxLabel.click();
+  await expect(controlLabel).toHaveAttribute("aria-pressed", "false");
+  await toolbox.getByRole("button", { name: "Close Toolbox" }).click();
+  await completionForm.getByRole("button", { name: "Close Form Designer" }).click();
+
+  // Report Designer writes the band layout, and Preview uses the saved FRX.
   await newProjectFile("R", "summary.frx");
   const previewMember = projectActions.getByRole("button", { name: "Preview" });
   await expect(previewMember).toBeEnabled();
-  await previewMember.click();
+  await menu("Project", "Modify File");
+  const reportDesigner = page.getByRole("dialog", { name: "Report Designer - summary.frx", exact: true });
+  for (const name of ["Title", "Page Header", "Detail", "Page Footer", "Summary"]) {
+    await expect(reportDesigner.getByRole("heading", { name, exact: true })).toBeVisible();
+  }
+  await reportDesigner.getByRole("button", { name: "Add Field" }).click();
+  await expect(reportDesigner.getByRole("combobox", { name: "Band", exact: true })).toHaveValue("detail");
+  await reportDesigner.getByLabel("Expression").fill("98765");
+  await reportDesigner.getByLabel("X", { exact: true }).fill("100");
+  await reportDesigner.getByLabel("Y", { exact: true }).fill("32");
+  await reportDesigner.getByLabel("Width", { exact: true }).fill("1250");
+  await reportDesigner.getByLabel("Height", { exact: true }).fill("160");
+  const reportField = reportDesigner.getByRole("button", { name: "field 98765", exact: true });
+  await reportField.click();
+  await expect(reportField).toHaveAttribute("aria-pressed", "true");
+  await expect(reportDesigner.getByRole("combobox", { name: "Kind", exact: true })).toHaveValue("field");
+  const savedReport = page.waitForResponse((response) => response.url().endsWith("/api/report-designer/save"));
+  await reportDesigner.getByRole("button", { name: "Save", exact: true }).click();
+  const reportReply = await savedReport;
+  expect(reportReply.request().postData().split("\n")).toContain("detail\tfield\t98765\t100\t32\t1250\t160");
+  expect(reportReply.ok()).toBe(true);
+  await expect(reportDesigner.getByRole("status")).toHaveText("Report saved.");
+  await reportDesigner.getByRole("button", { name: "Preview", exact: true }).click();
   const reportPreview = page.getByRole("dialog", { name: "Report Preview - summary.frx", exact: true });
   const reportPageStatus = reportPreview.getByRole("status");
   await expect(reportPreview).toBeVisible();
@@ -1193,9 +1331,14 @@ try {
   }
   await reportPreview.getByRole("button", { name: "Close", exact: true }).click();
   await expect(reportPreview).toBeHidden();
+  await reportDesigner.getByRole("button", { name: "Close Report Designer" }).click();
+  await expect(reportDesigner).toBeHidden();
+  await previewMember.click();
+  await expect(reportPageStatus).toHaveText(/^Page 1 of \d+$/);
+  await reportPreview.getByRole("button", { name: "Close", exact: true }).click();
 
   // The designer fixtures leave the project's member list as the CLI test expects.
-  for (const name of ["designed.dbf", "main.mnx", "summary.frx"]) {
+  for (const name of ["designed.dbf", "main.mnx", "totals.qpr", "summary.frx"]) {
     const item = treeItem(new RegExp(`^${escapeRegExp(name)}(?: Excluded)?$`), false);
     await item.click();
     await memberAction("Remove File");

@@ -452,6 +452,7 @@ pub const fn rgb(red: u8, green: u8, blue: u8) -> u32 {
     u32::from_le_bytes([red, green, blue, 0])
 }
 
+#[derive(Clone)]
 struct Workspace {
     root: PathBuf,
     supplied_root: PathBuf,
@@ -1135,6 +1136,7 @@ pub fn sys_15(table: &[u8], expression: &[u8]) -> Vec<u8> {
 
 /// The SYS(2000) file-search cursor belongs to the calling session. Starting
 /// a search takes an alphabetized snapshot of visible regular files.
+#[derive(Clone)]
 pub struct FileSearch {
     workspace: Workspace,
     skeleton: String,

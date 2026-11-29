@@ -5,7 +5,7 @@ use std::error::Error;
 use std::path::{Path, PathBuf};
 
 use heritage_foxpro::prg::debugger::{Action, Debugger, Snapshot};
-use heritage_foxpro::{dbf, forms, menus};
+use heritage_foxpro::{dbf, forms, menus, reports as report_format};
 
 use super::{Designer, Reply, Workspace, describe_methods, json};
 use crate::application::designer_assets;
@@ -36,6 +36,12 @@ impl Workspace {
             "/api/debugger/start" => self.debugger_start(body),
             "/api/debugger/step" => self.debugger_step(body),
             "/api/report/preview" => self.report_preview(body),
+            "/api/query-designer/open" => self.query_designer(body, false),
+            "/api/query-designer/save" => self.query_designer(body, true),
+            "/api/report-designer/open" => self.report_designer(body, false),
+            "/api/report-designer/save" => self.report_designer(body, true),
+            "/api/code-references/search" => self.code_references(body),
+            "/api/class-browser/inspect" => self.class_browser(body),
             _ => unreachable!("designer action route"),
         }
     }
@@ -296,6 +302,244 @@ impl Workspace {
         Ok(debugger_reply(session.id, &snapshot))
     }
 
+    fn query_designer(&mut self, body: &str, save: bool) -> Result<Reply, Box<dyn Error>> {
+        let (ids, draft) = if save {
+            split_header(body, 2)?
+        } else {
+            (body, "")
+        };
+        let path = self.designer_member(ids, "qpr")?;
+        let source = if save {
+            designer_assets::save_query(&self.root, &path, draft)?;
+            draft.to_owned()
+        } else {
+            designer_assets::open_query(&path)?
+        };
+        let statement = designer_assets::query_statement(&source);
+        let layout = designer_assets::query_layout(&statement);
+        let saved = if save { r#","saved":true"# } else { "" };
+        Ok(Reply::new(
+            "application/json",
+            format!(
+                r#"{{"path":{},"source":{},"tables":{},"fields":{},"filter":{},"orderBy":{},"distinct":{},"into":{}{saved}}}"#,
+                json(self.relative(&path)?),
+                json(&source),
+                array(layout.tables.into_iter().map(json)),
+                array(layout.fields.into_iter().map(json)),
+                json(layout.filter),
+                json(layout.order_by),
+                layout.distinct,
+                json(layout.into),
+            ),
+        ))
+    }
+
+    fn report_designer(&mut self, body: &str, save: bool) -> Result<Reply, Box<dyn Error>> {
+        use report_format::{BandKind, ReportObject};
+
+        let (ids, draft) = if save {
+            split_header(body, 2)?
+        } else {
+            (body, "")
+        };
+        let path = self.designer_member(ids, "frx")?;
+        let report = if save {
+            let items = draft
+                .lines()
+                .map(|line| {
+                    let [band, kind, expression, x, y, width, height] = line
+                        .split('\t')
+                        .collect::<Vec<_>>()
+                        .try_into()
+                        .map_err(|_| "Invalid tab-delimited report item.")?;
+                    let band = BandKind::named(band).ok_or("Unknown report band.")?;
+                    if !matches!(kind, "label" | "field" | "line") {
+                        return Err("Unknown report item kind.".into());
+                    }
+                    Ok((
+                        band,
+                        ReportObject {
+                            row: 0,
+                            expression: expression.to_owned(),
+                            label: kind == "label",
+                            line: kind == "line",
+                            horizontal: x.parse()?,
+                            vertical: y.parse()?,
+                            width: width.parse()?,
+                            height: height.parse()?,
+                        },
+                    ))
+                })
+                .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+            designer_assets::save_report(&self.root, &path, &items)?
+        } else {
+            designer_assets::open_report(&self.root, &path)?
+        };
+        let bands = array(report.bands.iter().map(|band| {
+            format!(
+                r#"{{"kind":{},"height":{}}}"#,
+                json(band.kind.name()),
+                band.height
+            )
+        }));
+        let items = array(report.bands.iter().flat_map(|band| band.objects.iter().map(|item| {
+            let kind = if item.line { "line" } else if item.label { "label" } else { "field" };
+            format!(r#"{{"row":{},"band":{},"kind":{},"expr":{},"x":{},"y":{},"width":{},"height":{}}}"#,
+                item.row, json(band.kind.name()), json(kind), json(&item.expression),
+                item.horizontal, item.vertical, item.width, item.height)
+        })));
+        let saved = if save { r#","saved":true"# } else { "" };
+        Ok(Reply::new(
+            "application/json",
+            format!(
+                r#"{{"path":{},"bands":{bands},"items":{items}{saved}}}"#,
+                json(self.relative(&path)?)
+            ),
+        ))
+    }
+
+    fn code_references(&mut self, body: &str) -> Result<Reply, Box<dyn Error>> {
+        let mut lines = body.lines();
+        let project = lines.next().ok_or("Missing project ID.")?.parse()?;
+        let query = lines
+            .next()
+            .filter(|query| !query.is_empty() && query.len() <= 512)
+            .ok_or("Expected a search query of up to 512 bytes.")?;
+        let case_sensitive = match (lines.next(), lines.next()) {
+            (Some("0"), None) => false,
+            (Some("1"), None) => true,
+            _ => return Err("Expected a case sensitivity flag of 0 or 1.".into()),
+        };
+        self.load(project)?;
+        let members = &self.loaded.as_ref().ok_or("No open project.")?.1.members;
+        let mut search = ReferenceSearch {
+            pattern: if case_sensitive {
+                query.to_owned()
+            } else {
+                query.to_lowercase()
+            },
+            case_sensitive,
+            matches: Vec::new(),
+            bytes_left: 32 * 1024 * 1024,
+        };
+        let mut bytes_to_read = 128 * 1024 * 1024;
+        for (id, member) in members.iter().enumerate() {
+            if search.done() {
+                break;
+            }
+            let Ok(path) = member.path(&self.root) else {
+                continue;
+            };
+            let Ok(relative) = self.relative(&path) else {
+                continue;
+            };
+            let Some(kind) = path.extension().and_then(|ext| ext.to_str()) else {
+                continue;
+            };
+            let kind = kind.to_ascii_lowercase();
+            if !designer_assets::charge_asset(&self.root, &path, &kind, &mut bytes_to_read) {
+                continue;
+            }
+            let mut scan =
+                |location: &str, source: &str| search.scan(id, relative, &kind, location, source);
+            match kind.as_str() {
+                "prg" | "qpr" => {
+                    if let Ok(source) = designer_assets::open_query(&path) {
+                        scan("source", &source);
+                    }
+                }
+                "scx" | "vcx" => {
+                    if let Ok(objects) =
+                        designer_assets::read_object_methods(&self.root, &path, &kind)
+                    {
+                        for (_, object) in objects {
+                            if let Ok(methods) = forms::stored_methods(&object.methods) {
+                                for method in methods {
+                                    scan(&format!("{}.{}", object.name, method.name), method.body);
+                                }
+                            }
+                        }
+                    }
+                }
+                "mnx" => {
+                    if let Ok(items) = designer_assets::menu_references(&self.root, &path) {
+                        for (row, field, value) in items {
+                            scan(&format!("Menu row {row} {field}"), &value);
+                        }
+                    }
+                }
+                "frx" => {
+                    if let Ok(items) = designer_assets::report_references(&self.root, &path) {
+                        for (row, expression) in items {
+                            scan(&format!("Report row {row}"), &expression);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let count = search.matches.len();
+        Ok(Reply::new(
+            "application/json",
+            format!(
+                r#"{{"query":{},"count":{count},"matches":{}}}"#,
+                json(query),
+                array(search.matches.into_iter())
+            ),
+        ))
+    }
+
+    fn class_browser(&mut self, body: &str) -> Result<Reply, Box<dyn Error>> {
+        self.load(body.trim().parse()?)?;
+        let members = &self.loaded.as_ref().ok_or("No open project.")?.1.members;
+        let mut libraries = Vec::new();
+        let mut bytes_left: usize = 8 * 1024 * 1024;
+        let mut bytes_to_read = 128 * 1024 * 1024;
+        for (id, member) in members.iter().enumerate() {
+            let Ok(path) = member.path(&self.root) else {
+                continue;
+            };
+            if !has_extension(&path, "vcx")
+                || !designer_assets::charge_asset(&self.root, &path, "vcx", &mut bytes_to_read)
+            {
+                continue;
+            }
+            let Ok(designer) = Designer::open_class(&self.root, path.clone(), 0) else {
+                continue;
+            };
+            let mut classes = Vec::new();
+            for (row, object) in designer.objects()? {
+                let properties = array(
+                    designer
+                        .class_properties(row)?
+                        .into_iter()
+                        .map(|(name, value)| format!("[{},{}]", json(&name), json(&value))),
+                );
+                let class = format!(
+                    r#"{{"row":{row},"name":{},"base":{},"parentClass":{},"parentLibrary":{},"methods":{},"properties":{properties}}}"#,
+                    json(&object.name),
+                    json(&object.base_class),
+                    json(&object.class),
+                    json(&object.class_location),
+                    describe_methods(&object)?,
+                );
+                bytes_left = bytes_left
+                    .checked_sub(class.len())
+                    .ok_or("Class browser size limit exceeded.")?;
+                classes.push(class);
+            }
+            libraries.push(format!(
+                r#"{{"memberId":{id},"path":{},"classes":{}}}"#,
+                json(self.relative(&path)?),
+                array(classes.into_iter())
+            ));
+        }
+        Ok(Reply::new(
+            "application/json",
+            format!(r#"{{"libraries":{}}}"#, array(libraries.into_iter())),
+        ))
+    }
+
     fn report_preview(&mut self, body: &str) -> Result<Reply, Box<dyn Error>> {
         let path = self.designer_member(body, "frx")?;
         let preview = reports::preview(&self.root, &path, self.command.data_session())?;
@@ -419,4 +663,49 @@ fn debugger_reply(id: u64, snapshot: &Snapshot) -> Reply {
             json(&snapshot.output),
         ),
     )
+}
+
+struct ReferenceSearch {
+    pattern: String,
+    case_sensitive: bool,
+    matches: Vec<String>,
+    bytes_left: usize,
+}
+
+impl ReferenceSearch {
+    fn done(&self) -> bool {
+        self.matches.len() == 1000 || self.bytes_left == 0
+    }
+
+    fn scan(&mut self, id: usize, path: &str, kind: &str, location: &str, source: &str) {
+        for (index, text) in source
+            .split('\n')
+            .flat_map(|line| line.strip_suffix('\r').unwrap_or(line).split('\r'))
+            .enumerate()
+        {
+            if self.done() {
+                break;
+            }
+            self.bytes_left = self.bytes_left.saturating_sub(text.len() + 1);
+            let folded;
+            let searchable = if self.case_sensitive {
+                text
+            } else {
+                folded = text.to_lowercase();
+                &folded
+            };
+            if let Some(offset) = searchable.find(&self.pattern) {
+                let mut start = offset.saturating_sub(80).min(text.len());
+                while !text.is_char_boundary(start) {
+                    start -= 1;
+                }
+                let snippet = text[start..].chars().take(400).collect::<String>();
+                let line = index + 1;
+                self.matches.push(format!(
+                    r#"{{"memberId":{id},"path":{},"kind":{},"location":{},"line":{line},"snippet":{}}}"#,
+                    json(path), json(kind), json(location), json(snippet.trim())
+                ));
+            }
+        }
+    }
 }

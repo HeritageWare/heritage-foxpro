@@ -227,6 +227,8 @@ impl TryFrom<Value> for MathDateValue {
             Value::Date(bytes) => {
                 Self::Date(VfpDate::from_prg_bytes(bytes).ok_or(MathDateError::ArgumentValue)?)
             }
+            Value::DateTime(value) => Self::DateTime(value),
+            Value::Currency(value) => Self::Number(value as f64 / 10_000.0),
             Value::Null => Self::Null,
             _ => return Err(MathDateError::ArgumentType),
         })
@@ -245,7 +247,7 @@ impl TryFrom<MathDateValue> for Value {
                 Self::Date(date.to_prg_bytes().ok_or(MathDateError::ArgumentValue)?)
             }
             MathDateValue::Null => Self::Null,
-            MathDateValue::DateTime(_) => return Err(MathDateError::ArgumentType),
+            MathDateValue::DateTime(value) => Self::DateTime(value),
         })
     }
 }

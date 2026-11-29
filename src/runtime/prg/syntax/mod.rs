@@ -4,17 +4,19 @@ use std::collections::HashMap;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
+use super::stdlib::{arrays::VfpArray, commands, filesys::CastType, math_date::VfpDateTime};
+
 mod lexer;
 mod parser;
 
-pub(super) use lexer::numeric_prefix;
 #[cfg(test)]
 pub(super) use lexer::{MAX_LINE_TOKENS, MAX_SOURCE_BYTES};
+pub(super) use lexer::{numeric_prefix, starts_text};
 #[cfg(test)]
 pub(super) use parser::MAX_NESTING;
 pub(super) use parser::{
     parse, parse_dynamic_command, parse_expression, parse_for_session, parse_method,
-    parse_property, parse_stored_routine,
+    parse_property, parse_standard_command, parse_stored_routine, parse_target,
 };
 
 #[derive(Clone, Debug)]
@@ -25,6 +27,10 @@ pub(super) enum Value {
     FormObject(super::FormObject, Arc<()>),
     Number(f64),
     Date([u8; 8]),
+    DateTime(VfpDateTime),
+    Currency(i64),
+    Binary(Arc<[u8]>),
+    Array(Arc<VfpArray>),
     Logical(bool),
     Null,
 }
@@ -91,6 +97,11 @@ pub(super) enum ExprKind {
     Binary(Op, Box<Expr>, Box<Expr>),
     Call(Function, Vec<Expr>),
     RoutineCall(String, Vec<Expr>),
+    Builtin(String, Vec<Expr>),
+    ArrayIndex(String, Vec<Expr>),
+    Cast(Box<Expr>, CastType),
+    Grouped(Box<Expr>),
+    WithReceiver,
     Property(Box<Expr>, String),
     MemberCall(Box<Expr>, String, Vec<Expr>),
 }
@@ -326,9 +337,51 @@ pub(super) enum Mutation {
     AddColumn(FieldDefinition),
 }
 
+pub(super) struct Target {
+    pub name: String,
+    pub indices: Vec<Expr>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ArrayScope {
+    Existing,
+    Local,
+    Private,
+    Public,
+}
+
+pub(super) struct StandardStatement {
+    pub source: String,
+    pub command: StandardCommand,
+}
+
+pub(super) enum StandardCommand {
+    Set(commands::SetAction),
+    SetLibrary {
+        class: bool,
+        path: String,
+        additive: bool,
+    },
+    Aggregate(commands::AggregateSpec),
+    Scatter(commands::ScatterSpec),
+    Gather(commands::GatherSpec),
+    Copy(commands::CopySpec),
+    Append(commands::AppendFromSpec),
+    Assert(commands::AssertSpec),
+    Wait(commands::WaitSpec),
+    Zap(commands::ZapSpec),
+}
+
 pub(super) enum Command {
     Local(Vec<String>),
     Store(Vec<String>, Expr),
+    StoreTargets(Vec<Target>, Expr),
+    Dimension(ArrayScope, Vec<Target>),
+    Standard(Box<StandardStatement>),
+    Scan(String, Vec<Statement>),
+    Text(commands::TextOptions, String),
+    With(Expr, Vec<Statement>),
+    ForEach(String, Expr, Vec<Statement>),
     SetProperty(Expr, String, Expr),
     CallMember(Expr, String, Vec<Expr>),
     Evaluate(Expr),
