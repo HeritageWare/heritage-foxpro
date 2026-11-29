@@ -12,7 +12,7 @@ use crate::publication::StagedFile;
 use crate::reports::{self, BandKind, Report};
 
 use super::data_commands::{ScanRow, routine_names};
-use super::syntax::{self, Expr, ExprKind, Function, SessionFunction, Value};
+use super::syntax::{self, Expr, ExprKind, Function, Op, SessionFunction, Value};
 use super::{
     ALIAS_NOT_FOUND, CommandSession, Error, NO_OPEN_TABLE, Runtime, VARIABLE_NOT_FOUND, Variable,
     WorkArea,
@@ -23,6 +23,18 @@ const INCH_PAGE_HEIGHT: usize = 66;
 const PAGE_WIDTH: usize = 180;
 const MAX_PAGES: usize = 512;
 const MAX_OUTPUT: usize = 8 * 1024 * 1024;
+
+// Character-based names can reuse the scalar-aware string library until registered there.
+const CHARACTER_FUNCTIONS: [(&str, &str); 8] = [
+    ("LEFTC", "LEFT"),
+    ("RIGHTC", "RIGHT"),
+    ("SUBSTRC", "SUBSTR"),
+    ("AT_C", "AT"),
+    ("RATC", "RAT"),
+    ("STUFFC", "STUFF"),
+    ("CHRTRANC", "CHRTRAN"),
+    ("LENC", "LEN"),
+];
 
 #[derive(Debug)]
 pub struct ReportPreview {
@@ -210,11 +222,22 @@ impl Runtime<'_, '_, '_> {
         let previous_page = self
             .variables
             .insert("_PAGENO".into(), Variable::new(true, Value::Number(1.0)));
+        let mut previous_variables = BTreeMap::from([("_PAGENO".into(), previous_page)]);
+        for variable in &report.variables {
+            previous_variables
+                .entry(variable.name.to_ascii_uppercase())
+                .or_insert_with_key(|name| {
+                    self.variables
+                        .insert(name.clone(), Variable::new(true, Value::Number(0.0)))
+                });
+        }
         let result = self.render_report(report, allow_missing, line);
-        if let Some(variable) = previous_page {
-            self.variables.insert("_PAGENO".into(), variable);
-        } else {
-            self.variables.remove("_PAGENO");
+        for (name, previous) in previous_variables {
+            if let Some(variable) = previous {
+                self.variables.insert(name, variable);
+            } else {
+                self.variables.remove(&name);
+            }
         }
         self.scan = previous_scan;
         if let Some(data) = previous_data {
@@ -242,7 +265,8 @@ impl Runtime<'_, '_, '_> {
         } else {
             (LEGACY_PAGE_HEIGHT, 200.0, 100.0)
         };
-        let routines = routine_names(self);
+        let mut routines = routine_names(self);
+        routines.extend(CHARACTER_FUNCTIONS.map(|(name, _)| name.to_owned()));
         let prepare = |source: &str| {
             let mut expression = syntax::parse_expression(source, &routines)
                 .map_err(|error| Error::new(line, error.message()))?;
@@ -269,6 +293,11 @@ impl Runtime<'_, '_, '_> {
                 } else {
                     PreparedExpression::Value(prepare(object.expression.trim())?)
                 };
+                let print_when = report
+                    .print_when
+                    .get(&object.row)
+                    .map(|source| prepare(source.trim()))
+                    .transpose()?;
                 let row = units(object.vertical, row_units, page_height);
                 objects.push(PreparedObject {
                     row: if report.inch_units {
@@ -279,6 +308,7 @@ impl Runtime<'_, '_, '_> {
                     column: units(object.horizontal, column_units, PAGE_WIDTH),
                     width,
                     expression,
+                    print_when,
                 });
             }
             let group = band.group_expression.trim();
@@ -289,6 +319,18 @@ impl Runtime<'_, '_, '_> {
                 group,
             });
         }
+        let mut variables: Vec<_> = report
+            .variables
+            .iter()
+            .filter(|variable| !variable.name.eq_ignore_ascii_case("_PAGENO"))
+            .map(|variable| PreparedVariable {
+                name: variable.name.to_ascii_uppercase(),
+                initial: prepare(variable.initial_expr.trim()).ok(),
+                value: prepare(variable.value_expr.trim()).ok(),
+                total_type: variable.total_type,
+                samples: 0,
+            })
+            .collect();
 
         let bands = |kind| prepared.get(&kind).map_or(&[][..], Vec::as_slice);
         let headers: Vec<_> = bands(BandKind::PageHeader)
@@ -338,6 +380,10 @@ impl Runtime<'_, '_, '_> {
             })
             .peekable();
         let first = rows.peek().copied().unwrap_or(0);
+        self.scan = layout.scan_row(first);
+        for variable in &mut variables {
+            variable.initialize(self);
+        }
         layout.start_page(self, title, first)?;
         let mut previous = None;
         let mut group_keys = Vec::new();
@@ -363,7 +409,14 @@ impl Runtime<'_, '_, '_> {
             }
             let opening = &group_headers[unchanged..];
             layout.keep_together(self, band_height(opening) + detail_height, row)?;
-            for band in opening.iter().chain(detail) {
+            for band in opening {
+                layout.place(self, band, row)?;
+            }
+            self.scan = layout.scan_row(row);
+            for variable in &mut variables {
+                variable.update(self);
+            }
+            for band in detail {
                 layout.place(self, band, row)?;
             }
             previous = Some(row);
@@ -445,12 +498,31 @@ impl Runtime<'_, '_, '_> {
             ExprKind::ArrayIndex(_, args) => args
                 .iter_mut()
                 .all(|arg| self.report_expression_is_safe(arg)),
-            ExprKind::RoutineCall(name, args) if self.has_array(name) => {
-                let safe = args
-                    .iter_mut()
-                    .all(|arg| self.report_expression_is_safe(arg));
-                expression.kind = ExprKind::ArrayIndex(std::mem::take(name), std::mem::take(args));
-                safe
+            ExprKind::RoutineCall(name, args) => {
+                let alias = CHARACTER_FUNCTIONS
+                    .iter()
+                    .find_map(|&(alias, builtin)| (alias == name).then_some(builtin));
+                if let Some(builtin) = alias {
+                    if !super::standard_functions::arity(builtin)
+                        .is_some_and(|(min, max)| (min..=max).contains(&args.len()))
+                        || !args
+                            .iter_mut()
+                            .all(|arg| self.report_expression_is_safe(arg))
+                    {
+                        return false;
+                    }
+                    expression.kind = ExprKind::Builtin(builtin.into(), std::mem::take(args));
+                } else if self.has_array(name)
+                    && args
+                        .iter_mut()
+                        .all(|arg| self.report_expression_is_safe(arg))
+                {
+                    expression.kind =
+                        ExprKind::ArrayIndex(std::mem::take(name), std::mem::take(args));
+                } else {
+                    return false;
+                }
+                true
             }
             _ => false,
         }
@@ -557,11 +629,110 @@ struct PreparedBand {
     group: Option<Expr>,
 }
 
+struct PreparedVariable {
+    name: String,
+    initial: Option<Expr>,
+    value: Option<Expr>,
+    total_type: u8,
+    samples: usize,
+}
+
+impl PreparedVariable {
+    fn initialize(&mut self, runtime: &mut Runtime<'_, '_, '_>) {
+        let initial = self
+            .initial
+            .take()
+            .and_then(|expression| runtime.eval(&expression).ok())
+            .filter(|value| !matches!(self.total_type, 1..=3) || report_number(value).is_some());
+        // An explicit seed participates in an extremum. Otherwise the first value starts it.
+        if matches!(self.total_type, 4 | 5)
+            && initial
+                .as_ref()
+                .is_some_and(|value| !matches!(value, Value::Null))
+        {
+            self.samples = 1;
+        }
+        *runtime.variables[&self.name].value.borrow_mut() = initial.unwrap_or(Value::Number(0.0));
+    }
+
+    fn update(&mut self, runtime: &mut Runtime<'_, '_, '_>) {
+        let Some(expression) = &self.value else {
+            return;
+        };
+        let Ok(value) = runtime.eval(expression) else {
+            // Keep the prior value when an expression cannot be evaluated for this row.
+            return;
+        };
+        let current = runtime.variables[&self.name].value.borrow().clone();
+        if let Some(next) = self.accumulate(runtime, current, value, expression.line) {
+            *runtime.variables[&self.name].value.borrow_mut() = next;
+            self.samples += 1;
+        }
+    }
+
+    fn accumulate(
+        &self,
+        runtime: &mut Runtime<'_, '_, '_>,
+        current: Value,
+        value: Value,
+        line: usize,
+    ) -> Option<Value> {
+        if !matches!(self.total_type, 1..=5) {
+            return Some(value);
+        }
+        if matches!(value, Value::Null) {
+            return None;
+        }
+        match self.total_type {
+            1 => runtime
+                .binary(Op::Add, current, Value::Number(1.0), line)
+                .ok(),
+            2 => {
+                report_number(&value)?;
+                runtime.binary(Op::Add, current, value, line).ok()
+            }
+            3 => {
+                let value = report_number(&value)?;
+                let count = self.samples as f64;
+                let average =
+                    report_number(&current)? * (count / (count + 1.0)) + value / (count + 1.0);
+                super::finite(average, line).ok()
+            }
+            4 | 5 if self.samples == 0 => Some(value),
+            4 | 5 => {
+                let op = if self.total_type == 4 {
+                    Op::Less
+                } else {
+                    Op::Greater
+                };
+                let comparison = runtime
+                    .binary(op, value.clone(), current.clone(), line)
+                    .ok()?;
+                if matches!(comparison, Value::Logical(true)) {
+                    Some(value)
+                } else {
+                    Some(current)
+                }
+            }
+            _ => unreachable!("validated report total type"),
+        }
+    }
+}
+
+fn report_number(value: &Value) -> Option<f64> {
+    match value {
+        Value::Number(number) => Some(*number),
+        Value::Currency(amount) => Some(*amount as f64 / 10_000.0),
+        _ => None,
+    }
+}
+
 struct PreparedObject {
     row: usize,
     column: usize,
     width: usize,
     expression: PreparedExpression,
+    print_when: Option<Expr>,
 }
 
 enum PreparedExpression {
@@ -677,6 +848,14 @@ impl Layout<'_> {
             let Some(row) = lines.get_mut(object.row) else {
                 continue;
             };
+            if let Some(condition) = &object.print_when {
+                let Some(value) = runtime.report_value(condition, self.allow_missing)? else {
+                    continue;
+                };
+                if !super::truth(&value, condition.line)? {
+                    continue;
+                }
+            }
             let value = match &object.expression {
                 PreparedExpression::Label(text) => Cow::Borrowed(text.as_str()),
                 PreparedExpression::Value(expression) => {
@@ -742,7 +921,7 @@ impl Layout<'_> {
 mod tests {
     use super::*;
     use crate::dbf::{self, Editor};
-    use crate::reports::{Band, ReportObject};
+    use crate::reports::{Band, ReportObject, ReportVariable};
 
     fn field(expression: &str, horizontal: f64) -> ReportObject {
         ReportObject {
@@ -766,6 +945,15 @@ mod tests {
         }
     }
 
+    fn variable(name: &str, initial: &str, value: &str, total_type: u8) -> ReportVariable {
+        ReportVariable {
+            name: name.into(),
+            initial_expr: initial.into(),
+            value_expr: value.into(),
+            total_type,
+        }
+    }
+
     fn records(rows: &[(&str, &str, &str)]) -> DataSession {
         let (table, _) = dbf::create(&[
             ("COMPANY", b'C', 12, 0),
@@ -781,7 +969,8 @@ mod tests {
                 ("REGION", region),
                 ("SECTION", section),
             ] {
-                editor.set(row, name, value.as_bytes(), false).unwrap();
+                let encoded = crate::text::encode_windows_1252(value).unwrap();
+                editor.set(row, name, &encoded, false).unwrap();
             }
         }
         let bytes = editor.finish();
@@ -804,6 +993,8 @@ mod tests {
         let report = Report {
             inch_units: true,
             cursors: Vec::new(),
+            variables: Vec::new(),
+            print_when: BTreeMap::new(),
             bands: vec![
                 band(
                     PageHeader,
@@ -866,6 +1057,8 @@ mod tests {
         let report = Report {
             inch_units: false,
             cursors: Vec::new(),
+            variables: Vec::new(),
+            print_when: BTreeMap::new(),
             bands: vec![
                 band(ColumnHeader, 200.0, vec![field("'Names'", 0.0)]),
                 region,
@@ -920,6 +1113,8 @@ mod tests {
         let report = Report {
             inch_units: true,
             cursors: Vec::new(),
+            variables: Vec::new(),
+            print_when: BTreeMap::new(),
             bands: vec![
                 band(PageHeader, 100_000.0, vec![field("'Header'", 0.0)]),
                 band(Detail, 100_000.0, vec![field("'Detail'", 0.0)]),
@@ -937,6 +1132,123 @@ mod tests {
     }
 
     #[test]
+    fn report_variables_run_in_order_before_detail_and_feed_print_when() {
+        use BandKind::*;
+        let data = records(&[("éx:yz", "", ""), ("", "", ""), ("b:c:d", "", "")]);
+        let mut separator = field("SUBSTRC(company, m.nWrapCharPos, 1)", 1_500.0);
+        separator.row = 1;
+        let report = Report {
+            inch_units: false,
+            cursors: Vec::new(),
+            variables: vec![
+                variable("nMemoLen", "7", "LENC(ALLTRIM(company))", 0),
+                variable(
+                    "nWrapCharPos",
+                    "m.nMemoLen + 1",
+                    "MIN(m.nMemoLen, AT_C(':', company, 1))",
+                    0,
+                ),
+                variable("invalidInitial", "1 / 0", "", 0),
+                variable("unavailable", "'?'", "UnknownHelper(company)", 0),
+                variable(
+                    "fallback",
+                    "''",
+                    "SUBSTRC(ALLTRIM(company), m.nWrapCharPos, 1)",
+                    0,
+                ),
+            ],
+            print_when: BTreeMap::from([(1, "m.nMemoLen > 0".into())]),
+            bands: vec![
+                band(
+                    PageHeader,
+                    200.0,
+                    vec![field(
+                        "STR(nMemoLen, 1) + STR(nWrapCharPos, 1) + STR(m.invalidInitial, 1)",
+                        0.0,
+                    )],
+                ),
+                band(
+                    Detail,
+                    200.0,
+                    vec![
+                        field(
+                            "LEFTC(company, nWrapCharPos - 1) + '|' + \
+                         RIGHTC(ALLTRIM(company), nMemoLen - nWrapCharPos) + m.unavailable + m.fallback",
+                            0.0,
+                        ),
+                        separator,
+                    ],
+                ),
+                band(
+                    Detail,
+                    200.0,
+                    vec![field(
+                        "CHRTRANC(STUFFC('xo', 1, 1, 'b'), 'o', 'a') + STR(RATC(':', company), 1)",
+                        0.0,
+                    )],
+                ),
+            ],
+        };
+        assert_eq!(
+            render_report(&report, data).unwrap().pages,
+            ["780\r\néx|yz?:        :\r\nba3\r\n|?:\r\nba0\r\nb|c:d?:        :\r\nba4\r\n"],
+        );
+    }
+
+    #[test]
+    fn totals_accumulate_once_per_record_and_bindings_are_restored() {
+        use BandKind::*;
+        let data = records(&[("8", "", ""), ("2", "", ""), ("5", "", ""), ("", "", "")]);
+        let report = Report {
+            inch_units: false,
+            cursors: Vec::new(),
+            variables: vec![
+                variable("n", "", "IIF(EMPTY(company), .NULL., VAL(company))", 0),
+                variable("nCount", "2", "m.n", 1),
+                variable("nSum", "10", "m.n", 2),
+                variable("nAverage", "100", "m.n", 3),
+                variable("nLow", "", "m.n", 4),
+                variable("nHigh", "7", "m.n", 5),
+            ],
+            print_when: BTreeMap::new(),
+            bands: vec![
+                band(Detail, 200.0, vec![field("TRANSFORM(m.nCount)", 0.0)]),
+                band(Detail, 200.0, vec![field("TRANSFORM(m.nSum)", 0.0)]),
+                band(
+                    Summary,
+                    200.0,
+                    vec![field(
+                        "TRANSFORM(m.nAverage) + '/' + TRANSFORM(m.nLow) + '/' + TRANSFORM(m.nHigh)",
+                        0.0,
+                    )],
+                ),
+            ],
+        };
+        let mut session = CommandSession::with_data_session(data);
+        session
+            .execute("nCount = 40", &mut std::io::sink())
+            .unwrap();
+        assert_eq!(
+            session.preview_report(&report, |_| None).unwrap().pages,
+            ["3\r\n18\r\n4\r\n20\r\n5\r\n25\r\n5\r\n25\r\n5/2/8\r\n"],
+        );
+        let mut failing = report.clone();
+        failing.bands[0].objects[0].expression = "1 / 0".into();
+        assert_eq!(
+            session
+                .preview_report(&failing, |_| None)
+                .unwrap_err()
+                .code(),
+            Some(super::super::DIVIDE_BY_ZERO),
+        );
+        let mut output = Vec::new();
+        session
+            .execute("? m.nCount, TYPE('nSum')", &mut output)
+            .unwrap();
+        assert_eq!(output, b"\r\n40 U");
+    }
+
+    #[test]
     fn standalone_preview_blanks_missing_data_but_reports_syntax_and_runtime_errors() {
         let render = |expression| {
             render_report(
@@ -944,6 +1256,8 @@ mod tests {
                     bands: vec![band(BandKind::Detail, 200.0, vec![field(expression, 0.0)])],
                     inch_units: false,
                     cursors: Vec::new(),
+                    variables: Vec::new(),
+                    print_when: BTreeMap::new(),
                 },
                 DataSession::default(),
             )
@@ -970,6 +1284,7 @@ mod tests {
             "TABLEUPDATE()",
             "IIF(.T., 'safe branch', EVALUATE('TABLEUPDATE()'))",
             "TEXTMERGE('<<TABLEUPDATE()>>')",
+            "LEFTC('x', TABLEUPDATE())",
             "ADIR(m.files)",
             "object.Mutate()",
         ] {

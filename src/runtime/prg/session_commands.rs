@@ -10,7 +10,9 @@ use crate::dbf::Table;
 use crate::formats::vfp::dbc;
 
 use super::data_commands::field_value;
-use super::syntax::{Expr, NameSelection, SessionCommand, SessionFunction, Transaction, Value};
+use super::syntax::{
+    Expr, NameSelection, SessionCommand, SessionFunction, Transaction, UiAction, Value,
+};
 use super::{Error, Runtime, WorkArea, truth};
 
 impl Runtime<'_, '_, '_> {
@@ -112,11 +114,17 @@ impl Runtime<'_, '_, '_> {
                     self.standard.key_labels.clear();
                     self.standard.key_stack.clear();
                     self.standard.menu_stack.clear();
+                    self.standard.windows.clear();
+                    self.standard.dll_stubs.clear();
+                    self.standard.area_options.clear();
                     self.handlers.on_error = None;
                     self.handlers.last_message = None;
                     self.standard.last_error = None;
                 }
                 "MEMORY" => self.clear_memory(),
+                "WINDOWS" => self.standard.windows.clear(),
+                "MENUS" => self.standard.menu_stack.clear(),
+                "DLLS" => self.standard.dll_stubs.clear(),
                 _ => {}
             },
             SessionCommand::Close(target, all) => match target.as_str() {
@@ -225,6 +233,13 @@ impl Runtime<'_, '_, '_> {
                     self.standard.menu_stack.remove(index);
                 }
             }
+            SessionCommand::Ui {
+                action,
+                target,
+                names,
+            } => {
+                self.headless_ui(*action, target, names, line)?;
+            }
             SessionCommand::OnKey(key, handler) => {
                 if handler.is_empty() {
                     self.standard.key_labels.remove(key);
@@ -238,6 +253,48 @@ impl Runtime<'_, '_, '_> {
                         .key_labels
                         .insert(key.clone(), handler.clone());
                 }
+            }
+        }
+        Ok(())
+    }
+
+    fn headless_ui(
+        &mut self,
+        action: UiAction,
+        target: &str,
+        names: &[String],
+        line: usize,
+    ) -> Result<(), Error> {
+        let screen = target == "SCREEN";
+        if target != "WINDOW" && !screen {
+            return Ok(());
+        }
+        let names = if screen {
+            &["_SCREEN".to_owned()][..]
+        } else {
+            names
+        };
+        for name in names {
+            let visible = match action {
+                UiAction::Define | UiAction::Hide => false,
+                UiAction::Show => true,
+                UiAction::Manage | UiAction::Bind => continue,
+            };
+            if matches!(name.as_str(), "SCREEN" | "_SCREEN") {
+                if let Some(Value::Object(id)) = self.system_variable("_SCREEN", line)? {
+                    self.objects
+                        .set(id, "VISIBLE", Value::Logical(visible), line)?;
+                }
+            } else if matches!(action, UiAction::Hide) {
+                if let Some(window) = self.standard.windows.get_mut(name) {
+                    *window = false;
+                }
+            } else {
+                let windows = &mut self.standard.windows;
+                if windows.len() == 256 && !windows.contains_key(name) {
+                    return Err(Error::new(line, "headless window limit exceeded"));
+                }
+                windows.insert(name.clone(), visible);
             }
         }
         Ok(())

@@ -44,6 +44,18 @@ impl FormExecution {
         }
     }
 
+    pub(crate) fn with_workspace(data: DataSession, root: &Path, directory: &Path) -> Self {
+        let mut project = ProjectProgram::new(root, directory);
+        project.interactive = true;
+        project.reset_budget();
+        project.data = data.clone();
+        Self {
+            procedural: prg::ProceduralState::with_data_session(data),
+            project: Some(project),
+            output: EventOutput::default(),
+        }
+    }
+
     pub(crate) fn data_session(&self) -> DataSession {
         self.procedural.data_session()
     }

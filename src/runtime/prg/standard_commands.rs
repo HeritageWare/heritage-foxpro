@@ -1,6 +1,7 @@
 //! Execute scoped standard-library commands against live PRG state.
 
 use std::collections::HashMap;
+use std::path::{Component, Path};
 use std::sync::Arc;
 
 use super::data_commands::{Edit, field_value, routine_names};
@@ -16,7 +17,7 @@ use super::stdlib::commands::{
     TransferMemory, WaitInput,
 };
 use super::stdlib::{commands, filesys};
-use super::syntax::{self, Expr, StandardCommand, Statement, Target, Value};
+use super::syntax::{self, DirectoryAction, Expr, StandardCommand, Statement, Target, Value};
 use super::{
     DataSession, Error, Flow, Runtime, WorkArea, decode_windows_1252, encode_windows_1252, truth,
 };
@@ -26,6 +27,7 @@ struct LiveCursor {
     area: u16,
     line: usize,
     visits_left: usize,
+    descending: bool,
 }
 
 impl LiveCursor {
@@ -58,7 +60,11 @@ impl ScopeCursor for LiveCursor {
 
     fn go_top(&mut self) -> Result<(), String> {
         self.navigate(|area, deleted| {
-            area.go_top(deleted);
+            if self.descending && area.active_index().is_some() {
+                area.go_bottom(deleted);
+            } else {
+                area.go_top(deleted);
+            }
             Ok(())
         })
     }
@@ -76,8 +82,17 @@ impl ScopeCursor for LiveCursor {
             .checked_sub(1)
             .ok_or("record scope limit exceeded")?;
         self.navigate(|area, deleted| {
-            area.skip(1, deleted, self.line)
-                .map_err(|err| err.to_string())
+            let descending = self.descending && area.active_index().is_some();
+            if descending && area.eof() {
+                return Err("end of file encountered".into());
+            }
+            area.skip(if descending { -1 } else { 1 }, deleted, self.line)
+                .map_err(|err| err.to_string())?;
+            if descending && area.before_first {
+                area.before_first = false;
+                area.position = area.table.record_count;
+            }
+            Ok(())
         })
     }
 
@@ -133,6 +148,41 @@ impl Runtime<'_, '_, '_> {
                     commands::SetAction::DefaultDirectory(value.to_string())
                 };
                 self.standard.settings.apply(action).map_err(error)?;
+            }
+            StandardCommand::Directory(action, expression) => {
+                self.directory_command(*action, expression, line)?;
+            }
+            StandardCommand::SetFilter(source) => {
+                self.set_area_filter(source.as_deref(), line)?;
+            }
+            StandardCommand::SetOrder(name, descending) => {
+                self.set_area_order(name.as_deref(), *descending, line)?;
+            }
+            StandardCommand::SetExternalLibrary(path, additive) => {
+                let current = self
+                    .standard
+                    .extra_settings
+                    .entry("LIBRARY".into())
+                    .or_default();
+                if *additive && !current.is_empty() && !path.is_empty() {
+                    if current.len().saturating_add(path.len()) >= 4096 {
+                        return Err(Error::new(line, "SET LIBRARY exceeds the session limit"));
+                    }
+                    current.push(',');
+                    current.push_str(path);
+                } else {
+                    if path.len() > 4096 {
+                        return Err(Error::new(line, "SET LIBRARY exceeds the session limit"));
+                    }
+                    current.clone_from(path);
+                }
+            }
+            StandardCommand::DeclareDll(name) => {
+                let stubs = &mut self.standard.dll_stubs;
+                if stubs.len() == 256 && !stubs.contains(name) {
+                    return Err(Error::new(line, "DLL declaration limit exceeded"));
+                }
+                stubs.insert(name.clone());
             }
             StandardCommand::Set(action) => {
                 self.standard
@@ -196,6 +246,103 @@ impl Runtime<'_, '_, '_> {
                 let number = self.command_area(spec.work_area.as_deref(), line)?;
                 let count = self.edit_area(number, Edit::Zap(spec), line)?;
                 self.store("_TALLY", Value::Number(count as f64));
+            }
+        }
+        Ok(())
+    }
+
+    fn directory_command(
+        &mut self,
+        action: DirectoryAction,
+        expression: &Expr,
+        line: usize,
+    ) -> Result<(), Error> {
+        let Value::Character(name) = self.eval(expression)? else {
+            return Err(Error::new(line, "directory name must be character data"));
+        };
+        let name = name.trim_ascii();
+        if name.is_empty() || name.len() > 4096 || name.contains('\0') {
+            return Err(Error::new(line, "invalid directory name"));
+        }
+        let io = |error: std::io::Error| Error::new(line, error.to_string());
+        let root = self
+            .workspace_root()
+            .ok_or_else(|| Error::new(line, "directory commands require a scoped workspace"))?;
+        let root = filesys::curdir(root).map_err(io)?;
+        let current = filesys::curdir(&self.file_workspace(line)?).map_err(io)?;
+        let name = name.replace('\\', std::path::MAIN_SEPARATOR_STR);
+        let path = Path::new(&name);
+        let (mut directory, relative) = if path.is_absolute() {
+            let relative = path
+                .strip_prefix(&root)
+                .map_err(|_| Error::new(line, "directory is outside the scoped workspace"))?;
+            (root.clone(), relative)
+        } else {
+            (current.clone(), path)
+        };
+        if relative
+            .components()
+            .any(|part| part == Component::ParentDir)
+            && !matches!(action, DirectoryAction::Change)
+        {
+            return Err(Error::new(
+                line,
+                "directory creation and removal require a path without parent components",
+            ));
+        }
+        let mut parts = relative.components().peekable();
+        while let Some(part) = parts.next() {
+            match part {
+                Component::CurDir => {}
+                Component::ParentDir if directory != root => {
+                    directory.pop();
+                }
+                Component::Normal(part) => {
+                    if matches!(action, DirectoryAction::Remove)
+                        && parts.peek().is_none()
+                        && directory
+                            .join(part)
+                            .symlink_metadata()
+                            .is_ok_and(|entry| entry.is_symlink())
+                    {
+                        return Err(Error::new(
+                            line,
+                            "cannot remove a directory through a symbolic link",
+                        ));
+                    }
+                    let candidate = directory.join(part);
+                    directory =
+                        filesys::fullpath(&root, &candidate.to_string_lossy(), None).map_err(io)?;
+                }
+                _ => {
+                    return Err(Error::new(
+                        line,
+                        "directory is outside the scoped workspace",
+                    ));
+                }
+            }
+        }
+        match action {
+            DirectoryAction::Change => {
+                if !directory.is_dir() {
+                    return Err(Error::new(line, "directory does not exist"));
+                }
+                self.standard
+                    .settings
+                    .apply(commands::SetAction::DefaultDirectory(
+                        directory.to_string_lossy().into_owned(),
+                    ))
+                    .map_err(|message| Error::new(line, message))?;
+            }
+            DirectoryAction::Create => std::fs::create_dir(directory).map_err(io)?,
+            DirectoryAction::Remove => {
+                if current.starts_with(&directory) {
+                    return Err(Error::new(
+                        line,
+                        "cannot remove the default directory or its parent",
+                    ));
+                }
+                std::fs::remove_dir(directory).map_err(io)?;
             }
         }
         Ok(())
@@ -379,6 +526,14 @@ impl Runtime<'_, '_, '_> {
             }
         })
         .map_err(|error| Error::new(line, error))?;
+        let filter = {
+            let data = self.data.lock();
+            data.areas
+                .get(&cursor.area)
+                .and_then(|area| self.area_options(cursor.area, area))
+                .and_then(|options| options.filter.as_ref())
+                .map(|(_, expression)| Arc::clone(expression))
+        };
         let mut state = (self, Ok(Flow::Next));
         let block = ScanBlock { scope, body: "" };
         let result = block.execute(
@@ -386,6 +541,15 @@ impl Runtime<'_, '_, '_> {
             &mut state,
             |_, (runtime, _), condition| runtime.command_condition(condition, line),
             |cursor, (runtime, control), _| {
+                if let Some(filter) = &filter {
+                    let image = cursor.navigate(|area, _| Ok(Arc::new(area.clone())))?;
+                    if !runtime
+                        .filter_record(cursor.area, &image, image.position, filter, line)
+                        .map_err(|error| error.to_string())?
+                    {
+                        return Ok(LoopControl::Continue);
+                    }
+                }
                 let run = runtime.step(line).and_then(|()| runtime.block(statements));
                 match run {
                     Ok(Flow::Next | Flow::Loop) => {
@@ -907,11 +1071,18 @@ impl Runtime<'_, '_, '_> {
     }
 
     fn live_cursor(&self, selector: Option<&str>, line: usize) -> Result<LiveCursor, Error> {
+        let number = self.command_area(selector, line)?;
+        let data = self.data.lock();
+        let descending = data.areas.get(&number).is_some_and(|area| {
+            self.area_options(number, area)
+                .is_some_and(|options| options.descending(area))
+        });
         Ok(LiveCursor {
-            area: self.command_area(selector, line)?,
+            area: number,
             data: self.data.clone(),
             line,
             visits_left: self.steps_left,
+            descending,
         })
     }
 

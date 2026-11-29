@@ -11,8 +11,8 @@ use super::{Designer, Reply, Workspace, describe_methods, json};
 use crate::application::designer_assets;
 use crate::application::paths::{has_extension, read_input, resolve};
 use crate::application::program::{MAX_PRG_BYTES, debugger_host};
-use crate::application::reports;
 use crate::application::source_editor::decode_source;
+use crate::application::{forms as form_app, reports};
 
 pub(super) struct DebugSession {
     id: u64,
@@ -578,6 +578,83 @@ fn columns<const N: usize>(line: &str) -> Result<[&str; N], Box<dyn Error>> {
 
 fn array(items: impl Iterator<Item = String>) -> String {
     format!("[{}]", items.collect::<Vec<_>>().join(","))
+}
+
+pub(super) fn describe_cursors(
+    root: &Path,
+    project: &Path,
+    form: &Path,
+) -> Result<String, Box<dyn Error>> {
+    let objects = form_app::load_pair(form, "scx", "sct", false, Some(root))?;
+    let directory = form.parent().unwrap_or(root);
+    let data_directories = directory
+        .ancestors()
+        .take_while(|path| path.starts_with(root))
+        .filter_map(|path| resolve(root, path, "data"))
+        .filter(|path| path.is_dir())
+        .collect::<Vec<_>>();
+    let directories = [directory]
+        .into_iter()
+        .chain(data_directories.iter().map(PathBuf::as_path))
+        .chain([root, project]);
+    Ok(array(
+        objects
+            .iter()
+            .filter(|object| object.base_class.eq_ignore_ascii_case("cursor"))
+            .map(|cursor| {
+                let source = cursor_property(cursor, "cursorsource");
+                let basename = source.rsplit(['\\', '/']).next().unwrap_or_default();
+                let alias = cursor_property(cursor, "alias");
+                let alias = if !alias.is_empty() {
+                    alias
+                } else if basename.is_empty() {
+                    &cursor.name
+                } else if has_extension(Path::new(basename), "dbf") {
+                    &basename[..basename.len() - ".dbf".len()]
+                } else {
+                    basename
+                };
+                let fields = cursor_table(root, directories.clone(), source)
+                    .and_then(|path| designer_assets::structure(&path).ok())
+                    .unwrap_or_default();
+                let fields = array(fields.iter().map(|field| json(&field.name)));
+                format!(
+                    r#"{{"alias":{},"source":{},"fields":{fields}}}"#,
+                    json(alias),
+                    json(source),
+                )
+            }),
+    ))
+}
+
+fn cursor_property<'a>(cursor: &'a forms::Object, name: &str) -> &'a str {
+    let value = cursor.properties.get(name).map_or("", |value| value.trim());
+    for (open, close) in [('"', '"'), ('\'', '\''), ('[', ']')] {
+        if let Some(text) = value
+            .strip_prefix(open)
+            .and_then(|text| text.strip_suffix(close))
+        {
+            return text;
+        }
+    }
+    value
+}
+
+fn cursor_table<'a>(
+    root: &Path,
+    mut directories: impl Iterator<Item = &'a Path>,
+    source: &str,
+) -> Option<PathBuf> {
+    if source.is_empty() {
+        return None;
+    }
+    let filename = if has_extension(Path::new(source), "dbf") {
+        source.to_owned()
+    } else {
+        format!("{source}.dbf")
+    };
+    directories
+        .find_map(|directory| resolve(root, directory, &filename).filter(|path| path.is_file()))
 }
 
 fn table_reply(path: &str, fields: &[dbf::ColumnSpec]) -> Reply {

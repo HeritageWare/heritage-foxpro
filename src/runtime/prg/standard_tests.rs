@@ -419,3 +419,258 @@ fn live_native_oop_uses_collection_identity_and_dynamic_member_metadata() {
         "\r\n.T. .T.\r\nProperty .T.\r\n.T. .F.\r\n2 changed z 2\r\nMethod .T.\r\nC\r\nO\r\n1 .T. .F.\r\n0 .T. .T. .T."
     );
 }
+
+#[test]
+fn character_count_functions_use_character_positions() {
+    let source = r#"
+        ? LEFTC("漢字🙂", 2), RIGHTC("漢字🙂", 2), SUBSTRC("甲漢字🙂", 2, 2)
+        ? AT_C("漢", "🙂漢字漢", 2), AT_C("a", "A🙂a"), RATC("漢", "🙂漢字漢")
+        ? SUBSTRC("漢字🙂", 2), STUFFC("甲乙丙", 2, 1, "🙂"), CHRTRANC("漢字漢", "漢", "🙂")
+        ? LENC("漢字🙂"), ISNULL(LEFTC(.NULL., 2))
+    "#;
+    let program = super::syntax::parse_method(source).unwrap();
+    let mut result = Vec::new();
+    CommandSession::default()
+        .run_parsed(source, &program, None, None, &mut result, None)
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(result).unwrap(),
+        "\r\n漢字 字🙂 漢字\r\n4 3 4\r\n字🙂 甲🙂丙 🙂字🙂\r\n3 .T."
+    );
+}
+
+#[test]
+fn parameter_counts_follow_nested_calls_and_restore_after_errors() {
+    assert_eq!(
+        output(
+            r#"
+            ? PARAMETERS(), PCOUNT()
+            DO outer WITH 42
+            ? PARAMETERS(), PCOUNT()
+            RETURN
+            PROCEDURE outer
+                PARAMETERS first, unused
+                ? PARAMETERS(), PCOUNT()
+                ? nested(1, 2), PARAMETERS(), PCOUNT()
+                TRY
+                    DO failing WITH 1, 2, 3
+                CATCH
+                    ? PARAMETERS(), PCOUNT()
+                ENDTRY
+            ENDPROC
+            FUNCTION nested(first, second)
+                RETURN PCOUNT()
+            ENDFUNC
+            PROCEDURE failing(first, second, third)
+                ? PARAMETERS(), PCOUNT()
+                ERROR "fail"
+            ENDPROC
+            "#,
+        ),
+        "\r\n0 0\r\n1 1\r\n2 1 1\r\n3 3\r\n1 1\r\n0 0"
+    );
+}
+
+#[test]
+fn type_queries_resolve_live_values_and_suppress_missing_member_errors() {
+    assert_eq!(
+        output(
+            r#"
+            obj = CREATEOBJECT("fixture")
+            ? TYPE("obj"), TYPE("obj.child"), TYPE("obj.child.caption"), TYPE("obj.child.visible")
+            ? TYPE("obj.number"), TYPE("obj.day"), TYPE("obj.stamp"), TYPE("obj.price")
+            ? TYPE("obj.child.missing.deep"), TYPE("obj.absent.deep"), TYPE("missing.path"), TYPE("obj.number.deep")
+            ? TYPE("obj.number + 1"), TYPE("obj."), TYPE("m.unset"), TYPE(".NULL.")
+            ? TYPE("obj.Bump()"), obj.number
+            RETURN
+            DEFINE CLASS fixture AS Custom
+                ADD OBJECT child AS Custom WITH caption = "visible", visible = .T.
+                number = 7
+                day = DATE(2024, 4, 3)
+                stamp = DATETIME(2024, 4, 3, 1, 2, 3)
+                price = CAST(7 AS Y)
+                FUNCTION Bump
+                    THIS.number = THIS.number + 1
+                    RETURN THIS.number
+                ENDFUNC
+            ENDDEFINE
+            "#,
+        ),
+        "\r\nO O C L\r\nN D T Y\r\nU U U U\r\nN U U X\r\nU 7"
+    );
+}
+
+#[test]
+fn form_methods_preprocess_directives_and_preserve_live_receivers_and_call_counts() {
+    use std::sync::Arc;
+
+    use super::{
+        FormErrorEvent, FormHost, FormMethod, FormMethodSession, FormObject, FormProperty,
+        FormValue, ProceduralState,
+        stdlib::math_date::{VfpDate, VfpDateTime},
+    };
+
+    #[derive(Default)]
+    struct Form(Arc<()>);
+
+    impl FormHost for Form {
+        fn identity(&self) -> &Arc<()> {
+            &self.0
+        }
+
+        fn parent(&self, object: FormObject) -> Option<FormObject> {
+            object.0.map(|_| FormObject::ROOT)
+        }
+
+        fn child(&self, object: FormObject, name: &str) -> Option<FormObject> {
+            (object == FormObject::ROOT && name == "LABEL").then_some(FormObject(Some(0)))
+        }
+
+        fn property(&self, _: FormObject, name: &str) -> Result<FormValue, String> {
+            match name {
+                "CAPTION" => Ok(FormValue::Character("label".into())),
+                _ => Err("missing property".into()),
+            }
+        }
+
+        fn typed_property(&self, object: FormObject, name: &str) -> Result<FormProperty, String> {
+            let date = VfpDate::new(2024, 1, 2).unwrap();
+            Ok(match name {
+                "DAY" => FormProperty::Date(date),
+                "STAMP" => FormProperty::DateTime(VfpDateTime::new(date, 1).unwrap()),
+                "PRICE" => FormProperty::Currency(1),
+                _ => FormProperty::Scalar(self.property(object, name)?),
+            })
+        }
+
+        fn set_property(&mut self, _: FormObject, _: &str, _: FormValue) -> Result<(), String> {
+            Err("unexpected property assignment".into())
+        }
+
+        fn method(&mut self, _: FormObject, name: &str) -> Result<Option<FormMethod>, String> {
+            assert_eq!(name, "UPDATE");
+            FormMethod::compile("LPARAMETERS first, second\nRETURN PARAMETERS()".into())
+                .map(Some)
+                .map_err(|error| error.to_string())
+        }
+
+        fn native_method(
+            &mut self,
+            _: FormObject,
+            _: &str,
+            _: &[FormValue],
+        ) -> Result<bool, String> {
+            Ok(false)
+        }
+
+        fn released(&self) -> bool {
+            false
+        }
+    }
+
+    let method = FormMethod::compile(
+        r#"LPARAMETERS code
+#DEFINE MSG_LOC "ready"
+#IF 2 > 1
+? MSG_LOC, PARAMETERS(), PCOUNT()
+#ELSE
+unsupported syntax
+#ENDIF
+#UNDEF MSG_LOC
+? TYPE("MSG_LOC"), TYPE("THIS"), TYPE("THIS.Label"), TYPE("THISFORM.Label.Caption")
+? TYPE("THIS.missing.child"), TYPE("THIS.Label.missing.child"), TYPE("THISFORM.MyProp")
+? TYPE("THIS.Label.Day"), TYPE("THIS.Label.Stamp"), TYPE("THIS.Label.Price")
+? THIS.Update(1, 2), PCOUNT()
+"#
+        .into(),
+    )
+    .unwrap();
+    let mut state = ProceduralState::default();
+    let mut bytes = Vec::new();
+    method
+        .run_in_session(
+            "Error",
+            Some(FormErrorEvent {
+                code: 12,
+                method: "Init",
+                line: 2,
+            }),
+            false,
+            FormObject::ROOT,
+            FormMethodSession {
+                procedural: &mut state,
+                host: None,
+                output: &mut bytes,
+                objects: &mut Form::default(),
+            },
+        )
+        .unwrap();
+    assert_eq!(bytes, b"\r\nready 3 3\r\nU O O C\r\nU U U\r\nD T Y\r\n2 3");
+
+    let error = |source: &str| match FormMethod::compile(source.into()) {
+        Ok(_) => panic!("expected a form method diagnostic"),
+        Err(error) => error,
+    };
+    assert_eq!(error("#DEFINE X 1\n\nIF").line(), 3);
+    assert_eq!(error("\n#IF .T.\n? 1").line(), 2);
+}
+
+#[test]
+fn prg_child_methods_inherit_overrides_and_execute_with_the_child_receiver() {
+    assert_eq!(
+        output(
+            r#"
+            obj = CREATEOBJECT("derived")
+            obj.child.Click(4)
+            ? obj.child.value, obj.child.Score()
+            RETURN
+            DEFINE CLASS item AS Custom
+                value = 0
+                PROCEDURE Click(n)
+                    THIS.value = n
+                ENDPROC
+            ENDDEFINE
+            DEFINE CLASS panel AS Custom
+                ADD OBJECT child AS item
+                PROCEDURE child.Click(n)
+                    DODEFAULT(n + 1)
+                ENDPROC
+                FUNCTION child.Score
+                    RETURN THIS.value * 2
+                ENDFUNC
+            ENDDEFINE
+            DEFINE CLASS derived AS panel
+                PROCEDURE child.Click(n)
+                    DODEFAULT(n + 2)
+                ENDPROC
+            ENDDEFINE
+            "#,
+        ),
+        "\r\n7 14"
+    );
+}
+
+#[test]
+fn declared_dll_aliases_round_trip_and_report_a_safe_stub_call() {
+    let source = r#"
+        DECLARE INTEGER GetTickCount IN kernel32 AS TickCount
+        DECLARE INTEGER SendMessage IN user32 INTEGER hWnd, STRING @text
+        ? TickCount()
+    "#;
+    let program = super::HeritageIrV1::compile(source, "dll.prg", None).unwrap();
+    let bytes = program.to_bytes().unwrap();
+    let program = super::HeritageIrV1::from_bytes(&bytes).unwrap();
+    let mut output = Vec::new();
+    let error = CommandSession::default()
+        .run_parsed(
+            &program.diagnostics,
+            &program.program,
+            None,
+            None,
+            &mut output,
+            None,
+        )
+        .unwrap_err();
+    assert!(error.message().contains("external DLL function TICKCOUNT"));
+    assert_eq!(error.line(), 4);
+}

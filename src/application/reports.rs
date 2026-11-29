@@ -249,6 +249,71 @@ mod tests {
     }
 
     #[test]
+    fn cli_previews_memo_wrapping_with_report_variables_and_print_when() {
+        let workspace = Workspace::new();
+        let path = workspace.0.join("memo.frx");
+        table(
+            &path.with_extension("dbf"),
+            &[("First", "one two"), ("Empty", ""), ("Last", "three four")],
+        );
+        let (frx, frt) = dbf::create(&[
+            ("OBJTYPE", b'N', 2, 0),
+            ("OBJCODE", b'N', 3, 0),
+            ("VPOS", b'N', 9, 0),
+            ("HPOS", b'N', 9, 0),
+            ("HEIGHT", b'N', 9, 0),
+            ("WIDTH", b'N', 9, 0),
+            ("NAME", b'M', 4, 0),
+            ("TAG", b'M', 4, 0),
+            ("EXPR", b'M', 4, 0),
+            ("SUPEXPR", b'M', 4, 0),
+        ])
+        .unwrap();
+        let mut editor = Editor::new(frx).unwrap();
+        let mut memo = frt.unwrap();
+        for (kind, code, fields) in [
+            ("9", "4", &[][..]),
+            (
+                "18",
+                "0",
+                &[("NAME", "nMemoLen"), ("EXPR", "LENC(notes)")][..],
+            ),
+            (
+                "18",
+                "0",
+                &[("NAME", "nWrapAt"), ("EXPR", "AT_C(' ', notes)")][..],
+            ),
+            (
+                "8",
+                "0",
+                &[
+                    (
+                        "EXPR",
+                        "LEFTC(notes, nWrapAt - 1) + '|' + RIGHTC(notes, nMemoLen - nWrapAt)",
+                    ),
+                    ("SUPEXPR", "nMemoLen > 0"),
+                ][..],
+            ),
+        ] {
+            let row = editor.append_blank().unwrap();
+            editor.set(row, "OBJTYPE", kind.as_bytes(), true).unwrap();
+            editor.set(row, "OBJCODE", code.as_bytes(), true).unwrap();
+            editor.set(row, "HEIGHT", b"200", true).unwrap();
+            for &(field, value) in fields {
+                let pointer = dbf::append_memo(&mut memo, value.as_bytes()).unwrap();
+                editor.set(row, field, &pointer, false).unwrap();
+            }
+        }
+        fs::write(&path, editor.finish()).unwrap();
+        fs::write(path.with_extension("frt"), memo).unwrap();
+
+        assert_eq!(
+            cli(&path, &workspace.0).unwrap().pages,
+            ["one|two\r\n\r\nthree|four\r\n"]
+        );
+    }
+
+    #[test]
     fn preview_does_not_load_cursor_from_outside_workspace() {
         let workspace = Workspace::new();
         let root = workspace.0.join("workspace");

@@ -614,8 +614,12 @@ impl Runtime<'_, '_, '_> {
             ClassLibrary::Compiled { name, ir } => compiled_library(name, ir),
             ClassLibrary::Visual { name, table, memo } => {
                 let name: Arc<str> = name.into();
-                let classes = visual_classes(&table, &memo, line)
-                    .map_err(|error| error.with_program(name.to_string()))?;
+                let host = self.host.as_deref_mut().expect("class library host");
+                let classes = visual_classes(&table, &memo, line, &mut |source| {
+                    super::preprocessor::preprocess(source, &name, Some(&mut *host))
+                        .and_then(|expanded| syntax::parse_stored_routine(&expanded))
+                })
+                .map_err(|error| error.with_program(name.to_string()))?;
                 let frame = Arc::new(ProgramFrame::new("", Arc::clone(&name), HashMap::new()));
                 (name, frame, classes)
             }
@@ -836,6 +840,58 @@ impl Runtime<'_, '_, '_> {
             {
                 self.initialize_property(id, id, property, &definition.frame)?;
             }
+            self.install_child_methods(id, definition)?;
+        }
+        Ok(())
+    }
+
+    fn install_child_methods(
+        &mut self,
+        receiver: ObjectId,
+        definition: &Definition,
+    ) -> Result<(), Error> {
+        let class = &definition.class;
+        let mut overrides = HashMap::<_, HashMap<_, _>>::new();
+        let mut dotted = class
+            .methods
+            .iter()
+            .filter(|(name, _)| name.contains('.'))
+            .collect::<Vec<_>>();
+        dotted.sort_unstable_by_key(|(name, _)| *name);
+        for (method, routine) in dotted {
+            let (path, name) = method.rsplit_once('.').expect("dotted method name");
+            let mut child = receiver;
+            let line = routine.as_ref().map_or(class.line, |routine| routine.line);
+            for part in path.split('.') {
+                let Value::Object(next) = self.objects.get(child, part, line)? else {
+                    return Err(Error::new(
+                        line,
+                        format!("expected a child object for {part}"),
+                    ));
+                };
+                child = next;
+            }
+            overrides
+                .entry(child)
+                .or_default()
+                .insert(name.to_owned(), routine.clone());
+        }
+        for (child, methods) in overrides {
+            let instance = self.objects.instance_mut(child, class.line)?;
+            instance.class = Some(Arc::new(Resolved {
+                parent: instance.class.take(),
+                definition: Definition {
+                    frame: Arc::clone(&definition.frame),
+                    class: Arc::new(Class {
+                        line: class.line,
+                        parent: String::new(),
+                        library: None,
+                        properties: Vec::new(),
+                        children: Vec::new(),
+                        methods,
+                    }),
+                },
+            }));
         }
         Ok(())
     }
@@ -1082,6 +1138,7 @@ fn visual_classes(
     table: &[u8],
     memo: &[u8],
     line: usize,
+    compile: &mut impl FnMut(&str) -> Result<syntax::Routine, Error>,
 ) -> Result<HashMap<String, Arc<Class>>, Error> {
     let rows = forms::parse_with_methods(table, memo)
         .map_err(|error| Error::new(line, error.to_string()))?;
@@ -1100,7 +1157,7 @@ fn visual_classes(
         .filter(|row| !row.base_class.is_empty())
     {
         let name = root.name.to_ascii_uppercase();
-        let class = visual_class(root, &name, &children, 0, line)?;
+        let class = visual_class(root, &name, &children, 0, line, compile)?;
         if classes.insert(name.clone(), class).is_some() {
             return Err(Error::new(line, format!("duplicate visual class {name}")));
         }
@@ -1117,6 +1174,7 @@ fn visual_class(
     rows: &HashMap<String, Vec<&Object>>,
     depth: usize,
     line: usize,
+    compile: &mut impl FnMut(&str) -> Result<syntax::Routine, Error>,
 ) -> Result<Arc<Class>, Error> {
     if depth == MAX_CLASS_DEPTH {
         return Err(Error::new(
@@ -1148,7 +1206,7 @@ fn visual_class(
     let mut methods = HashMap::new();
     for method in forms::stored_methods(&row.methods).map_err(|error| Error::new(line, error))? {
         let name = method.name.to_ascii_uppercase();
-        let routine = syntax::parse_stored_routine(method.source).map(Arc::new);
+        let routine = compile(method.source).map(Arc::new);
         if methods.insert(name.clone(), routine).is_some() {
             return Err(Error::new(
                 line,
@@ -1162,7 +1220,14 @@ fn visual_class(
         .flatten()
         .map(|child| {
             let name = child.name.to_ascii_uppercase();
-            let definition = visual_class(child, &format!("{path}.{name}"), rows, depth + 1, line)?;
+            let definition = visual_class(
+                child,
+                &format!("{path}.{name}"),
+                rows,
+                depth + 1,
+                line,
+                compile,
+            )?;
             Ok(Child {
                 name,
                 class: definition.parent.clone(),

@@ -89,7 +89,7 @@ pub use diagnostic::{
 use file_io::FileIo;
 use form_method::FormContext;
 pub use form_method::{
-    FormErrorEvent, FormHost, FormMethod, FormMethodSession, FormObject, FormValue,
+    FormErrorEvent, FormHost, FormMethod, FormMethodSession, FormObject, FormProperty, FormValue,
 };
 use handlers::Handlers;
 use ir::HeritageIrV1;
@@ -397,6 +397,7 @@ pub struct CommandSession {
     string_work_left: usize,
     procedural: ProceduralState,
     program_name: Arc<str>,
+    argument_count: usize,
 }
 
 impl Default for CommandSession {
@@ -407,6 +408,7 @@ impl Default for CommandSession {
             string_work_left: MAX_STRING_WORK_BYTES,
             procedural: ProceduralState::default(),
             program_name: Arc::from(""),
+            argument_count: 0,
         }
     }
 }
@@ -470,8 +472,9 @@ impl CommandSession {
             Some(host) => preprocessor::preprocess(source, &self.program_name, Some(&mut **host))?,
             None => preprocessor::preprocess(source, &self.program_name, None)?,
         };
-        let external =
-            self.data.database().is_some() || !self.procedural.standard.procedures.is_empty();
+        let external = self.data.database().is_some()
+            || !self.procedural.standard.procedures.is_empty()
+            || !self.procedural.standard.dll_stubs.is_empty();
         let program = syntax::parse_for_session(&expanded, external)?;
         self.run_parsed(&expanded, &program, host, files, output, None)
             .map(drop)
@@ -539,6 +542,7 @@ impl CommandSession {
             object_method: None,
             procedure: Arc::clone(&self.program_name),
             procedure_line: 0,
+            argument_count: self.argument_count,
             handlers: Handlers::new(
                 self.procedural.on_error.take(),
                 self.procedural.last_message.take(),
@@ -660,6 +664,7 @@ struct Runtime<'out, 'host, 'form> {
     object_method: Option<MethodContext>,
     procedure: Arc<str>,
     procedure_line: usize,
+    argument_count: usize,
     handlers: Handlers,
     form_method: Option<FormContext<'form>>,
     suppress_on_error: bool,
@@ -1147,7 +1152,7 @@ impl<'form> Runtime<'_, '_, 'form> {
                 }
                 self.index_on(expr, source, target, line)?;
             }
-            Command::SetOrder(name) => self.set_order(name.as_deref(), line)?,
+            Command::SetOrder(name) => self.set_area_order(name.as_deref(), false, line)?,
             Command::Seek(expr) => {
                 self.flush_selected_row(line)?;
                 self.seek(expr, line)?;
@@ -1186,24 +1191,16 @@ impl<'form> Runtime<'_, '_, 'form> {
                 )?;
             }
             Command::Count(name) => {
-                let count = {
-                    let mut data = self.data.lock();
-                    let deleted = data.deleted;
-                    Self::work_area(&mut data, line, "COUNT")?.count(deleted)
-                };
+                let count = self.navigate_records(data_commands::Navigation::Count, line)?;
                 self.store(name, Value::Number(count as f64));
             }
             Command::GoTop => {
                 self.flush_selected_row(line)?;
-                let mut data = self.data.lock();
-                let deleted = data.deleted;
-                Self::work_area(&mut data, line, "GO TOP")?.go_top(deleted);
+                self.navigate_records(data_commands::Navigation::First, line)?;
             }
             Command::GoBottom => {
                 self.flush_selected_row(line)?;
-                let mut data = self.data.lock();
-                let deleted = data.deleted;
-                Self::work_area(&mut data, line, "GO BOTTOM")?.go_bottom(deleted);
+                self.navigate_records(data_commands::Navigation::Last, line)?;
             }
             Command::GoRecord(expression) => {
                 self.flush_selected_row(line)?;
@@ -1240,9 +1237,7 @@ impl<'form> Runtime<'_, '_, 'form> {
                 } else {
                     1
                 };
-                let mut data = self.data.lock();
-                let deleted = data.deleted;
-                Self::work_area(&mut data, line, "SKIP")?.skip(offset, deleted, line)?;
+                self.navigate_records(data_commands::Navigation::Skip(offset), line)?;
             }
         }
         Ok(Flow::Next)
@@ -1547,6 +1542,12 @@ impl<'form> Runtime<'_, '_, 'form> {
                 return self.run_database_routine(frame, name, arguments, line);
             }
         }
+        if !self.program.routines.contains_key(name) && self.standard.dll_stubs.contains(name) {
+            return Err(Error::new(
+                line,
+                format!("external DLL function {name} is unavailable in this session"),
+            ));
+        }
         let routine = self.resolve_routine(name, arguments.len(), line)?;
         self.run_routine(name, &routine, arguments)
     }
@@ -1604,6 +1605,7 @@ impl<'form> Runtime<'_, '_, 'form> {
         body: &[Statement],
         arguments: Vec<Variable>,
     ) -> Result<Value, Error> {
+        let argument_count = arguments.len();
         let mut arguments = arguments.into_iter();
         let frame = parameters
             .iter()
@@ -1621,6 +1623,7 @@ impl<'form> Runtime<'_, '_, 'form> {
             .push((Arc::from(name), Arc::clone(&self.program.name)));
         let previous_name = std::mem::replace(&mut self.procedure, Arc::from(name));
         let previous_line = std::mem::replace(&mut self.procedure_line, declaration_line);
+        let previous_count = std::mem::replace(&mut self.argument_count, argument_count);
         if let Some(debug) = &mut self.debug {
             debug.enter();
         }
@@ -1630,6 +1633,7 @@ impl<'form> Runtime<'_, '_, 'form> {
         }
         self.procedure = previous_name;
         self.procedure_line = previous_line;
+        self.argument_count = previous_count;
         self.variables = self.callers.pop().expect("routine has a caller");
         self.execution_stack.pop();
         match result? {
@@ -1695,21 +1699,23 @@ impl<'form> Runtime<'_, '_, 'form> {
             .method(receiver, name)
             .map_err(|message| Error::new(line, message))?
         {
-            let previous = std::mem::replace(&mut form.receiver, receiver);
+            let method = method.resolve(&mut self.host)?.unwrap_or(method);
+            let program = method.program.expect("resolved form method");
+            let previous = std::mem::replace(&mut self.form_host(line)?.receiver, receiver);
             let caller = std::mem::replace(
                 &mut self.program,
                 Arc::new(ProgramFrame::new(
                     method.source.as_str(),
                     Arc::from(name),
-                    method.program.routines,
+                    program.routines,
                 )),
             );
             let result = self.run_frame(
                 name,
                 0,
-                &method.program.parameters,
-                method.program.parameters_local,
-                &method.program.main,
+                &program.parameters,
+                program.parameters_local,
+                &program.main,
                 arguments
                     .into_iter()
                     .map(|value| Variable::new(true, value))
@@ -1783,9 +1789,9 @@ impl<'form> Runtime<'_, '_, 'form> {
         if let Some(child) = host.child(object, name) {
             return Ok(Value::FormObject(child, Arc::clone(host.identity())));
         }
-        host.property(object, name)
-            .map(FormValue::into_value)
-            .map_err(|message| Error::new(line, message))
+        host.typed_property(object, name)
+            .map_err(|message| Error::new(line, message))?
+            .into_value(line)
     }
 
     fn eval(&mut self, expr: &Expr) -> Result<Value, Error> {
@@ -2096,10 +2102,16 @@ impl<'form> Runtime<'_, '_, 'form> {
                 return Ok(result);
             }
             Function::Alias => {
+                let values = self.evaluate_arguments(args)?;
+                let args = standard_functions::Args {
+                    values: &values,
+                    line,
+                };
+                let number = args.optional::<u16>(0)?;
                 let data = self.data.lock();
                 let name = data
                     .areas
-                    .get(&data.active)
+                    .get(&number.unwrap_or(data.active))
                     .and_then(|area| area.alias.as_deref())
                     .unwrap_or("");
                 return Ok(Value::Character(name.into()));
@@ -2108,7 +2120,22 @@ impl<'form> Runtime<'_, '_, 'form> {
                 let data = self.data.lock();
                 return Ok(Value::Logical(data.areas.contains_key(&data.active)));
             }
-            Function::SelectedArea => return Ok(Value::Number(f64::from(self.data.lock().active))),
+            Function::SelectedArea => {
+                let selector = args.first().map(|arg| self.eval(arg)).transpose()?;
+                let data = self.data.lock();
+                let number = match selector {
+                    None | Some(Value::Number(0.0)) => data.active,
+                    Some(Value::Number(1.0)) => (1..=syntax::MAX_AREA_NUMBER)
+                        .rev()
+                        .find(|number| !data.areas.contains_key(number))
+                        .expect("bounded work areas always leave a free number"),
+                    Some(Value::Character(alias)) => {
+                        data.alias_number(alias.trim_ascii()).unwrap_or(0)
+                    }
+                    _ => return Err(Error::new(line, "SELECT requires 0, 1 or a table alias")),
+                };
+                return Ok(Value::Number(f64::from(number)));
+            }
             Function::ErrorNumber
             | Function::Message
             | Function::LineNumber
@@ -2128,11 +2155,30 @@ impl<'form> Runtime<'_, '_, 'form> {
                 TableFunction::Bof => "BOF()",
                 TableFunction::Found => "FOUND()",
             };
+            let values = self.evaluate_arguments(args)?;
+            let args = standard_functions::Args {
+                values: &values,
+                line,
+            };
             let mut data = self.data.lock();
-            let scan = self.scan.as_ref().filter(|scan| scan.area == data.active);
+            let number = args.area(&data)?.ok_or_else(|| {
+                Error::vfp(
+                    line,
+                    ALIAS_NOT_FOUND,
+                    format!("{operation} requires an open table alias"),
+                )
+            })?;
+            let scan = self.scan.as_ref().filter(|scan| scan.area == number);
             let area = match scan {
                 Some(scan) => scan.image.as_ref(),
-                None => Self::work_area(&mut data, line, operation)?,
+                None if values.is_empty() => Self::work_area(&mut data, line, operation)?,
+                None => data.areas.get(&number).ok_or_else(|| {
+                    Error::vfp(
+                        line,
+                        NO_OPEN_TABLE,
+                        format!("{operation} requires an open table in work area {number}"),
+                    )
+                })?,
             };
             let position = scan.map_or(area.position, |scan| scan.position);
             return Ok(match function {
@@ -2174,33 +2220,7 @@ impl<'form> Runtime<'_, '_, 'form> {
                         "TYPE requires character data",
                     ));
                 };
-                let name = expression.trim_ascii().to_ascii_uppercase();
-                let kind = if let Some(variable) = self.variable(&name) {
-                    match &*variable.value.borrow() {
-                        Value::Character(_) => "C",
-                        Value::Number(_) => "N",
-                        Value::Date(_) => "D",
-                        Value::DateTime(_) => "T",
-                        Value::Currency(_) => "Y",
-                        Value::Binary(_) => "Q",
-                        Value::Array(_) => "A",
-                        Value::Logical(_) => "L",
-                        Value::Null => "X",
-                        Value::Object(_) | Value::FormObject(..) | Value::Exception(_) => "O",
-                    }
-                } else if matches!(name.as_str(), "_TALLY" | "_PAGENO" | "_MLINE") {
-                    "N"
-                } else if matches!(name.as_str(), "_SCREEN" | "_VFP")
-                    || self.form_method.as_ref().is_some_and(|form| {
-                        name == "_VFP.ACTIVEFORM" && !form.host.released()
-                            || name == "THISFORM.PARENT"
-                                && form.host.parent(FormObject::ROOT).is_some()
-                    })
-                {
-                    "O"
-                } else {
-                    "U"
-                };
+                let kind = self.expression_type(&expression, line);
                 return Ok(Value::Character(kind.into()));
             }
             Function::Evaluate => {
@@ -2655,6 +2675,7 @@ USE
             object_method: None,
             procedure: Arc::from(""),
             procedure_line: 0,
+            argument_count: 0,
             handlers: Handlers::default(),
             form_method: None,
             suppress_on_error: false,

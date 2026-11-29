@@ -323,7 +323,25 @@ impl Runtime<'_, '_, '_> {
 
     pub(super) fn program_info(&self, path: bool, level: Option<i32>) -> Value {
         if level == Some(-1) {
-            return Value::Number(self.execution_stack.len() as f64);
+            return Value::Number(self.execution_stack.len().max(1) as f64);
+        }
+        if level == Some(0) {
+            let value = self
+                .handlers
+                .active
+                .as_ref()
+                .and_then(|error| {
+                    if path {
+                        error.program().map(Arc::from)
+                    } else {
+                        error
+                            .context
+                            .as_ref()
+                            .map(|context| Arc::clone(&context.procedure))
+                    }
+                })
+                .unwrap_or_default();
+            return Value::Character(value);
         }
         if let Some(level) = level {
             let index = level.saturating_sub(1).max(0) as usize;

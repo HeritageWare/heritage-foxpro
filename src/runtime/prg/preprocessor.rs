@@ -14,14 +14,18 @@ pub(super) fn preprocess(
     name: &str,
     host: Option<&mut dyn ProjectHost>,
 ) -> Result<String, Error> {
-    let mut pass = Pass {
-        host,
-        definitions: HashMap::new(),
-        output: String::new(),
-        bytes_left: MAX_BYTES,
-    };
+    let mut pass = Pass::new(host, false);
     pass.file(source, name, 0)?;
     Ok(pass.output)
+}
+
+pub(super) fn preprocess_form(
+    source: &str,
+    host: Option<&mut dyn ProjectHost>,
+) -> Result<Option<String>, Error> {
+    let mut pass = Pass::new(host, true);
+    pass.file(source, "", 0)?;
+    Ok((!pass.needs_host).then_some(pass.output))
 }
 
 struct Pass<'a> {
@@ -29,15 +33,29 @@ struct Pass<'a> {
     definitions: HashMap<String, String>,
     output: String,
     bytes_left: usize,
+    form_method: bool,
+    needs_host: bool,
 }
 
 struct Condition {
     parent: bool,
     branch: bool,
     alternate: bool,
+    line: usize,
 }
 
-impl Pass<'_> {
+impl<'a> Pass<'a> {
+    fn new(host: Option<&'a mut dyn ProjectHost>, form_method: bool) -> Self {
+        Self {
+            host,
+            definitions: HashMap::new(),
+            output: String::new(),
+            bytes_left: MAX_BYTES,
+            form_method,
+            needs_host: false,
+        }
+    }
+
     fn file(&mut self, source: &str, name: &str, depth: usize) -> Result<(), Error> {
         if depth == MAX_DEPTH {
             return Err(Error::new(1, "preprocessor include depth exceeded"));
@@ -96,6 +114,7 @@ impl Pass<'_> {
                             parent: active,
                             branch,
                             alternate: false,
+                            line,
                         });
                         active &= branch;
                     }
@@ -148,13 +167,22 @@ impl Pass<'_> {
                     "INCLUDE" => {
                         let path = include_path(args)
                             .ok_or_else(|| error("expected an include file name"))?;
+                        if self.form_method && self.host.is_none() {
+                            self.needs_host = true;
+                            return Ok(());
+                        }
                         let include = self
                             .host
                             .as_deref_mut()
                             .ok_or_else(|| error("#INCLUDE requires a scoped project workspace"))?
                             .read_include(path, name)
                             .map_err(|message| Error::new(line, message))?;
-                        self.file(&include.source, &include.name, depth + 1)?;
+                        let output_start = self.output.len();
+                        self.file(&include.source, &include.name, depth + 1)
+                            .map_err(|error| error.with_program(include.name))?;
+                        if self.form_method && self.output[output_start..].trim_ascii().is_empty() {
+                            self.output.truncate(output_start);
+                        }
                     }
                     _ => return Err(error("unsupported preprocessor directive")),
                 }
@@ -176,8 +204,8 @@ impl Pass<'_> {
                 return Err(error("preprocessor output size limit exceeded"));
             }
         }
-        if !conditions.is_empty() {
-            return Err(Error::new(1, "missing #ENDIF"));
+        if let Some(condition) = conditions.last() {
+            return Err(Error::new(condition.line, "missing #ENDIF"));
         }
         Ok(())
     }

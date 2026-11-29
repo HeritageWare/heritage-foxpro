@@ -682,13 +682,8 @@ impl Parser<'_> {
             "NVL" => (Function::Nvl, 2, 2),
             "ICASE" => (Function::Icase, 2, 201),
             "EMPTY" => (Function::Empty, 1, 1),
-            "ALLTRIM" => (Function::String("ALLTRIM"), 1, 25),
-            "UPPER" => (Function::String("UPPER"), 1, 1),
-            "LOWER" => (Function::String("LOWER"), 1, 1),
-            "LEFT" => (Function::String("LEFT"), 2, 2),
-            "RIGHT" => (Function::String("RIGHT"), 2, 2),
-            "SUBSTR" => (Function::String("SUBSTR"), 2, 3),
-            _ => return Err(format!("unsupported SQL function {name}")),
+            _ => super::execution::scalar_function(name)
+                .ok_or_else(|| format!("unsupported SQL function {name}"))?,
         };
         let args = self.scalar_list(depth, aggregates)?;
         self.expect(Token::Close, "')'")?;

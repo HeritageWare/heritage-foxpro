@@ -6,7 +6,7 @@ use std::rc::Rc;
 use super::parser::*;
 use super::{Column, QueryTables, Relation, Value};
 use crate::data_session::EngineBehavior;
-use crate::prg::stdlib::{filesys, strings, xml_cursor};
+use crate::prg::stdlib::{filesys, math_date, strings, xml_cursor};
 use crate::text::{decode_windows_1252, encode_windows_1252};
 
 const MAX_ROWS: usize = 1_000_000;
@@ -155,7 +155,7 @@ fn execute_core(
     let group: HashSet<_> = group_keys.iter().copied().collect();
     let mut sums = Vec::new();
     let mut projected_sources = HashSet::new();
-    let (items, columns, aliases) = projections(
+    let (items, mut columns, aliases) = projections(
         &query.select,
         &input.fields,
         !group.is_empty(),
@@ -293,7 +293,18 @@ fn execute_core(
     )?;
     let rows = result
         .into_iter()
-        .map(|row| row.values.into_iter().map(Cow::into_owned).collect())
+        .map(|row| {
+            row.values
+                .into_iter()
+                .zip(&mut columns)
+                .map(|(value, column)| {
+                    if let Value::Text(bytes) = value.as_ref() {
+                        column.width = column.width.max(bytes.len());
+                    }
+                    value.into_owned()
+                })
+                .collect()
+        })
         .collect();
     Ok(Relation { columns, rows })
 }
@@ -406,7 +417,7 @@ fn resolve(fields: &[Field<'_>], column: &ColumnRef) -> Result<usize, String> {
     })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ComparisonType {
     Text,
     Number,
@@ -625,6 +636,41 @@ fn bind_expression<'a>(
     })
 }
 
+pub(super) fn scalar_function(name: &str) -> Option<(Function, usize, usize)> {
+    const SIGNATURES: &[(&str, usize, usize)] = &[
+        ("ALLTRIM", 1, 25),
+        ("UPPER", 1, 1),
+        ("LOWER", 1, 1),
+        ("LEFT", 2, 2),
+        ("RIGHT", 2, 2),
+        ("SUBSTR", 2, 3),
+        ("LEFTC", 2, 2),
+        ("RIGHTC", 2, 2),
+        ("SUBSTRC", 2, 3),
+        ("LENC", 1, 1),
+        ("AT_C", 2, 3),
+        ("PADR", 2, 3),
+        ("PADL", 2, 3),
+        ("PADC", 2, 3),
+        ("STR", 1, 3),
+        ("VAL", 1, 1),
+        ("TRANSFORM", 1, 2),
+        ("DTOC", 1, 2),
+        ("DTOS", 1, 1),
+        ("YEAR", 1, 1),
+        ("MONTH", 1, 1),
+        ("DAY", 1, 1),
+        ("ABS", 1, 1),
+        ("ROUND", 2, 2),
+        ("INT", 1, 1),
+        ("IIF", 3, 3),
+    ];
+    SIGNATURES
+        .iter()
+        .find(|&&(builtin, _, _)| builtin == name)
+        .map(|&(builtin, min, max)| (Function::String(builtin), min, max))
+}
+
 fn function_definition(function: Function, args: &[TypedScalar<'_>]) -> Result<Column, String> {
     let mut column = match function {
         Function::Nvl => {
@@ -648,25 +694,7 @@ fn function_definition(function: Function, args: &[TypedScalar<'_>]) -> Result<C
             column
         }
         Function::Empty => definition("EMPTY", b'L', 1, 0, false),
-        Function::String(name) => {
-            let input = &args[0].column;
-            expect_type(
-                input,
-                ComparisonType::Text,
-                "SQL string function requires a character value",
-            )?;
-            if matches!(name, "LEFT" | "RIGHT" | "SUBSTR") {
-                for arg in &args[1..] {
-                    expect_type(
-                        &arg.column,
-                        ComparisonType::Number,
-                        "SQL string function requires a numeric position or length",
-                    )?;
-                }
-            }
-            let nullable = args.iter().any(|arg| arg.column.nullable);
-            definition(name, b'C', input.width, 0, nullable)
-        }
+        Function::String(name) => return scalar_definition(name, args),
     };
     column.name = match function {
         Function::Nvl => "NVL",
@@ -675,6 +703,100 @@ fn function_definition(function: Function, args: &[TypedScalar<'_>]) -> Result<C
     }
     .into();
     Ok(column)
+}
+
+fn scalar_definition(name: &str, args: &[TypedScalar<'_>]) -> Result<Column, String> {
+    use ComparisonType::{Date, Logical, Number, Text};
+
+    let (_, min, max) =
+        scalar_function(name).ok_or_else(|| format!("unsupported SQL function {name}"))?;
+    if !(min..=max).contains(&args.len()) {
+        return Err(format!("invalid number of SQL {name} arguments"));
+    }
+    let check = |index: usize, kind: ComparisonType| {
+        args.get(index).map_or(Ok(()), |arg| {
+            expect_type(
+                &arg.column,
+                kind,
+                &format!("SQL {name} argument {} requires {kind:?}", index + 1),
+            )
+        })
+    };
+    let input = &args[0].column;
+    let mut nullable = args.iter().any(|arg| arg.column.nullable);
+    let (kind, width, scale) = match name {
+        "IIF" => {
+            check(0, Logical)?;
+            let mut column = merge_types(&args[1].column, &args[2].column)?;
+            column.name = name.into();
+            return Ok(column);
+        }
+        "ALLTRIM" | "UPPER" | "LOWER" | "LEFT" | "RIGHT" | "SUBSTR" | "LEFTC" | "RIGHTC"
+        | "SUBSTRC" => {
+            check(0, Text)?;
+            if !matches!(name, "ALLTRIM") {
+                check(1, Number)?;
+                check(2, Number)?;
+            }
+            (b'C', input.width, 0)
+        }
+        "LENC" | "AT_C" | "VAL" => {
+            check(0, Text)?;
+            if name == "AT_C" {
+                check(1, Text)?;
+                check(2, Number)?;
+            }
+            (b'N', 20, if name == "VAL" { 4 } else { 0 })
+        }
+        "PADR" | "PADL" | "PADC" => {
+            if optional_type(input)? == Some(Logical) {
+                return Err(format!(
+                    "SQL {name} requires a character, numeric or date value"
+                ));
+            }
+            check(1, Number)?;
+            check(2, Text)?;
+            (b'C', literal_width(&args[1], 0, usize::MAX).unwrap_or(1), 0)
+        }
+        "STR" => {
+            check(0, Number)?;
+            check(1, Number)?;
+            check(2, Number)?;
+            let width = args
+                .get(1)
+                .map_or(10, |arg| literal_width(arg, 1, 237).unwrap_or(1));
+            (b'C', width, 0)
+        }
+        "TRANSFORM" => {
+            optional_type(input)?;
+            check(1, Text)?;
+            (b'C', 1, 0)
+        }
+        "DTOC" | "DTOS" | "YEAR" | "MONTH" | "DAY" => {
+            check(0, Date)?;
+            nullable = input.nullable;
+            if matches!(name, "DTOC" | "DTOS") {
+                (b'C', 8, 0)
+            } else {
+                (b'N', 4, 0)
+            }
+        }
+        "ABS" | "ROUND" | "INT" => {
+            check(0, Number)?;
+            check(1, Number)?;
+            (b'N', 20, if name == "INT" { 0 } else { input.scale.min(4) })
+        }
+        _ => unreachable!("SQL scalar function"),
+    };
+    Ok(definition(name, kind, width, scale, nullable))
+}
+
+fn literal_width(arg: &TypedScalar<'_>, min: usize, max: usize) -> Option<usize> {
+    let BoundScalar::Literal(Value::Number(units)) = arg.expr.as_ref() else {
+        return None;
+    };
+    let width = (*units / DECIMAL_UNIT).clamp(min as i128, max as i128) as usize;
+    Some(width.max(1))
 }
 
 fn expect_type(column: &Column, expected: ComparisonType, error: &str) -> Result<(), String> {
@@ -823,6 +945,15 @@ fn eval_function<'row>(
                 None => Cow::Borrowed(&Value::Null),
             }
         }
+        Function::String("IIF") => {
+            let test = args[0].read(row, sums, budget)?;
+            let branch = if matches!(test.as_ref(), Value::Logical(true)) {
+                &args[1]
+            } else {
+                &args[2]
+            };
+            branch.read(row, sums, budget)?
+        }
         Function::Empty => {
             let value = args[0].read(row, sums, budget)?;
             let empty = match value.as_ref() {
@@ -841,33 +972,11 @@ fn eval_function<'row>(
             Cow::Owned(Value::Logical(empty))
         }
         Function::String(name) => {
-            use strings::StdVal;
             let args = args
                 .iter()
-                .map(|arg| {
-                    Ok(match arg.read(row, sums, budget)?.as_ref() {
-                        Value::Text(bytes) => {
-                            budget.spend(bytes.len())?;
-                            StdVal::Character(decode_windows_1252(bytes))
-                        }
-                        Value::Number(n) => StdVal::Number(*n as f64 / DECIMAL_UNIT as f64),
-                        Value::Currency(n) => StdVal::Currency(*n),
-                        Value::Logical(flag) => StdVal::Logical(*flag),
-                        Value::Date(date) => StdVal::Date(*date),
-                        Value::Null => StdVal::Null,
-                    })
-                })
+                .map(|arg| arg.read(row, sums, budget))
                 .collect::<Result<Vec<_>, String>>()?;
-            Cow::Owned(
-                match strings::eval_string_function(name, &args).expect("SQL string function")? {
-                    StdVal::Character(text) => Value::Text(
-                        encode_windows_1252(&text)
-                            .ok_or("SQL string result requires Windows-1252")?,
-                    ),
-                    StdVal::Null => Value::Null,
-                    _ => unreachable!("SQL character function"),
-                },
-            )
+            Cow::Owned(eval_scalar_function(name, &args, budget)?)
         }
     };
     if matches!(
@@ -879,6 +988,126 @@ fn eval_function<'row>(
         return Ok(Cow::Owned(value));
     }
     Ok(value)
+}
+
+fn eval_scalar_function(
+    name: &str,
+    args: &[Cow<'_, Value>],
+    budget: &mut Budget,
+) -> Result<Value, String> {
+    match name {
+        "ABS" | "ROUND" | "INT" => eval_numeric_function(name, args),
+        "DTOC" | "DTOS" | "YEAR" | "MONTH" | "DAY" => eval_date_function(name, args, budget),
+        _ => eval_string_function(name, args, budget),
+    }
+}
+
+fn eval_numeric_function(name: &str, args: &[Cow<'_, Value>]) -> Result<Value, String> {
+    if args.iter().any(|arg| matches!(arg.as_ref(), Value::Null)) {
+        return Ok(Value::Null);
+    }
+    let units = cast_number(&args[0])?;
+    let units = match name {
+        "ABS" => units.checked_abs().ok_or("SQL ABS overflow")?,
+        "INT" => units / DECIMAL_UNIT * DECIMAL_UNIT,
+        "ROUND" => {
+            let places = cast_number(&args[1])? / DECIMAL_UNIT;
+            if places >= 4 {
+                return Ok(Value::Number(units));
+            }
+            let Some(factor) = u32::try_from(4 - places)
+                .ok()
+                .and_then(|power| 10_i128.checked_pow(power))
+            else {
+                return Ok(Value::Number(0));
+            };
+            round_scaled(units, factor)?
+                .checked_mul(factor)
+                .ok_or("SQL ROUND overflow")?
+        }
+        _ => unreachable!("SQL numeric function"),
+    };
+    Ok(Value::Number(units))
+}
+
+fn eval_date_function(
+    name: &str,
+    args: &[Cow<'_, Value>],
+    budget: &mut Budget,
+) -> Result<Value, String> {
+    use math_date::MathDateValue;
+
+    let date = match args[0].as_ref() {
+        Value::Null => return Ok(Value::Null),
+        Value::Date(date) => math_date::VfpDate::from_prg_bytes(*date)
+            .ok_or_else(|| format!("SQL {name} requires a valid date"))?,
+        _ => unreachable!("bound SQL date argument"),
+    };
+    // The presence of DTOC's optional argument selects the index format.
+    let operands = [MathDateValue::Date(date), MathDateValue::Null];
+    let result = math_date::eval_math_date_function(
+        name,
+        &operands[..args.len()],
+        &mut math_date::MathDateContext::default(),
+    )
+    .map_err(|error| format!("SQL {name}: {error}"))?;
+    match result {
+        MathDateValue::Number(number) => Ok(Value::Number(number as i128 * DECIMAL_UNIT)),
+        MathDateValue::Character(text) => text_result(&text, budget),
+        _ => unreachable!("SQL date function result"),
+    }
+}
+
+fn eval_string_function(
+    name: &str,
+    args: &[Cow<'_, Value>],
+    budget: &mut Budget,
+) -> Result<Value, String> {
+    use strings::StdVal;
+
+    // In the SQL engine's Windows-1252 projection, each encoded character is one byte.
+    let name = match name {
+        "LEFTC" => "LEFT",
+        "RIGHTC" => "RIGHT",
+        "SUBSTRC" => "SUBSTR",
+        "AT_C" => "AT",
+        _ => name,
+    };
+    let args = args
+        .iter()
+        .map(|arg| {
+            Ok(match arg.as_ref() {
+                Value::Text(bytes) => {
+                    budget.spend(bytes.len())?;
+                    StdVal::Character(decode_windows_1252(bytes))
+                }
+                Value::Number(n) => StdVal::Number(*n as f64 / DECIMAL_UNIT as f64),
+                Value::Currency(n) => StdVal::Currency(*n),
+                Value::Logical(flag) => StdVal::Logical(*flag),
+                Value::Date(date) => StdVal::Date(*date),
+                Value::Null => StdVal::Null,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    match strings::eval_string_function(name, &args).expect("SQL string function")? {
+        StdVal::Character(text) => text_result(&text, budget),
+        StdVal::Number(number) => {
+            let units = (number * DECIMAL_UNIT as f64).round();
+            if !(i128::MIN as f64..-(i128::MIN as f64)).contains(&units) {
+                return Err("SQL numeric function result is out of range".into());
+            }
+            Ok(Value::Number(units as i128))
+        }
+        StdVal::Currency(units) => Ok(Value::Currency(units)),
+        StdVal::Null => Ok(Value::Null),
+        _ => unreachable!("SQL string function result"),
+    }
+}
+
+fn text_result(text: &str, budget: &mut Budget) -> Result<Value, String> {
+    budget.spend(text.len())?;
+    let bytes = encode_windows_1252(text).ok_or("SQL string result requires Windows-1252")?;
+    Ok(Value::Text(bytes))
 }
 
 impl BoundPredicate<'_> {
@@ -1133,7 +1362,7 @@ fn cast_number(value: &Value) -> Result<i128, String> {
 
 fn round_scaled(units: i128, factor: i128) -> Result<i128, String> {
     let fraction = units % factor;
-    let adjustment = if fraction.abs() * 2 >= factor {
+    let adjustment = if fraction.abs() >= factor / 2 + factor % 2 {
         units.signum()
     } else {
         0
@@ -1727,6 +1956,143 @@ fn compare_keys(left: &[SortKey<'_>], right: &[SortKey<'_>], order: &[SortOrder<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn builtin(name: &str, args: Vec<Scalar>) -> Scalar {
+        Scalar::Function(scalar_function(name).unwrap().0, args)
+    }
+
+    fn number(value: i128) -> Value {
+        Value::Number(value * DECIMAL_UNIT)
+    }
+
+    fn text(value: &str) -> Value {
+        Value::Text(encode_windows_1252(value).unwrap())
+    }
+
+    fn eval(expr: &Scalar) -> Result<Value, String> {
+        let scalar = bind_expression(expr, &mut |_| unreachable!("constant expression"))?;
+        scalar
+            .expr
+            .read(None, &[], &mut Budget(MAX_WORK))
+            .map(Cow::into_owned)
+    }
+
+    #[test]
+    fn scalar_values_use_foxpro_string_date_and_fixed_point_numeric_behavior() {
+        let date = Value::Date(*b"20240229");
+        let exact = 90_071_992_547_409_931_234;
+        for (name, args, expected) in [
+            ("LEFTC", vec![text("ébc"), number(2)], text("éb")),
+            ("RIGHTC", vec![text("aéà"), number(2)], text("éà")),
+            (
+                "SUBSTRC",
+                vec![text("aébc"), number(2), number(2)],
+                text("éb"),
+            ),
+            ("LENC", vec![text("éà")], number(2)),
+            ("AT_C", vec![text("é"), text("Ééé"), number(2)], number(3)),
+            ("PADR", vec![text("é"), number(3)], text("é  ")),
+            ("PADL", vec![number(42), number(4), text("0")], text("0042")),
+            (
+                "PADC",
+                vec![text("é"), number(6), text(".")],
+                text("..é..."),
+            ),
+            (
+                "STR",
+                vec![Value::Number(123_400), number(7), number(2)],
+                text("  12.34"),
+            ),
+            ("VAL", vec![text(" -12.3456xyz")], Value::Number(-123_456)),
+            ("VAL", vec![text("$2.125")], Value::Number(21_250)),
+            (
+                "TRANSFORM",
+                vec![Value::Logical(true), text("Y")],
+                text("Y"),
+            ),
+            ("DTOC", vec![date.clone()], text("02/29/24")),
+            ("DTOC", vec![date.clone(), Value::Null], text("20240229")),
+            ("DTOS", vec![date.clone()], text("20240229")),
+            ("YEAR", vec![date.clone()], number(2024)),
+            ("MONTH", vec![date.clone()], number(2)),
+            ("DAY", vec![date], number(29)),
+            ("ABS", vec![Value::Number(-exact)], Value::Number(exact)),
+            (
+                "ROUND",
+                vec![Value::Number(-123_450), number(2)],
+                Value::Number(-123_500),
+            ),
+            ("ROUND", vec![number(-1250), number(-2)], number(-1300)),
+            ("INT", vec![Value::Number(-129_900)], number(-12)),
+            ("ROUND", vec![number(1), Value::Null], Value::Null),
+            ("LENC", vec![Value::Null], Value::Null),
+        ] {
+            let expression = builtin(name, args.into_iter().map(Scalar::Literal).collect());
+            assert_eq!(eval(&expression), Ok(expected), "{name}");
+        }
+    }
+
+    #[test]
+    fn iif_evaluates_only_the_selected_branch_and_treats_null_as_false() {
+        let invalid = builtin(
+            "SUBSTRC",
+            vec![Scalar::Literal(text("é")), Scalar::Literal(number(0))],
+        );
+        let valid = Scalar::Literal(text("selected"));
+        for (test, when_true, when_false) in [
+            (Value::Logical(true), valid.clone(), invalid.clone()),
+            (Value::Null, invalid, valid),
+        ] {
+            let expression = builtin("IIF", vec![Scalar::Literal(test), when_true, when_false]);
+            assert_eq!(eval(&expression), Ok(text("selected")));
+        }
+    }
+
+    #[test]
+    fn scalar_functions_bind_in_projections_filters_group_filters_and_sort_keys() {
+        let table = text_table(&[
+            text("2é"),
+            text("10é"),
+            text("10é"),
+            text("2é"),
+            text("1é"),
+            text("0é"),
+            text("0é"),
+            Value::Null,
+        ]);
+        let catalog = QueryTables([("T".into(), (None, table))].into());
+        let mut query = parse("SELECT k FROM t GROUP BY k").unwrap();
+        let k = || Scalar::Column(query.first.group_by[0].clone());
+        let val = builtin("VAL", vec![k()]);
+        query.first.select = vec![Projection::Expression(
+            builtin("STR", vec![val.clone(), builtin("LENC", vec![k()])]),
+            Some("CODE".into()),
+        )];
+        query.first.predicate = Some(Predicate::Compare(
+            Comparison::Greater,
+            val.clone(),
+            Scalar::Literal(number(0)),
+        ));
+        query.first.having = Some(Predicate::Compare(
+            Comparison::GreaterEqual,
+            builtin(
+                "ROUND",
+                vec![
+                    Scalar::Aggregate(NumberExpr::Count(None)),
+                    Scalar::Literal(number(0)),
+                ],
+            ),
+            Scalar::Literal(number(2)),
+        ));
+        query.order_by = vec![Order {
+            key: OrderKey::Expression(builtin("ABS", vec![val])),
+            descending: true,
+        }];
+        let result = execute(&query, &catalog, EngineBehavior::V90).unwrap();
+        assert_eq!(result.rows, vec![vec![text(" 10")], vec![text(" 2")]]);
+        assert_eq!(result.columns[0].width, 3);
+        assert!(result.to_dbf().is_ok());
+    }
 
     fn text_table(rows: &[Value]) -> Relation {
         Relation {

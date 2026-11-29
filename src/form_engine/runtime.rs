@@ -12,10 +12,10 @@ use heritage_foxpro::forms::{self, Object};
 use heritage_foxpro::prg::{FormErrorEvent, FormHost, FormMethod, FormObject, FormValue};
 use heritage_foxpro::text::decode_windows_1252;
 
-use super::controls_catalog::{BaseControlClass, PropertyDefault, apply_anchor};
+use super::controls_catalog::{BaseControlClass, PropertyDefault, apply_anchor, runtime_default};
 use super::events::{Method, method};
 use crate::application::{
-    forms::{LoadedBinding, LoadedForm},
+    forms::{DynamicClasses, LoadedBinding, LoadedForm},
     program::FormExecution,
 };
 use crate::output::write_escaped;
@@ -25,6 +25,7 @@ const MAX_CONTROLS: usize = 256;
 const MAX_GRID_ROWS: usize = 64;
 const MAX_GRID_COLUMNS: usize = 32;
 const MAX_GRID_CELLS: usize = 4_096;
+const GRID_ROW_OFFSET: &str = "\0rowoffset";
 const MAX_ROW_SCAN: usize = 8_192;
 const MAX_CELL_BYTES: usize = 512;
 const MAX_CONTROL_TEXT_BYTES: usize = 64 * 1024;
@@ -93,9 +94,42 @@ pub struct Grid {
     pub rows: Vec<Vec<String>>,
 }
 
+#[derive(Clone)]
 enum Binding {
     Field { alias: String, field: String },
     Memory { name: String, write: Rc<FormMethod> },
+}
+
+#[derive(Clone, Default)]
+struct CustomProperties {
+    values: HashMap<String, FormValue>,
+    defaults: HashMap<String, FormValue>,
+}
+
+impl CustomProperties {
+    fn from_object(object: &Object) -> Self {
+        let defaults: HashMap<_, _> = object
+            .custom_properties()
+            .map(|name| {
+                let value = object
+                    .properties
+                    .get(name)
+                    .map_or(FormValue::Logical(false), |value| property_value(value));
+                (name.to_owned(), value)
+            })
+            .chain(
+                object
+                    .properties
+                    .iter()
+                    .filter(|(name, _)| member_name(name) && !standard_member(object, name))
+                    .map(|(name, value)| (name.clone(), property_value(value))),
+            )
+            .collect();
+        Self {
+            values: defaults.clone(),
+            defaults,
+        }
+    }
 }
 
 const MEMORY_PROPERTY: &str = "_hwcontrolsource";
@@ -150,6 +184,14 @@ pub struct Session {
     form: Object,
     formset: Option<Object>,
     controls: Vec<Object>,
+    // FormObject handles survive renames, reordering, and removal of other controls.
+    control_ids: Vec<usize>,
+    tree_undo: Option<Vec<Object>>,
+    applying_action: bool,
+    next_control_id: usize,
+    custom: HashMap<Option<usize>, CustomProperties>,
+    classes: DynamicClasses,
+    focus: Option<FormObject>,
     names: HashMap<String, usize>,
     data: DataSession,
     bindings: BTreeMap<usize, Binding>,
@@ -190,9 +232,11 @@ impl Session {
             bindings,
             initial_alias,
             initializers,
+            classes,
         } = prepared;
         let (mut session, opened) = Self::new(form, controls, bindings, initial_alias, execution)?;
         session.formset = formset;
+        session.classes = classes;
         session.prepare_clicks();
         session.execution.borrow_mut().begin_action();
         let result = session.open_lifecycle(&initializers);
@@ -210,7 +254,7 @@ impl Session {
 
     fn open_lifecycle(&mut self, required: &[String]) -> Result<bool, String> {
         self.refresh()?;
-        if !self.lifecycle(None, "Load")? || self.release_requested {
+        if !self.lifecycle(FormObject::ROOT, "Load")? || self.release_requested {
             return Ok(false);
         }
         for name in required {
@@ -219,21 +263,23 @@ impl Session {
             } else {
                 Some(self.index(name)?)
             };
-            if self.compile_event(FormObject(index), "Init")?.is_none() {
+            if self.compile_event(self.receiver(index), "Init")?.is_none() {
                 return Err(format!("{name}.Init has no stored handler"));
             }
         }
-        for index in self.control_order(true) {
-            self.lifecycle(Some(index), "Init")?;
+        for receiver in self.control_order(true) {
+            if self.contains(receiver) {
+                self.lifecycle(receiver, "Init")?;
+            }
             if self.release_requested {
                 return Ok(false);
             }
         }
-        if !self.lifecycle(None, "Init")? || self.release_requested {
+        if !self.lifecycle(FormObject::ROOT, "Init")? || self.release_requested {
             return Ok(false);
         }
         for event in ["Show", "Activate", "GotFocus"] {
-            self.lifecycle(None, event)?;
+            self.lifecycle(FormObject::ROOT, event)?;
             if self.release_requested {
                 self.close_lifecycle(false)?;
                 break;
@@ -245,17 +291,17 @@ impl Session {
         Ok(true)
     }
 
-    fn lifecycle(&mut self, index: Option<usize>, event: &str) -> Result<bool, String> {
-        let object = self.object(FormObject(index));
+    fn lifecycle(&mut self, receiver: FormObject, event: &str) -> Result<bool, String> {
+        let object = self.object(receiver);
         let program = self
-            .compile_event(FormObject(index), event)
+            .compile_event(receiver, event)
             .map_err(|error| format!("{}.{event}: {error}", object.name))?;
         program.map_or(Ok(true), |program| {
-            self.execute_method(index, event, &program)
+            self.execute_method(receiver, event, &program)
         })
     }
 
-    fn control_order(&self, bottom_up: bool) -> Vec<usize> {
+    fn control_order(&self, bottom_up: bool) -> Vec<FormObject> {
         let mut children = vec![Vec::new(); self.controls.len() + 1];
         for index in 0..self.controls.len() {
             let parent = self.container_parent(index).map_or(0, |parent| parent + 1);
@@ -269,7 +315,7 @@ impl Session {
             .collect();
         while let Some((index, visited)) = pending.pop() {
             if visited || !bottom_up {
-                order.push(index);
+                order.push(self.receiver(Some(index)));
             }
             if !visited {
                 if bottom_up {
@@ -287,17 +333,22 @@ impl Session {
     }
 
     fn close_lifecycle(&mut self, interactive: bool) -> Result<(), String> {
-        if interactive && !self.lifecycle(None, "QueryUnload")? && !self.release_requested {
+        if interactive
+            && !self.lifecycle(FormObject::ROOT, "QueryUnload")?
+            && !self.release_requested
+        {
             return Ok(());
         }
         self.release_requested = false;
         self.closing = true;
         let result = (|| {
-            self.lifecycle(None, "Destroy")?;
-            for index in self.control_order(false) {
-                self.lifecycle(Some(index), "Destroy")?;
+            self.lifecycle(FormObject::ROOT, "Destroy")?;
+            for receiver in self.control_order(false) {
+                if self.contains(receiver) {
+                    self.lifecycle(receiver, "Destroy")?;
+                }
             }
-            self.lifecycle(None, "Unload")?;
+            self.lifecycle(FormObject::ROOT, "Unload")?;
             Ok(())
         })();
         self.closing = false;
@@ -335,7 +386,7 @@ impl Session {
             .iter()
             .enumerate()
             .filter(|(index, object)| {
-                self.clicks.contains_key(index)
+                self.clicks.contains_key(&self.control_ids[*index])
                     || object.base_class.eq_ignore_ascii_case("commandbutton")
                         && self.container_parent(*index).is_some_and(|parent| {
                             self.controls[parent]
@@ -348,8 +399,11 @@ impl Session {
     }
 
     pub fn has_record_buttons(&self) -> bool {
-        self.clicks.iter().any(|(&index, program)| {
-            self.container_parent(index).is_some() && program.moves_record()
+        self.clicks.iter().any(|(&id, program)| {
+            self.control_index(FormObject(Some(id)))
+                .is_some_and(|index| {
+                    self.container_parent(index).is_some() && program.moves_record()
+                })
         })
     }
 
@@ -366,14 +420,22 @@ impl Session {
         if !matches!(action, Action::Close) {
             self.refresh()?;
         }
+        let form_name = self.form.name.clone();
         let form_properties = self.form.properties.clone();
         let control_properties: Vec<_> = self
             .controls
             .iter()
             .map(|object| object.properties.clone())
             .collect();
+        let control_ids = self.control_ids.clone();
+        let custom = self.custom.clone();
+        let bindings = self.bindings.clone();
+        let memory_reads = self.memory_reads.clone();
+        let clicks = self.clicks.clone();
+        let focus = self.focus;
         let lists = self.lists.clone();
         let closed = self.closed;
+        self.applying_action = true;
         let result = self.apply_action(action).and_then(|name| {
             if self.release_requested {
                 self.close_lifecycle(false)?;
@@ -383,12 +445,25 @@ impl Session {
             }
             Ok(name)
         });
+        self.applying_action = false;
+        let tree_undo = self.tree_undo.take();
         if result.is_err() {
             self.pending_memory.clear();
+            self.form.name = form_name;
             self.form.properties = form_properties;
-            for (object, properties) in self.controls.iter_mut().zip(control_properties) {
-                object.properties = properties;
+            if let Some(controls) = tree_undo {
+                self.controls = controls;
+                self.control_ids = control_ids;
+                self.rebuild_names();
             }
+            for (control, properties) in self.controls.iter_mut().zip(control_properties) {
+                control.properties = properties;
+            }
+            self.custom = custom;
+            self.bindings = bindings;
+            self.memory_reads = memory_reads;
+            self.clicks = clicks;
+            self.focus = focus;
             self.lists = lists;
             self.closed = closed;
             self.release_requested = false;
@@ -450,8 +525,16 @@ impl Session {
                     _ => return Err(format!("invalid input value for {control}")),
                 }
                 if class != "optionbutton" || !self.choose_group_button(index)? {
-                    self.set_property(FormObject(Some(index)), "Value", value.clone())?;
+                    self.set_property(self.receiver(Some(index)), "Value", value.clone())?;
                 }
+                let group = self
+                    .container_parent(index)
+                    .filter(|&group| {
+                        self.controls[group]
+                            .base_class
+                            .eq_ignore_ascii_case("optiongroup")
+                    })
+                    .map(|group| self.receiver(Some(group)));
                 self.dispatch(
                     index,
                     if class == "optionbutton" {
@@ -461,10 +544,7 @@ impl Session {
                     },
                 )?;
                 if class == "optionbutton"
-                    && let Some(group) = self.container_parent(index)
-                    && self.controls[group]
-                        .base_class
-                        .eq_ignore_ascii_case("optiongroup")
+                    && let Some(group) = group.and_then(|group| self.control_index(group))
                 {
                     self.dispatch(group, "InteractiveChange")?;
                 }
@@ -501,9 +581,20 @@ impl Session {
             })
             .collect::<Result<_, String>>()?;
 
+        let data = if loaded_private_session(&form) {
+            DataSession::default()
+        } else {
+            execution.borrow().data_session()
+        };
+        let work_areas = data.open_work_areas();
+        let control_alias = alias.as_deref().or_else(|| {
+            work_areas
+                .iter()
+                .find(|area| area.selected)
+                .map(|area| area.alias.as_str())
+        });
         let mut names = HashMap::new();
         let mut bindings = BTreeMap::new();
-        let mut memory_reads = String::new();
         for (index, control) in controls.iter().enumerate() {
             if names
                 .insert(control.name.to_ascii_lowercase(), index)
@@ -518,24 +609,24 @@ impl Session {
                 continue;
             }
             let source = text_property(control, "controlsource");
-            if let Some(binding) =
-                binding_source(source, alias.as_deref(), &tables, index, &mut memory_reads)?
-            {
+            if let Some(binding) = binding_source(source, control_alias, index, |alias, field| {
+                if let Some((alias, table)) = tables
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(alias))
+                {
+                    return field_named(table, field)
+                        .map(|field| ((*alias).clone(), field.name.clone()));
+                }
+                let area = work_areas
+                    .iter()
+                    .find(|area| area.alias.eq_ignore_ascii_case(alias))?;
+                field_named(&area.table, field)
+                    .map(|field| (area.alias.clone(), field.name.clone()))
+            })? {
                 bindings.insert(index, binding);
             }
         }
-        let memory_reads = if memory_reads.is_empty() {
-            None
-        } else {
-            Some(Rc::new(
-                FormMethod::compile(memory_reads).map_err(|error| error.to_string())?,
-            ))
-        };
-        let data = if loaded_private_session(&form) {
-            DataSession::default()
-        } else {
-            execution.borrow().data_session()
-        };
+        let memory_reads = memory_reads(&bindings)?;
         let mut opened = Vec::new();
         let result = (|| {
             for (cursor, (_, table)) in cursors.iter().zip(tables) {
@@ -556,11 +647,32 @@ impl Session {
             .into_iter()
             .map(|cursor| (cursor.alias.to_ascii_lowercase(), cursor.memo))
             .collect();
+        let control_ids: Vec<_> = (0..controls.len()).collect();
+        let next_control_id = controls.len();
+        let custom = std::iter::once((None, &form))
+            .chain(
+                controls
+                    .iter()
+                    .enumerate()
+                    .map(|(index, control)| (Some(index), control)),
+            )
+            .filter_map(|(id, object)| {
+                let properties = CustomProperties::from_object(object);
+                (!properties.values.is_empty()).then_some((id, properties))
+            })
+            .collect();
         let mut session = Self {
             identity: Arc::new(()),
             form,
             formset: None,
             controls,
+            control_ids,
+            tree_undo: None,
+            applying_action: false,
+            next_control_id,
+            custom,
+            classes: DynamicClasses::default(),
+            focus: None,
             names,
             data,
             bindings,
@@ -579,16 +691,9 @@ impl Session {
             method_lookup_left: MAX_METHOD_LOOKUP_BYTES,
         };
         for control in session.controls.iter().filter(|control| is_list(control)) {
-            let pending = integer_property(control, "listindex")
-                .and_then(|number| usize::try_from(number).ok())
-                .filter(|choice| (1..=MAX_LIST_ITEMS).contains(choice));
-            session.lists.insert(
-                control.name.clone(),
-                List {
-                    pending,
-                    ..List::default()
-                },
-            );
+            session
+                .lists
+                .insert(control.name.clone(), initial_list(control));
         }
         Ok((session, opened))
     }
@@ -604,12 +709,12 @@ impl Session {
                     "commandbutton" | "header"
                 )
                 .then(|| {
-                    self.compile_event(FormObject(Some(index)), "Click")
+                    self.compile_event(self.receiver(Some(index)), "Click")
                         .ok()
                         .flatten()
                 })
                 .flatten()
-                .map(|program| (index, Rc::new(program)))
+                .map(|program| (self.control_ids[index], Rc::new(program)))
             })
             .collect();
     }
@@ -639,7 +744,7 @@ impl Session {
                     .map(|snapshot| (alias, snapshot))
             })
             .collect();
-        for (&index, binding) in &self.bindings {
+        for (&id, binding) in &self.bindings {
             let Binding::Field { alias, field } = binding else {
                 continue;
             };
@@ -655,6 +760,9 @@ impl Session {
                     )
                 })
                 .unwrap_or(FormValue::Null);
+            let index = self
+                .control_index(FormObject(Some(id)))
+                .expect("bound control exists");
             let control = &mut self.controls[index];
             control
                 .properties
@@ -680,7 +788,10 @@ impl Session {
     }
 
     fn field_bound(&self, index: usize) -> bool {
-        matches!(self.bindings.get(&index), Some(Binding::Field { .. }))
+        matches!(
+            self.bindings.get(&self.control_ids[index]),
+            Some(Binding::Field { .. })
+        )
     }
 
     fn read_memory(&mut self, execution: &mut FormExecution) -> Result<(), String> {
@@ -709,6 +820,9 @@ impl Session {
             let write = Rc::clone(write);
             for (&peer, binding) in &self.bindings {
                 if matches!(binding, Binding::Memory { name: other, .. } if name == other) {
+                    let peer = self
+                        .control_index(FormObject(Some(peer)))
+                        .expect("bound control exists");
                     self.controls[peer]
                         .properties
                         .insert("value".into(), property_literal(value.clone()));
@@ -732,7 +846,7 @@ impl Session {
                 continue;
             }
             let items = self.row_items(control);
-            let bound = self.bindings.contains_key(&index);
+            let bound = self.bindings.contains_key(&self.control_ids[index]);
             let control = &mut self.controls[index];
             let list = self.lists.entry(control.name.clone()).or_default();
             if let Some(items) = items
@@ -878,6 +992,7 @@ impl Session {
                 .records()
                 .take(MAX_ROW_SCAN)
                 .filter(|record| !deleted || !record.deleted)
+                .skip(integer_property(grid, GRID_ROW_OFFSET).unwrap_or(0).max(0) as usize)
                 .take(MAX_GRID_ROWS.min(cells_left.checked_div(columns.len()).unwrap_or(0)))
                 .map(|record| {
                     columns
@@ -919,9 +1034,10 @@ impl Session {
         list.selected = Some(index);
         list.pending = None;
         object.properties.insert("value".into(), quote(&value));
-        if matches!(self.bindings.get(&control), Some(Binding::Memory { .. })) {
+        let id = self.control_ids[control];
+        if matches!(self.bindings.get(&id), Some(Binding::Memory { .. })) {
             self.pending_memory
-                .insert(control, FormValue::Character(value.into()));
+                .insert(id, FormValue::Character(value.into()));
         }
         Ok(())
     }
@@ -957,9 +1073,16 @@ impl Session {
             .position(|&page| page == index)
             .expect("page belongs to its frame");
         if previous != active {
+            let receiver = self.receiver(Some(index));
+            let frame = self.receiver(Some(parent));
             if let Some(&previous) = pages.get(previous) {
                 self.dispatch(previous, "Deactivate")?;
             }
+            let (Some(index), Some(parent)) =
+                (self.control_index(receiver), self.control_index(frame))
+            else {
+                return Ok(());
+            };
             self.controls[parent]
                 .properties
                 .insert("activepage".into(), (active + 1).to_string());
@@ -1004,7 +1127,7 @@ impl Session {
             .position(|child| child == index)
             .expect("button belongs to its group");
         self.set_property(
-            FormObject(Some(parent)),
+            self.receiver(Some(parent)),
             "Value",
             FormValue::Number((choice + 1) as f64),
         )?;
@@ -1012,10 +1135,10 @@ impl Session {
     }
 
     fn dispatch(&mut self, control: usize, event: &str) -> Result<(), String> {
-        let program = self.compile_event(FormObject(Some(control)), event)?;
+        let receiver = self.receiver(Some(control));
+        let program = self.compile_event(receiver, event)?;
         if let Some(program) = program {
-            self.execute_method(Some(control), event, &program)
-                .map(drop)
+            self.execute_method(receiver, event, &program).map(drop)
         } else {
             let execution = Rc::clone(&self.execution);
             self.flush_memory(&mut execution.borrow_mut())
@@ -1058,7 +1181,7 @@ impl Session {
         if let Some(formset) = &self.formset {
             let path = receiver.0.map_or_else(
                 || format!("{}.{event}", self.form.name),
-                |index| format!("{}.{}.{event}", self.form.name, self.controls[index].name),
+                |_| format!("{}.{}.{event}", self.form.name, self.object(receiver).name),
             );
             if forms::method_identifier(&path) {
                 return stored_method(formset, &path);
@@ -1079,11 +1202,10 @@ impl Session {
 
     fn execute_method(
         &mut self,
-        index: Option<usize>,
+        receiver: FormObject,
         event: &str,
         program: &FormMethod,
     ) -> Result<bool, String> {
-        let receiver = FormObject(index);
         let object = self.object(receiver);
         let object_name = object.name.clone();
         let object_handler = self
@@ -1101,7 +1223,10 @@ impl Session {
             }
             Err(error) => error,
         };
-        let Some(code) = error.code().filter(|_| object_handler) else {
+        let Some(code) = error
+            .code()
+            .filter(|_| object_handler && self.contains(receiver))
+        else {
             return Err(format!(
                 "{object_name}.{event}: {}",
                 runtime_diagnostic(&error)
@@ -1195,14 +1320,598 @@ fn stored_method<'a>(object: &'a Object, event: &str) -> Result<Option<Method<'a
 }
 
 impl Session {
+    fn receiver(&self, index: Option<usize>) -> FormObject {
+        FormObject(index.map(|index| self.control_ids[index]))
+    }
+
+    fn control_index(&self, object: FormObject) -> Option<usize> {
+        let id = object.0?;
+        self.control_ids
+            .iter()
+            .position(|&candidate| candidate == id)
+    }
+
+    fn contains(&self, object: FormObject) -> bool {
+        object == FormObject::ROOT || self.control_index(object).is_some()
+    }
+
+    fn require_object(&self, object: FormObject) -> Result<(), String> {
+        self.contains(object)
+            .then_some(())
+            .ok_or_else(|| "form control has been removed".into())
+    }
+
     fn object(&self, object: FormObject) -> &Object {
-        object.0.map_or(&self.form, |index| &self.controls[index])
+        object.0.map_or(&self.form, |_| {
+            &self.controls[self.control_index(object).expect("live control")]
+        })
     }
 
     fn object_mut(&mut self, object: FormObject) -> &mut Object {
-        object
-            .0
-            .map_or(&mut self.form, |index| &mut self.controls[index])
+        match object.0 {
+            None => &mut self.form,
+            Some(_) => {
+                let index = self.control_index(object).expect("live control");
+                &mut self.controls[index]
+            }
+        }
+    }
+
+    fn record_tree_edit(&mut self) {
+        if self.applying_action && self.tree_undo.is_none() {
+            self.tree_undo = Some(self.controls.clone());
+        }
+    }
+
+    fn rebuild_names(&mut self) {
+        self.names = self
+            .controls
+            .iter()
+            .enumerate()
+            .map(|(index, control)| (control.name.to_ascii_lowercase(), index))
+            .collect();
+    }
+
+    fn children(&self, parent: FormObject) -> impl Iterator<Item = FormObject> + '_ {
+        (0..self.controls.len())
+            .filter(move |&index| self.parent_of_index(index) == Some(parent))
+            .map(|index| self.receiver(Some(index)))
+    }
+
+    fn descendants(&self, parent: FormObject) -> Vec<FormObject> {
+        let mut descendants = Vec::new();
+        let mut pending: Vec<_> = self.children(parent).collect();
+        while let Some(child) = pending.pop() {
+            descendants.push(child);
+            pending.extend(self.children(child));
+        }
+        descendants
+    }
+
+    fn property_fallback(&self, object: &Object, name: &str) -> Result<FormValue, String> {
+        if let Some(raw) = object.properties.get(name) {
+            return Ok(stored_property_value(name, raw));
+        }
+        if let Some(value) = runtime_default(&object.base_class, name) {
+            return Ok(default_value(value));
+        }
+        match name {
+            "enabledisableoninit" => Ok(FormValue::Logical(false)),
+            "skiptable" => Ok(FormValue::Character("".into())),
+            _ => Err(format!("unknown form property {}.{name}", object.name)),
+        }
+    }
+
+    fn set_geometry<'a>(
+        &mut self,
+        receiver: FormObject,
+        values: impl IntoIterator<Item = (&'a str, &'a FormValue)>,
+    ) -> Result<(), String> {
+        let original = geometry(self.object(receiver));
+        let parent = self
+            .parent(receiver)
+            .filter(|&parent| parent != FormObject::ROOT);
+        let updates = values
+            .into_iter()
+            .map(|(name, value)| {
+                if !standard_member(self.object(receiver), name)
+                    && !self.object(receiver).properties.contains_key(name)
+                {
+                    return Err(format!("unsupported writable form property {name}"));
+                }
+                let coordinate = form_integer(value)
+                    .filter(|value| (-16384..=16384).contains(value))
+                    .ok_or_else(|| format!("{name} requires a bounded integer coordinate"))?;
+                let offset = parent
+                    .filter(|_| matches!(name, "left" | "top"))
+                    .and_then(|parent| integer_property(self.object(parent), name))
+                    .unwrap_or(0);
+                let absolute = coordinate
+                    .checked_add(offset)
+                    .ok_or("control coordinate overflow")?;
+                Ok((name.to_owned(), absolute.to_string()))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        self.object_mut(receiver).properties.extend(updates);
+        self.resize_children(receiver, original);
+        Ok(())
+    }
+
+    fn rename(&mut self, object: FormObject, name: &str) -> Result<(), String> {
+        if !member_name(name) {
+            return Err(format!("invalid control name {name}"));
+        }
+        let old = self.object(object).name.clone();
+        if object == FormObject::ROOT {
+            if self.names.contains_key(&name.to_ascii_lowercase()) {
+                return Err(format!("duplicate control {name}"));
+            }
+            self.record_tree_edit();
+            for control in &mut self.controls {
+                if control.parent.eq_ignore_ascii_case(&old) {
+                    control.parent = name.into();
+                }
+            }
+            self.form.name = name.into();
+            return Ok(());
+        }
+        let new = old
+            .rsplit_once('.')
+            .map_or_else(|| name.to_owned(), |(parent, _)| format!("{parent}.{name}"));
+        let indices: Vec<_> = std::iter::once(object)
+            .chain(self.descendants(object))
+            .filter_map(|child| self.control_index(child))
+            .collect();
+        for &index in &indices {
+            let path = &self.controls[index].name;
+            let target = format!("{new}{}", &path[old.len()..]);
+            if self.index(&target).is_ok_and(|other| other != index) {
+                return Err(format!("duplicate control {target}"));
+            }
+        }
+        self.record_tree_edit();
+        for index in indices {
+            let control = &mut self.controls[index];
+            if let Some(list) = self.lists.remove(&control.name) {
+                self.lists
+                    .insert(format!("{new}{}", &control.name[old.len()..]), list);
+            }
+            if !control.name.eq_ignore_ascii_case(&old) {
+                control.parent = format!("{new}{}", &control.parent[old.len()..]);
+            }
+            control.name = format!("{new}{}", &control.name[old.len()..]);
+        }
+        self.rebuild_names();
+        Ok(())
+    }
+
+    fn set_list_index(&mut self, object: FormObject, value: FormValue) -> Result<(), String> {
+        let index = self
+            .control_index(object)
+            .ok_or("ListIndex requires a list control")?;
+        let FormValue::Number(choice) = value else {
+            return Err("ListIndex requires a numeric index".into());
+        };
+        if choice.fract() != 0.0 || !(0.0..=MAX_LIST_ITEMS as f64).contains(&choice) {
+            return Err("ListIndex is out of range".into());
+        }
+        let list = self
+            .lists
+            .get_mut(&self.controls[index].name)
+            .ok_or("ListIndex requires a list control")?;
+        let choice = choice as usize;
+        if choice > list.items.len() {
+            list.pending = Some(choice);
+            return Ok(());
+        }
+        if choice > 0 {
+            return self.select(index, choice);
+        }
+        list.selected = None;
+        list.pending = None;
+        self.set_property(object, "Value", FormValue::Character("".into()))
+    }
+
+    fn add_item(&mut self, object: FormObject, value: &str) -> Result<(), String> {
+        let index = self
+            .control_index(object)
+            .filter(|&index| is_list(&self.controls[index]))
+            .ok_or("AddItem requires a list control")?;
+        let list = self
+            .lists
+            .entry(self.controls[index].name.clone())
+            .or_default();
+        if list.items.len() >= MAX_LIST_ITEMS {
+            return Err("form list item limit exceeded".into());
+        }
+        list.items.push(value.to_owned());
+        if let Some(choice) = list.pending.filter(|choice| *choice <= list.items.len()) {
+            self.select(index, choice)?;
+        }
+        Ok(())
+    }
+
+    fn set_all(
+        &mut self,
+        object: FormObject,
+        property: &str,
+        value: &FormValue,
+        class: &str,
+    ) -> Result<(), String> {
+        if !container_class(&self.object(object).base_class) {
+            return Err("SetAll requires a container".into());
+        }
+        for child in self.descendants(object) {
+            let control = self.object(child);
+            if class.is_empty()
+                || control.base_class.eq_ignore_ascii_case(class)
+                || control.class.eq_ignore_ascii_case(class)
+            {
+                // A descendant may lack this property or reject the supplied value.
+                let _ = self.set_property(child, property, value.clone());
+            }
+        }
+        Ok(())
+    }
+
+    fn add_property(
+        &mut self,
+        object: FormObject,
+        name: &str,
+        value: FormValue,
+    ) -> Result<(), String> {
+        if !member_name(name) {
+            return Err(format!("invalid property name {name}"));
+        }
+        let name = name.to_ascii_lowercase();
+        let target = self.object(object);
+        if standard_member(target, &name)
+            || target.properties.contains_key(&name)
+            || self
+                .custom
+                .get(&object.0)
+                .is_some_and(|custom| custom.values.contains_key(&name))
+        {
+            return self.set_property(object, &name, value);
+        }
+        if self.child(object, &name).is_some() {
+            return Err(format!("duplicate object member {name}"));
+        }
+        let custom = self.custom.entry(object.0).or_default();
+        custom.defaults.insert(name.clone(), value.clone());
+        custom.values.insert(name.clone(), value.clone());
+        self.object_mut(object)
+            .properties
+            .insert(name, property_literal(value));
+        Ok(())
+    }
+
+    fn reset_property(&mut self, object: FormObject, name: &str) -> Result<(), String> {
+        let name = name.to_ascii_lowercase();
+        if let Some(value) = self
+            .custom
+            .get(&object.0)
+            .and_then(|custom| custom.defaults.get(&name))
+        {
+            return self.set_property(object, &name, value.clone());
+        }
+        let control = self.object(object);
+        if let Some(value) = control.inherited_property(&name) {
+            return self.set_property(object, &name, stored_property_value(&name, value));
+        }
+        if let Some(default) = runtime_default(&control.base_class, &name) {
+            if matches!(
+                name.as_str(),
+                "left"
+                    | "top"
+                    | "width"
+                    | "height"
+                    | "listindex"
+                    | "rowsource"
+                    | "rowsourcetype"
+                    | "controlsource"
+            ) {
+                return self.set_property(object, &name, default_value(default));
+            }
+            self.object_mut(object).properties.remove(&name);
+            return Ok(());
+        }
+        if matches!(
+            name.as_str(),
+            "class" | "baseclass" | "classlibrary" | "parentclass" | "controlcount"
+        ) {
+            self.object_mut(object).properties.remove(&name);
+            return Ok(());
+        }
+        Err(format!("unknown form property {}.{name}", control.name))
+    }
+
+    fn add_object(
+        &mut self,
+        parent: FormObject,
+        name: &str,
+        class: &str,
+        library: &str,
+    ) -> Result<(), String> {
+        if !container_class(&self.object(parent).base_class) {
+            return Err("AddObject requires a container".into());
+        }
+        if !member_name(name) || !member_name(class) {
+            return Err("invalid object or class name".into());
+        }
+        if self.child(parent, name).is_some()
+            || self.property(parent, name).is_ok()
+            || parent == FormObject::ROOT && name.eq_ignore_ascii_case(&self.form.name)
+        {
+            return Err(format!("duplicate object member {name}"));
+        }
+        let parent = self.object(parent).clone();
+        let controls = self.classes.instantiate(&parent, name, class, library)?;
+        if self.controls.len() + controls.len() > MAX_CONTROLS {
+            return Err("form session control limit exceeded".into());
+        }
+        let mut names = std::collections::HashSet::new();
+        for control in &controls {
+            if self.index(&control.name).is_ok() || !names.insert(control.name.to_ascii_lowercase())
+            {
+                return Err(format!("duplicate control {}", control.name));
+            }
+        }
+        let end = self
+            .next_control_id
+            .checked_add(controls.len())
+            .ok_or("form object handle limit exceeded")?;
+        let ids = self.next_control_id..end;
+        let mut bindings = self.bindings.clone();
+        for (id, control) in ids.clone().zip(&controls) {
+            if let Some(binding) =
+                self.resolve_binding(control, text_property(control, "controlsource"), id)?
+            {
+                bindings.insert(id, binding);
+            }
+        }
+        self.memory_reads = memory_reads(&bindings)?;
+        self.bindings = bindings;
+        for (id, control) in ids.clone().zip(&controls) {
+            let custom = CustomProperties::from_object(control);
+            if !custom.values.is_empty() {
+                self.custom.insert(Some(id), custom);
+            }
+            if is_list(control) {
+                self.lists
+                    .insert(control.name.clone(), initial_list(control));
+            }
+        }
+        self.record_tree_edit();
+        self.next_control_id = end;
+        self.control_ids.extend(ids);
+        self.controls.extend(controls);
+        self.rebuild_names();
+        self.prepare_clicks();
+        self.refresh()
+    }
+
+    fn remove_object(&mut self, parent: FormObject, name: &str) -> Result<(), String> {
+        let child = self
+            .children(parent)
+            .find(|&child| local_name(self.object(child)).eq_ignore_ascii_case(name))
+            .ok_or_else(|| format!("unknown child control {name}"))?;
+        let removed: std::collections::HashSet<_> = std::iter::once(child)
+            .chain(self.descendants(child))
+            .filter_map(|object| object.0)
+            .collect();
+        let mut bindings = self.bindings.clone();
+        bindings.retain(|id, _| !removed.contains(id));
+        self.memory_reads = memory_reads(&bindings)?;
+        self.bindings = bindings;
+        self.pending_memory.retain(|id, _| !removed.contains(id));
+        self.record_tree_edit();
+        let mut ids = self.control_ids.iter();
+        self.controls.retain(|control| {
+            let id = *ids.next().expect("control has a handle");
+            if removed.contains(&id) {
+                self.custom.remove(&Some(id));
+                self.clicks.remove(&id);
+                self.lists.remove(&control.name);
+                false
+            } else {
+                true
+            }
+        });
+        self.control_ids.retain(|id| !removed.contains(id));
+        self.focus = self.focus.filter(|&focus| self.contains(focus));
+        self.rebuild_names();
+        Ok(())
+    }
+
+    fn resolve_binding(
+        &self,
+        object: &Object,
+        source: &str,
+        id: usize,
+    ) -> Result<Option<Binding>, String> {
+        if object.base_class.eq_ignore_ascii_case("grid")
+            || object.base_class.eq_ignore_ascii_case("column")
+        {
+            return Ok(None);
+        }
+        let areas = self.data.open_work_areas();
+        let alias = areas
+            .iter()
+            .find(|area| area.selected)
+            .map(|area| area.alias.as_str())
+            .or(self.alias.as_deref());
+        binding_source(source, alias, id, |alias, field| {
+            let area = areas
+                .iter()
+                .find(|area| area.alias.eq_ignore_ascii_case(alias))?;
+            let field = field_named(&area.table, field)?;
+            Some((area.alias.clone(), field.name.clone()))
+        })
+    }
+
+    fn replace_binding(&mut self, id: usize, binding: Option<Binding>) -> Result<(), String> {
+        let mut bindings = self.bindings.clone();
+        if let Some(binding) = binding {
+            bindings.insert(id, binding);
+        } else {
+            bindings.remove(&id);
+        }
+        self.memory_reads = memory_reads(&bindings)?;
+        self.bindings = bindings;
+        self.pending_memory.remove(&id);
+        Ok(())
+    }
+
+    fn z_order(&mut self, object: FormObject, order: i32) {
+        let Some(index) = self.control_index(object) else {
+            return;
+        };
+        let Some(parent) = self.parent(object) else {
+            return;
+        };
+        let siblings = self
+            .children(parent)
+            .filter_map(|child| self.control_index(child));
+        let target = if order == 0 {
+            siblings.last()
+        } else {
+            siblings.into_iter().next()
+        };
+        if let Some(target) = target.filter(|&target| target != index) {
+            self.record_tree_edit();
+            let moved = self.controls.remove(index);
+            let id = self.control_ids.remove(index);
+            self.controls.insert(target, moved);
+            self.control_ids.insert(target, id);
+            self.rebuild_names();
+        }
+    }
+
+    fn autofit(&mut self, object: FormObject) -> Result<(), String> {
+        let is_grid = self.object(object).base_class.eq_ignore_ascii_case("grid");
+        let grid = if is_grid {
+            object
+        } else {
+            self.parent(object)
+                .filter(|&parent| {
+                    self.object(object)
+                        .base_class
+                        .eq_ignore_ascii_case("column")
+                        && self.object(parent).base_class.eq_ignore_ascii_case("grid")
+                })
+                .ok_or("AutoFit requires a grid or column")?
+        };
+        let data = self.grid(self.object(grid), MAX_GRID_CELLS);
+        let columns: Vec<_> = self
+            .children(grid)
+            .filter(|&column| {
+                let column = self.object(column);
+                column.base_class.eq_ignore_ascii_case("column") && !is_off(column, "visible")
+            })
+            .collect();
+        for (index, column) in columns.into_iter().enumerate().take(data.headers.len()) {
+            if is_grid || column == object {
+                let width = std::iter::once(&data.headers[index])
+                    .chain(data.rows.iter().map(|row| &row[index]))
+                    .map(|value| value.trim_end().chars().count())
+                    .max()
+                    .unwrap_or(0);
+                self.set_property(column, "width", FormValue::Number((width * 8 + 16) as f64))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn activate_cell(
+        &mut self,
+        object: FormObject,
+        row: &FormValue,
+        column: &FormValue,
+    ) -> Result<(), String> {
+        if !self.object(object).base_class.eq_ignore_ascii_case("grid") {
+            return Err("ActivateCell requires a grid".into());
+        }
+        let row = form_integer(row).ok_or("invalid grid row")?;
+        let column = form_integer(column).ok_or("invalid grid column")?;
+        if row <= 0 || !(1..=MAX_GRID_COLUMNS as i32).contains(&column) {
+            return Ok(());
+        }
+        self.focus = Some(object);
+        let grid = self.object_mut(object);
+        grid.properties.insert("activerow".into(), row.to_string());
+        grid.properties
+            .insert("activecolumn".into(), column.to_string());
+        Ok(())
+    }
+
+    fn scroll(&mut self, object: FormObject, direction: &FormValue) -> Result<(), String> {
+        let direction = form_integer(direction).ok_or("DoScroll requires a numeric direction")?;
+        let target = self.object(object);
+        let grid = target.base_class.eq_ignore_ascii_case("grid");
+        if object != FormObject::ROOT && !grid {
+            return Err("DoScroll requires a form or grid".into());
+        }
+        // Grid.DoScroll uses the eight arrow/page directions in the published interface.
+        // https://hackfox.github.io/section4/s4g552.html
+        let page_rows = if grid {
+            let height = geometry(target).3;
+            let header = integer_property(target, "headerheight").unwrap_or(20);
+            let row = integer_property(target, "rowheight")
+                .filter(|&row| row > 0)
+                .unwrap_or(20);
+            (height.saturating_sub(header) / row).max(1)
+        } else {
+            geometry(target).3.max(1)
+        };
+        let page_columns = (geometry(target).2 / 100).max(1);
+        let (vertical, delta) = match direction {
+            0 => (true, -1),
+            1 => (true, 1),
+            2 => (true, -page_rows),
+            3 => (true, page_rows),
+            4 => (false, -1),
+            5 => (false, 1),
+            6 => (false, -page_columns),
+            7 => (false, page_columns),
+            _ => return Ok(()),
+        };
+        let (property, minimum, maximum) = match (grid, vertical) {
+            (true, true) => {
+                let source = text_property(target, "recordsource");
+                let alias = if source.is_empty() {
+                    self.alias.as_deref().unwrap_or("")
+                } else {
+                    table_alias(source)
+                };
+                let rows = self
+                    .data
+                    .cursor(alias)
+                    .map_or(0, |(_, rows)| rows.min(MAX_ROW_SCAN));
+                (GRID_ROW_OFFSET, 0, rows.saturating_sub(1) as i32)
+            }
+            (true, false) => ("leftcolumn", 1, MAX_GRID_COLUMNS as i32),
+            (false, true) => ("viewporttop", 0, MAX_ROW_SCAN as i32),
+            (false, false) => ("viewportleft", 0, MAX_ROW_SCAN as i32),
+        };
+        let current = integer_property(target, property).unwrap_or(minimum);
+        let updated = current.saturating_add(delta).clamp(minimum, maximum);
+        self.object_mut(object)
+            .properties
+            .insert(property.into(), updated.to_string());
+        Ok(())
+    }
+
+    fn parent_of_index(&self, index: usize) -> Option<FormObject> {
+        if self.controls[index]
+            .parent
+            .eq_ignore_ascii_case(&self.form.name)
+        {
+            Some(FormObject::ROOT)
+        } else {
+            self.container_parent(index)
+                .map(|index| self.receiver(Some(index)))
+        }
     }
 
     fn container_parent(&self, index: usize) -> Option<usize> {
@@ -1222,7 +1931,7 @@ impl Session {
             (old.0, old.1, new.0, new.1)
         };
         for index in 0..self.controls.len() {
-            let child = FormObject(Some(index));
+            let child = self.receiver(Some(index));
             if self.parent(child) != Some(parent) {
                 continue;
             }
@@ -1267,7 +1976,7 @@ impl Session {
     }
 
     fn disabled(&self, index: usize) -> bool {
-        let mut object = FormObject(Some(index));
+        let mut object = self.receiver(Some(index));
         loop {
             if is_disabled(self.object(object)) {
                 return true;
@@ -1284,11 +1993,11 @@ impl Session {
         if self.disabled(index) {
             return Err(format!("control {} is disabled or hidden", object.name));
         }
-        let program = self.clicks.get(&index).cloned();
+        let program = self.clicks.get(&self.control_ids[index]).cloned();
         let grouped = object.base_class.eq_ignore_ascii_case("commandbutton")
             && self.choose_group_button(index)?;
         if let Some(program) = program {
-            self.execute_method(Some(index), "Click", &program)
+            self.execute_method(self.receiver(Some(index)), "Click", &program)
                 .map(drop)
         } else if grouped {
             self.dispatch(
@@ -1302,6 +2011,65 @@ impl Session {
             ))
         }
     }
+}
+
+fn local_name(object: &Object) -> &str {
+    object.name.rsplit('.').next().unwrap_or(&object.name)
+}
+
+fn initial_list(control: &Object) -> List {
+    let pending = integer_property(control, "listindex")
+        .and_then(|number| usize::try_from(number).ok())
+        .filter(|choice| (1..=MAX_LIST_ITEMS).contains(choice));
+    List {
+        pending,
+        ..List::default()
+    }
+}
+
+fn member_name(name: &str) -> bool {
+    !name.contains('.') && forms::method_identifier(name)
+}
+
+fn container_class(class: &str) -> bool {
+    matches!(
+        class.to_ascii_lowercase().as_str(),
+        "form"
+            | "container"
+            | "control"
+            | "pageframe"
+            | "page"
+            | "grid"
+            | "column"
+            | "optiongroup"
+            | "commandgroup"
+            | "dataenvironment"
+    )
+}
+
+fn standard_member(object: &Object, name: &str) -> bool {
+    matches!(
+        name,
+        "name" | "class" | "baseclass" | "classlibrary" | "parentclass"
+    ) || name == "controlcount" && container_class(&object.base_class)
+        || runtime_default(&object.base_class, name).is_some()
+}
+
+fn default_value(value: PropertyDefault) -> FormValue {
+    match value {
+        PropertyDefault::Boolean(value) => FormValue::Logical(value),
+        PropertyDefault::Integer(value) => FormValue::Number(f64::from(value)),
+        PropertyDefault::Number(value) => FormValue::Number(value),
+        PropertyDefault::Text(value) => FormValue::Character(value.into()),
+    }
+}
+
+fn form_integer(value: &FormValue) -> Option<i32> {
+    let FormValue::Number(number) = value else {
+        return None;
+    };
+    (number.fract() == 0.0 && (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(number))
+        .then_some(*number as i32)
 }
 
 fn loaded_private_session(form: &Object) -> bool {
@@ -1320,46 +2088,81 @@ impl FormHost for Session {
     }
 
     fn parent(&self, object: FormObject) -> Option<FormObject> {
-        let index = object.0?;
-        let parent = &self.controls[index].parent;
-        if parent.eq_ignore_ascii_case(&self.form.name) {
-            Some(FormObject::ROOT)
-        } else {
-            self.container_parent(index)
-                .map(|index| FormObject(Some(index)))
-        }
+        self.parent_of_index(self.control_index(object)?)
     }
 
     fn child(&self, object: FormObject, name: &str) -> Option<FormObject> {
-        let index = if let Some(parent) = object.0 {
+        if object == FormObject::ROOT && name.eq_ignore_ascii_case("ActiveControl") {
+            return self.focus.filter(|&focus| focus != object);
+        }
+        let index = if object == FormObject::ROOT {
+            self.index(name).ok()
+        } else {
+            let parent = self.control_index(object)?;
             self.index(&format!("{}.{name}", self.controls[parent].name))
                 .ok()
-        } else {
-            self.index(name).ok()
         }?;
-        let child = FormObject(Some(index));
+        let child = self.receiver(Some(index));
         (self.parent(child) == Some(object)).then_some(child)
     }
 
-    fn property(&self, object: FormObject, name: &str) -> Result<FormValue, String> {
+    fn property(&self, receiver: FormObject, name: &str) -> Result<FormValue, String> {
+        self.require_object(receiver)?;
         if self.memory_transfer
-            && object == FormObject::ROOT
-            && let Some(index) = memory_index(name)
+            && receiver == FormObject::ROOT
+            && let Some(id) = memory_index(name)
         {
             return self
                 .pending_memory
-                .get(&index)
+                .get(&id)
                 .cloned()
                 .ok_or_else(|| "missing memory binding value".into());
         }
-        let index = object.0;
-        let object = self.object(object);
         let name = name.to_ascii_lowercase();
-        let value = match name.as_str() {
-            "windowtype" if object.base_class.eq_ignore_ascii_case("form") => {
-                FormValue::Number(f64::from(crate::application::forms::window_type(object)))
+        if let Some(value) = self
+            .custom
+            .get(&receiver.0)
+            .and_then(|custom| custom.values.get(&name))
+        {
+            return Ok(value.clone());
+        }
+        let object = self.object(receiver);
+        let index = self.control_index(receiver);
+        let raw = object.properties.get(&name);
+        Ok(match name.as_str() {
+            "name" => FormValue::Character(local_name(object).into()),
+            "activecontrol" if receiver == FormObject::ROOT => FormValue::Null,
+            "class" if raw.is_none() => FormValue::Character(object.class.as_str().into()),
+            "baseclass" if raw.is_none() => FormValue::Character(object.base_class.as_str().into()),
+            "classlibrary" if raw.is_none() => {
+                FormValue::Character(object.class_location.as_str().into())
             }
-            "name" => FormValue::Character(object.name.as_str().into()),
+            "parentclass" if raw.is_none() => {
+                FormValue::Character(object.base_class.as_str().into())
+            }
+            "controlcount" if raw.is_none() && container_class(&object.base_class) => {
+                FormValue::Number(self.children(receiver).count() as f64)
+            }
+            "pagecount" | "buttoncount" | "columncount" if raw.is_none() => {
+                let class = match (
+                    name.as_str(),
+                    object.base_class.to_ascii_lowercase().as_str(),
+                ) {
+                    ("pagecount", "pageframe") => "page",
+                    ("buttoncount", "optiongroup") => "optionbutton",
+                    ("buttoncount", "commandgroup") => "commandbutton",
+                    ("columncount", "grid") => "column",
+                    _ => return self.property_fallback(object, &name),
+                };
+                let count = self
+                    .children(receiver)
+                    .filter(|&child| self.object(child).base_class.eq_ignore_ascii_case(class))
+                    .count();
+                if count == 0 {
+                    return self.property_fallback(object, &name);
+                }
+                FormValue::Number(count as f64)
+            }
             "value"
                 if object.base_class.eq_ignore_ascii_case("optionbutton")
                     && let Some(option) = index
@@ -1376,35 +2179,34 @@ impl FormHost for Session {
                     choice.is_some_and(|choice| choice as i32 + 1 == active),
                 )))
             }
-            "listindex" => FormValue::Number(
+            "left" | "top" if standard_member(object, &name) => {
+                let offset = self
+                    .parent(receiver)
+                    .filter(|&parent| parent != FormObject::ROOT)
+                    .and_then(|parent| integer_property(self.object(parent), &name))
+                    .unwrap_or(0);
+                FormValue::Number(f64::from(
+                    integer_property(object, &name)
+                        .unwrap_or(0)
+                        .saturating_sub(offset),
+                ))
+            }
+            "listindex" if is_list(object) => FormValue::Number(
                 self.lists
                     .get(&object.name)
                     .and_then(|list| list.selected)
                     .map_or(0, |index| index + 1) as f64,
             ),
-            _ => {
-                if let Some(raw) = object.properties.get(&name) {
-                    property_value(raw)
-                } else if let Some(value) = BaseControlClass::from_name(&object.base_class)
-                    .and_then(|class| class.metadata().default_property(&name))
-                {
-                    match value {
-                        PropertyDefault::Boolean(value) => FormValue::Logical(value),
-                        PropertyDefault::Integer(value) => FormValue::Number(f64::from(value)),
-                        PropertyDefault::Number(value) => FormValue::Number(value),
-                        PropertyDefault::Text(value) => FormValue::Character(value.into()),
-                    }
-                } else {
-                    match name.as_str() {
-                        "enabled" | "visible" => FormValue::Logical(true),
-                        "enabledisableoninit" => FormValue::Logical(false),
-                        "caption" | "value" | "skiptable" => FormValue::Character("".into()),
-                        _ => return Err(format!("unknown form property {}.{name}", object.name)),
-                    }
-                }
+            "listcount" if raw.is_none() && is_list(object) => FormValue::Number(
+                self.lists
+                    .get(&object.name)
+                    .map_or(0, |list| list.items.len()) as f64,
+            ),
+            "displayvalue" if raw.is_none() && is_list(object) => {
+                FormValue::Character(text_property(object, "value").into())
             }
-        };
-        Ok(value)
+            _ => return self.property_fallback(object, &name),
+        })
     }
 
     fn set_property(
@@ -1413,58 +2215,59 @@ impl FormHost for Session {
         name: &str,
         value: FormValue,
     ) -> Result<(), String> {
+        self.require_object(object)?;
         let name = name.to_ascii_lowercase();
         if self.memory_transfer
             && object == FormObject::ROOT
-            && let Some(index) = memory_index(&name)
+            && let Some(id) = memory_index(&name)
         {
-            self.controls[index]
-                .properties
-                .insert("value".into(), property_literal(value));
+            if let Some(index) = self.control_index(FormObject(Some(id))) {
+                self.controls[index]
+                    .properties
+                    .insert("value".into(), property_literal(value));
+            }
             return Ok(());
         }
+        if let Some(custom) = self.custom.get_mut(&object.0)
+            && let Some(current) = custom.values.get_mut(&name)
+        {
+            *current = value.clone();
+            self.object_mut(object)
+                .properties
+                .insert(name, property_literal(value));
+            return Ok(());
+        }
+        let target = self.object(object);
+        let index = self.control_index(object);
+        if !standard_member(target, &name) && !target.properties.contains_key(&name) {
+            return Err(format!("unsupported writable form property {name}"));
+        }
         match name.as_str() {
-            "listindex" => {
-                let index = object.0.ok_or("ListIndex requires a list control")?;
-                let FormValue::Number(choice) = value else {
-                    return Err("ListIndex requires a numeric index".into());
+            "name" => {
+                let FormValue::Character(name) = value else {
+                    return Err("Name requires a character value".into());
                 };
-                if choice.fract() != 0.0 || !(0.0..=MAX_LIST_ITEMS as f64).contains(&choice) {
-                    return Err("ListIndex is out of range".into());
-                }
-                let object = &mut self.controls[index];
-                let list = self
-                    .lists
-                    .get_mut(&object.name)
-                    .ok_or("ListIndex requires a list control")?;
-                let choice = choice as usize;
-                if choice > list.items.len() {
-                    list.pending = Some(choice);
-                    return Ok(());
-                }
-                if choice > 0 {
-                    return self.select(index, choice);
-                }
-                list.selected = None;
-                list.pending = None;
-                return self.set_property(
-                    FormObject(Some(index)),
-                    "Value",
-                    FormValue::Character("".into()),
-                );
+                return self.rename(object, &name);
             }
+            "listindex" if is_list(target) => return self.set_list_index(object, value),
             "enabled" | "visible" if !matches!(value, FormValue::Logical(_)) => {
                 return Err(format!("{name} requires a logical value"));
             }
-            "value" if object.0.is_some_and(|index| self.field_bound(index)) => {
+            "value" if index.is_some_and(|index| self.field_bound(index)) => {
                 return Err("cannot write a read-only ControlSource".into());
             }
-            "activepage"
-                if self
-                    .object(object)
-                    .base_class
-                    .eq_ignore_ascii_case("pageframe") =>
+            "value"
+                if target.base_class.eq_ignore_ascii_case("checkbox")
+                    && !matches!(
+                        value,
+                        FormValue::Logical(_)
+                            | FormValue::Null
+                            | FormValue::Number(0.0 | 1.0 | 2.0)
+                    ) =>
             {
+                return Err("CheckBox.Value requires a logical, null, or checkbox integer".into());
+            }
+            "activepage" if target.base_class.eq_ignore_ascii_case("pageframe") => {
                 let FormValue::Number(number) = value else {
                     return Err("ActivePage requires a numeric index".into());
                 };
@@ -1472,50 +2275,46 @@ impl FormHost for Session {
                     return Err("ActivePage is out of range".into());
                 }
             }
-            "caption" | "value" | "enabled" | "visible" => {}
-            "rowsource" | "rowsourcetype" if is_list(self.object(object)) => {}
             "left" | "top" | "width" | "height" => {
-                if !matches!(value, FormValue::Number(number) if number.fract() == 0.0 && (-16384.0..=16384.0).contains(&number))
-                {
-                    return Err(format!("{name} requires a bounded integer coordinate"));
-                }
+                return self.set_geometry(object, [(name.as_str(), &value)]);
             }
-            _ => return Err(format!("unsupported writable form property {name}")),
+            _ => {}
+        }
+        if name == "controlsource"
+            && let Some(id) = object.0
+        {
+            let source = property_literal(value.clone());
+            let binding = self.resolve_binding(target, literal(&source), id)?;
+            self.replace_binding(id, binding)?;
         }
         if name == "value"
-            && self
-                .object(object)
-                .base_class
-                .eq_ignore_ascii_case("checkbox")
-            && !matches!(
-                value,
-                FormValue::Logical(_) | FormValue::Null | FormValue::Number(0.0 | 1.0 | 2.0)
-            )
+            && let Some(id) = object.0
+            && matches!(self.bindings.get(&id), Some(Binding::Memory { .. }))
         {
-            return Err("CheckBox.Value requires a logical, null, or checkbox integer".into());
-        }
-        if name == "value"
-            && let Some(index) = object.0
-            && matches!(self.bindings.get(&index), Some(Binding::Memory { .. }))
-        {
-            self.pending_memory.insert(index, value.clone());
+            self.pending_memory.insert(id, value.clone());
         }
         let requery = matches!(name.as_str(), "rowsource" | "rowsourcetype");
-        let original = matches!(name.as_str(), "left" | "top" | "width" | "height")
-            .then(|| geometry(self.object(object)));
-        self.object_mut(object)
-            .properties
-            .insert(name, property_literal(value));
-        if let Some(original) = original {
-            self.resize_children(object, original);
-        }
-        if requery {
+        let refresh = name == "controlsource";
+        let raw = if name.ends_with("color")
+            && let Some(color) =
+                form_integer(&value).filter(|color| (0..=0xff_ffff).contains(color))
+        {
+            let [red, green, blue, _] = color.to_le_bytes();
+            format!("{red},{green},{blue}")
+        } else {
+            property_literal(value)
+        };
+        self.object_mut(object).properties.insert(name, raw);
+        if refresh {
+            self.refresh()?;
+        } else if requery {
             self.refresh_lists();
         }
         Ok(())
     }
 
     fn method(&mut self, object: FormObject, name: &str) -> Result<Option<FormMethod>, String> {
+        self.require_object(object)?;
         let bytes = self
             .event_paths(object, name)
             .into_iter()
@@ -1535,36 +2334,94 @@ impl FormHost for Session {
         name: &str,
         args: &[FormValue],
     ) -> Result<bool, String> {
-        match (name, args) {
-            ("ADDITEM", [FormValue::Character(value)]) => {
-                let control = self.object(object);
-                if !matches!(
-                    control.base_class.to_ascii_lowercase().as_str(),
-                    "combobox" | "listbox"
-                ) {
-                    return Err("AddItem requires a list control".into());
+        self.require_object(object)?;
+        let name = name.to_ascii_uppercase();
+        match (name.as_str(), args) {
+            ("ADDITEM", [FormValue::Character(value)]) => self.add_item(object, value)?,
+            ("SETALL", [FormValue::Character(property), value]) => {
+                self.set_all(object, property, value, "")?
+            }
+            (
+                "SETALL",
+                [
+                    FormValue::Character(property),
+                    value,
+                    FormValue::Character(class),
+                ],
+            ) => {
+                self.set_all(object, property, value, class)?;
+            }
+            ("REFRESH" | "REQUERY", []) => self.refresh()?,
+            ("SHOW", []) => self.set_property(object, "visible", FormValue::Logical(true))?,
+            ("SHOW", [style]) if matches!(form_integer(style), Some(0 | 1)) => {
+                if object == FormObject::ROOT {
+                    self.set_property(object, "windowtype", style.clone())?;
                 }
-                let list = self.lists.entry(control.name.clone()).or_default();
-                if list.items.len() >= MAX_LIST_ITEMS {
-                    return Err("form list item limit exceeded".into());
-                }
-                list.items.push(value.to_string());
-                if let Some(choice) = list.pending.filter(|choice| *choice <= list.items.len()) {
-                    self.select(object.0.expect("list is a control"), choice)?;
+                self.set_property(object, "visible", FormValue::Logical(true))?;
+            }
+            ("HIDE", []) => self.set_property(object, "visible", FormValue::Logical(false))?,
+            ("MOVE", [_, ..]) if args.len() <= 4 => {
+                self.set_geometry(
+                    object,
+                    ["left", "top", "width", "height"].into_iter().zip(args),
+                )?;
+            }
+            ("SETFOCUS", []) => {
+                if object == FormObject::ROOT
+                    || self
+                        .control_index(object)
+                        .is_some_and(|index| !self.disabled(index))
+                {
+                    self.focus = Some(object);
                 }
             }
-            ("REFRESH", []) => self.refresh()?,
-            ("REQUERY", []) if is_list(self.object(object)) => self.refresh_lists(),
-            ("RELEASE", []) if object == FormObject::ROOT => self.release_requested = !self.closing,
-            ("SETALL", [FormValue::Character(property), FormValue::Logical(enabled)])
-                if property.eq_ignore_ascii_case("enabled") =>
-            {
-                for index in 0..self.controls.len() {
-                    let child = FormObject(Some(index));
-                    if self.parent(child) == Some(object) {
-                        self.set_property(child, "Enabled", FormValue::Logical(*enabled))?;
-                    }
+            ("ZORDER", []) => self.z_order(object, 0),
+            ("ZORDER", [order]) if matches!(form_integer(order), Some(0 | 1)) => {
+                self.z_order(object, form_integer(order).expect("validated order"));
+            }
+            ("CLS", []) if object == FormObject::ROOT => {
+                for property in ["currentx", "currenty"] {
+                    self.object_mut(object).properties.remove(property);
                 }
+            }
+            // Rendering reads the live form state on each response.
+            ("DRAW", []) if object == FormObject::ROOT => {}
+            ("ADDPROPERTY", [FormValue::Character(property)]) => {
+                self.add_property(object, property, FormValue::Logical(false))?;
+            }
+            ("ADDPROPERTY", [FormValue::Character(property), value]) => {
+                self.add_property(object, property, value.clone())?
+            }
+            (
+                "ADDOBJECT" | "NEWOBJECT",
+                [FormValue::Character(name), FormValue::Character(class)],
+            ) => {
+                self.add_object(object, name, class, "")?;
+            }
+            (
+                "NEWOBJECT",
+                [
+                    FormValue::Character(name),
+                    FormValue::Character(class),
+                    FormValue::Character(library),
+                ],
+            ) => {
+                self.add_object(object, name, class, library)?;
+            }
+            ("REMOVEOBJECT", [FormValue::Character(name)]) => self.remove_object(object, name)?,
+            ("RESETTODEFAULT", [FormValue::Character(property)]) => {
+                self.reset_property(object, property)?
+            }
+            ("AUTOFIT", []) => self.autofit(object)?,
+            ("ACTIVATECELL", [row, column]) => self.activate_cell(object, row, column)?,
+            ("DOSCROLL", [direction]) => self.scroll(object, direction)?,
+            ("RELEASE", []) if object == FormObject::ROOT => self.release_requested = !self.closing,
+            (
+                "SETALL" | "SHOW" | "MOVE" | "ZORDER" | "ADDPROPERTY" | "ADDOBJECT" | "NEWOBJECT"
+                | "REMOVEOBJECT" | "RESETTODEFAULT" | "ACTIVATECELL" | "DOSCROLL",
+                _,
+            ) => {
+                return Err(format!("invalid arguments for {name}"));
             }
             _ => return Ok(false),
         }
@@ -1579,9 +2436,8 @@ impl FormHost for Session {
 fn binding_source(
     source: &str,
     initial_alias: Option<&str>,
-    tables: &[(&String, Table<'_>)],
-    index: usize,
-    reads: &mut String,
+    id: usize,
+    find_field: impl FnOnce(&str, &str) -> Option<(String, String)>,
 ) -> Result<Option<Binding>, String> {
     if !forms::method_identifier(source) {
         return Ok(None);
@@ -1592,33 +2448,22 @@ fn binding_source(
     if field.contains('.') {
         return Ok(None);
     }
-    if let Some(alias) = qualifier.or(initial_alias)
-        && let Some((alias, table)) = tables
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(alias))
-        && let Some(field) = field_named(table, field)
-        && !qualifier.is_some_and(|qualifier| qualifier.eq_ignore_ascii_case("m"))
+    if !qualifier.is_some_and(|qualifier| qualifier.eq_ignore_ascii_case("m"))
+        && let Some(alias) = qualifier.or(initial_alias)
+        && let Some((alias, field)) = find_field(alias, field)
     {
+        return Ok(Some(Binding::Field { alias, field }));
+    }
+    if let Some(alias) = qualifier.filter(|alias| !alias.eq_ignore_ascii_case("m")) {
         return Ok(Some(Binding::Field {
-            alias: (*alias).clone(),
-            field: field.name.clone(),
+            alias: alias.into(),
+            field: field.into(),
         }));
     }
-    if qualifier.is_some_and(|qualifier| !qualifier.eq_ignore_ascii_case("m")) {
-        return Ok(None);
-    }
     let name = field.to_ascii_lowercase();
-    use std::fmt::Write as _;
-    writeln!(
-        reads,
-        "IF INLIST(TYPE('{name}'), 'C', 'N', 'L', 'D', 'T', 'Y', 'X')
-THIS.{MEMORY_PROPERTY}{index} = m.{name}
-ENDIF"
-    )
-    .expect("writing to String");
     let write = FormMethod::compile(format!(
         "IF INLIST(TYPE('{name}'), 'C', 'N', 'L', 'D', 'T', 'Y', 'X')
-m.{name} = THIS.{MEMORY_PROPERTY}{index}
+m.{name} = THIS.{MEMORY_PROPERTY}{id}
 ENDIF"
     ))
     .map_err(|error| runtime_diagnostic(&error))?;
@@ -1626,6 +2471,30 @@ ENDIF"
         name,
         write: Rc::new(write),
     }))
+}
+
+fn memory_reads(bindings: &BTreeMap<usize, Binding>) -> Result<Option<Rc<FormMethod>>, String> {
+    use std::fmt::Write as _;
+    let mut reads = String::new();
+    for (id, binding) in bindings {
+        let Binding::Memory { name, .. } = binding else {
+            continue;
+        };
+        writeln!(
+            reads,
+            "IF INLIST(TYPE('{name}'), 'C', 'N', 'L', 'D', 'T', 'Y', 'X')
+THIS.{MEMORY_PROPERTY}{id} = m.{name}
+ENDIF"
+        )
+        .expect("writing to String");
+    }
+    if reads.is_empty() {
+        return Ok(None);
+    }
+    FormMethod::compile(reads)
+        .map(Rc::new)
+        .map(Some)
+        .map_err(|error| error.to_string())
 }
 
 fn memory_index(name: &str) -> Option<usize> {
@@ -1736,6 +2605,36 @@ fn is_list(object: &Object) -> bool {
         .any(|class| object.base_class.eq_ignore_ascii_case(class))
 }
 
+fn stored_property_value(name: &str, raw: &str) -> FormValue {
+    if name.ends_with("color")
+        && let Some(rgb) = rgb_value(raw)
+    {
+        FormValue::Number(rgb)
+    } else {
+        property_value(raw)
+    }
+}
+
+fn rgb_value(raw: &str) -> Option<f64> {
+    let raw = if raw
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("rgb("))
+    {
+        raw[4..].strip_suffix(')')?
+    } else {
+        raw
+    };
+    let (red, remaining) = raw.split_once(',')?;
+    let (green, blue) = remaining.split_once(',')?;
+    let bytes = [
+        red.trim().parse().ok()?,
+        green.trim().parse().ok()?,
+        blue.trim().parse().ok()?,
+        0,
+    ];
+    Some(f64::from(u32::from_le_bytes(bytes)))
+}
+
 fn property_value(raw: &str) -> FormValue {
     match raw.to_ascii_uppercase().as_str() {
         ".T." => FormValue::Logical(true),
@@ -1827,6 +2726,7 @@ mod tests {
                 bindings: Vec::new(),
                 initial_alias: None,
                 initializers: Vec::new(),
+                classes: DynamicClasses::default(),
             },
             Rc::new(RefCell::new(FormExecution::default())),
         )
@@ -1892,10 +2792,248 @@ mod tests {
                 bindings,
                 initial_alias: Some(initial_alias.into()),
                 initializers: Vec::new(),
+                classes: DynamicClasses::default(),
             },
             Rc::new(RefCell::new(FormExecution::default())),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn set_all_walks_descendants_and_matches_base_and_custom_class_names() {
+        let form = object(
+            "Demo",
+            "form",
+            "",
+            &[(
+                "Init",
+                "THISFORM.SetAll('FontName', 'Tahoma')\nTHISFORM.Box.SetAll('Enabled', .F., 'cOmMaNdBuTtOn')\nTHISFORM.SetAll('Caption', 'Apply', 'SaveButton')\nTHISFORM.SetAll('MissingProperty', 10, '')",
+            )],
+        );
+        let mut save = object("Box.Tabs.Page.Save", "commandbutton", "Box.Tabs.Page", &[]);
+        save.class = "SaveButton".into();
+        let controls = vec![
+            object("Box", "container", "Demo", &[]),
+            object("Box.Tabs", "pageframe", "Box", &[]),
+            object("Box.Tabs.Page", "page", "Box.Tabs", &[]),
+            save,
+            object("Box.Clock", "timer", "Box", &[]),
+            object("Outside", "commandbutton", "Demo", &[]),
+        ];
+        let session = open(form, controls);
+        let control = |name| session.receiver(Some(session.index(name).unwrap()));
+        for name in ["Box.Tabs.Page", "Box.Tabs.Page.Save", "Outside"] {
+            assert!(
+                matches!(session.property(control(name), "FONTNAME").unwrap(),
+                FormValue::Character(value) if &*value == "Tahoma")
+            );
+        }
+        assert!(session.property(control("Box.Clock"), "FontName").is_err());
+        assert!(matches!(
+            session
+                .property(control("Box.Tabs.Page.Save"), "Enabled")
+                .unwrap(),
+            FormValue::Logical(false)
+        ));
+        assert!(matches!(
+            session.property(control("Outside"), "Enabled").unwrap(),
+            FormValue::Logical(true)
+        ));
+        assert!(
+            matches!(session.property(control("Box.Tabs.Page.Save"), "Caption").unwrap(),
+            FormValue::Character(value) if &*value == "Apply")
+        );
+        assert!(
+            session
+                .property(FormObject::ROOT, "MissingProperty")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn stored_methods_can_add_properties_refresh_and_modify_child_controls() {
+        let form = properties(
+            object(
+                "Demo",
+                "form",
+                "",
+                &[(
+                    "Init",
+                    "THISFORM.AddProperty('lSetFfcPath')\n? THISFORM.lsetffcpath\nTHISFORM.LSETFFCPATH = .T.\nTHISFORM.AddProperty('cSaveSetPath', 'first')\nTHISFORM.AddProperty('csavesetpath', 'second')\nTHISFORM.Other = 12\nTHISFORM.AddObject('Panel', 'Container')\nTHISFORM.Panel.Move(20, 30, 120, 40)\nTHISFORM.Panel.Show()\nTHISFORM.Panel.AddObject('Text', 'TextBox')\nTHISFORM.Panel.Text.Move(5, 6)\nTHISFORM.Panel.Text.Show()\n? THISFORM.Panel.Text.Visible, THISFORM.Panel.Text.Left, THISFORM.Panel.Text.Top\nTHISFORM.Panel.Text.Hide()\n? THISFORM.Panel.Text.Visible, THISFORM.Panel.ControlCount, THISFORM.Other\nTHISFORM.Panel.RemoveObject('Text')\n? THISFORM.Panel.ControlCount, THISFORM.csavesetpath, THISFORM.lSetFfcPath\nGO BOTTOM\nTHISFORM.Refresh()\n? ALLTRIM(THISFORM.Customer.Value)",
+                )],
+            ),
+            &[("other", "11")],
+        );
+        let controls = vec![properties(
+            object("Customer", "textbox", "Demo", &[]),
+            &[("controlsource", "customers.name")],
+        )];
+        let session = bound_session(
+            form,
+            controls,
+            vec![customer_cursor("customers", &["Ada", "Grace"])],
+            "customers",
+        );
+        assert_eq!(
+            session.output(),
+            "\r\n.F.\r\n.T. 5 6\r\n.F. 1 12\r\n0 second .T.\r\nGrace"
+        );
+        assert_eq!(geometry(&session.controls()[1]), (20, 30, 120, 40));
+        assert_eq!(session.controls().len(), 2);
+    }
+
+    #[test]
+    fn removing_or_reordering_children_preserves_live_handles_and_bindings() {
+        let form = object("Demo", "form", "", &[]);
+        let controls = vec![
+            object("First", "container", "Demo", &[]),
+            object("First.Child", "label", "First", &[]),
+            properties(
+                object("Bound", "textbox", "Demo", &[]),
+                &[("controlsource", "customers.name")],
+            ),
+        ];
+        let mut session = bound_session(
+            form,
+            controls,
+            vec![customer_cursor("customers", &["Ada", "Grace"])],
+            "customers",
+        );
+        let root = FormObject::ROOT;
+        let old = session.child(root, "First").unwrap();
+        let bound = session.child(root, "Bound").unwrap();
+        session.native_method(old, "ZOrder", &[]).unwrap();
+        assert_eq!(session.controls().last().unwrap().name, "First");
+        session
+            .native_method(
+                root,
+                "RemoveObject",
+                &[FormValue::Character("FIRST".into())],
+            )
+            .unwrap();
+        session
+            .native_method(
+                root,
+                "AddObject",
+                &[
+                    FormValue::Character("First".into()),
+                    FormValue::Character("container".into()),
+                ],
+            )
+            .unwrap();
+        assert_ne!(session.child(root, "First"), Some(old));
+        assert!(session.property(old, "Visible").is_err());
+        assert!(session.child(old, "Child").is_none());
+        session
+            .data
+            .move_binding("customers", RecordMove::Next)
+            .unwrap();
+        session.native_method(root, "Refresh", &[]).unwrap();
+        assert!(
+            matches!(session.property(bound, "Value").unwrap(), FormValue::Character(value) if value.trim_end() == "Grace")
+        );
+    }
+
+    #[test]
+    fn standard_properties_and_grid_methods_update_live_state() {
+        let form = properties(
+            object("Demo", "form", "", &[]),
+            &[("backcolor", "17,34,51")],
+        );
+        let grid = properties(
+            object("Customers", "grid", "Demo", &[]),
+            &[("recordsource", "customers")],
+        );
+        let column = properties(
+            object("Customers.Name", "column", "Customers", &[]),
+            &[("controlsource", "customers.name")],
+        );
+        let mut session = bound_session(
+            form,
+            vec![grid, column],
+            vec![customer_cursor("customers", &["Ada", "Grace"])],
+            "customers",
+        );
+        let root = FormObject::ROOT;
+        let grid = session.child(root, "Customers").unwrap();
+        let column = session.child(grid, "Name").unwrap();
+        assert!(
+            matches!(session.property(root, "BackColor").unwrap(), FormValue::Number(color) if color == f64::from(0x33_2211))
+        );
+        session
+            .set_property(root, "FORECOLOR", FormValue::Number(f64::from(0x56_3412)))
+            .unwrap();
+        assert_eq!(session.form().properties["forecolor"], "18,52,86");
+        session
+            .set_property(root, "LockScreen", FormValue::Logical(true))
+            .unwrap();
+        session
+            .native_method(
+                root,
+                "ResetToDefault",
+                &[FormValue::Character("lockscreen".into())],
+            )
+            .unwrap();
+        assert!(matches!(
+            session.property(root, "LockScreen").unwrap(),
+            FormValue::Logical(false)
+        ));
+        session
+            .set_property(root, "CurrentX", FormValue::Number(12.0))
+            .unwrap();
+        session.native_method(root, "Cls", &[]).unwrap();
+        session.native_method(root, "Draw", &[]).unwrap();
+        assert!(matches!(
+            session.property(root, "CurrentX").unwrap(),
+            FormValue::Number(0.0)
+        ));
+        session.native_method(grid, "AutoFit", &[]).unwrap();
+        assert!(matches!(
+            session.property(column, "Width").unwrap(),
+            FormValue::Number(56.0)
+        ));
+        session
+            .native_method(
+                grid,
+                "ActivateCell",
+                &[FormValue::Number(2.0), FormValue::Number(1.0)],
+            )
+            .unwrap();
+        assert_eq!(session.child(root, "ActiveControl"), Some(grid));
+        assert!(matches!(
+            session.property(grid, "ActiveRow").unwrap(),
+            FormValue::Number(2.0)
+        ));
+        session
+            .native_method(grid, "DoScroll", &[FormValue::Number(1.0)])
+            .unwrap();
+        assert_eq!(session.grids()["Customers"].rows, [vec!["Grace"]]);
+        assert_eq!(session.record(), Some((1, 2)));
+        session.native_method(grid, "Requery", &[]).unwrap();
+    }
+
+    #[test]
+    fn failed_action_rolls_back_object_tree_and_dynamic_properties() {
+        let form = object("Demo", "form", "", &[]);
+        let controls = vec![
+            object("Original", "label", "Demo", &[]),
+            object(
+                "Fail",
+                "commandbutton",
+                "Demo",
+                &[(
+                    "Click",
+                    "THISFORM.AddProperty('Added')\nTHISFORM.RemoveObject('Original')\nTHISFORM.AddObject('New', 'Label')\nERROR 12",
+                )],
+            ),
+        ];
+        let mut session = open(form, controls);
+        let root = FormObject::ROOT;
+        let original = session.child(root, "Original").unwrap();
+        assert!(session.apply(&Action::Click("Fail".into())).is_err());
+        assert_eq!(session.child(root, "Original"), Some(original));
+        assert!(session.child(root, "New").is_none());
+        assert!(session.property(root, "Added").is_err());
     }
 
     #[test]
@@ -1982,6 +3120,7 @@ mod tests {
                 ],
                 initial_alias: Some("one".into()),
                 initializers: Vec::new(),
+                classes: DynamicClasses::default(),
             },
             execution,
         );

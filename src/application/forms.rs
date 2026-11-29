@@ -43,6 +43,7 @@ pub(crate) struct LoadedForm {
     pub bindings: Vec<LoadedBinding>,
     pub initial_alias: Option<String>,
     pub initializers: Vec<String>,
+    pub classes: DynamicClasses,
 }
 
 pub(crate) struct LoadedBinding {
@@ -65,15 +66,16 @@ impl LoadedBinding {
 pub(crate) fn load(input: FormSource, live: bool) -> Result<LoadedForm, Box<dyn Error>> {
     let root = input.project_root.as_deref();
     let form_file = input.path.canonicalize()?;
-    let mut libraries = Libraries {
-        root,
-        entries: Vec::new(),
-    };
+    let mut entries = Vec::new();
     for path in &input.libraries {
         let path = scoped_path(&path.canonicalize()?, root)?;
         let definitions = load_pair(&path, "vcx", "vct", live, root)?;
-        libraries.entries.push((path, definitions));
+        entries.push((path, definitions));
     }
+    let libraries = Libraries {
+        root,
+        entries: &entries,
+    };
     let mut objects = load_pair(&input.path, "scx", "sct", live, root)?;
     let (index, formset) = primary_form(objects.iter())?;
     let mut formset = formset.map(|index| objects[index].clone());
@@ -113,10 +115,20 @@ pub(crate) fn load(input: FormSource, live: bool) -> Result<LoadedForm, Box<dyn 
         libraries: &libraries,
         controls: Vec::new(),
     };
+    let environment_roots: HashSet<_> = objects
+        .iter()
+        .filter(|object| standalone_environment(object))
+        .map(|object| object.name.to_ascii_lowercase())
+        .collect();
     for mut object in objects
         .into_iter()
-        .filter(|object| visual_class(&object.base_class))
+        .filter(|object| runtime_class(&object.base_class))
     {
+        if standalone_environment(&object) {
+            object.parent.clone_from(&form_path);
+        } else if under_environment(&object, &environment_roots) {
+            object.parent = format!("{form_path}.{}", object.parent);
+        }
         if !form.parent.is_empty() {
             let lower = object.parent.to_ascii_lowercase();
             let name = form.name.to_ascii_lowercase();
@@ -143,6 +155,11 @@ pub(crate) fn load(input: FormSource, live: bool) -> Result<LoadedForm, Box<dyn 
         bindings,
         initial_alias,
         initializers: input.initializers,
+        classes: DynamicClasses {
+            root: workspace.map(Path::to_owned),
+            form_file,
+            entries,
+        },
     })
 }
 
@@ -281,7 +298,176 @@ type ClassLayer<'a> = (&'a Path, &'a Object);
 
 struct Libraries<'a> {
     root: Option<&'a Path>,
+    entries: &'a [(PathBuf, Vec<Object>)],
+}
+
+#[derive(Default)]
+pub(crate) struct DynamicClasses {
+    form_file: PathBuf,
+    root: Option<PathBuf>,
     entries: Vec<(PathBuf, Vec<Object>)>,
+}
+
+impl DynamicClasses {
+    pub(crate) fn instantiate(
+        &mut self,
+        parent: &Object,
+        name: &str,
+        class: &str,
+        library: &str,
+    ) -> Result<Vec<Object>, String> {
+        let native = library.is_empty() && runtime_class(class);
+        let (base_class, owner) = if native {
+            (class, self.form_file.as_path())
+        } else {
+            let explicit = if library.is_empty() {
+                None
+            } else {
+                let path = self.resolve_library(library)?;
+                self.load_library(&path)?;
+                Some(path)
+            };
+            let mut matches = self
+                .entries
+                .iter()
+                .filter(|(path, _)| explicit.as_ref().is_none_or(|wanted| path == wanted))
+                .flat_map(|(path, objects)| {
+                    top_level_classes(objects)
+                        .filter(move |object| object.name.eq_ignore_ascii_case(class))
+                        .map(move |object| (path, object))
+                });
+            let (path, definition) = matches
+                .next()
+                .ok_or_else(|| format!("unknown control class {class}"))?;
+            if matches.next().is_some() {
+                return Err(format!("ambiguous control class {class}"));
+            }
+            if !runtime_class(&definition.base_class) {
+                return Err(format!(
+                    "unsupported control base class {}",
+                    definition.base_class
+                ));
+            }
+            (definition.base_class.as_str(), path.as_path())
+        };
+        let libraries = Libraries {
+            root: self.root.as_deref(),
+            entries: &self.entries,
+        };
+        let mut object = Object {
+            class: class.into(),
+            class_location: String::new(),
+            base_class: base_class.into(),
+            name: name.into(),
+            parent: parent.name.clone(),
+            properties: Default::default(),
+            methods: String::new(),
+            inherited_methods: Vec::new(),
+        };
+        let layers = if native {
+            Vec::new()
+        } else {
+            libraries.inherit_from(&mut object, owner, true)?
+        };
+        if !native {
+            object.class_location = owner
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+        }
+        if visual_class(base_class) || ole_control(&object) {
+            object.properties.insert("visible".into(), ".F.".into());
+        }
+        let path = object_path(&object);
+        if !parent.base_class.eq_ignore_ascii_case("form") {
+            place_child(parent, &mut object)?;
+        }
+        let mut tree = ControlTree {
+            by_parent: HashMap::new(),
+            libraries: &libraries,
+            controls: vec![object.clone()],
+        };
+        tree.add_class_children(&path, layers);
+        tree.add_native_children(&path, &object, owner);
+        tree.collect(&path, &object.name, Some(&object), 0)?;
+        Ok(tree.controls)
+    }
+
+    fn resolve_library(&self, location: &str) -> Result<PathBuf, String> {
+        if let Some(path) = self
+            .root
+            .as_deref()
+            .and_then(|root| direct_library(root, &self.form_file, location))
+        {
+            return Ok(path);
+        }
+        let key = library_key(location);
+        let mut matches = self.entries.iter().filter(|(path, _)| {
+            path.file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(|name| name.eq_ignore_ascii_case(&key))
+        });
+        let (path, _) = matches
+            .next()
+            .ok_or_else(|| format!("class library {key} was not found"))?;
+        if matches.next().is_some() {
+            return Err(format!("ambiguous class library {key}"));
+        }
+        Ok(path.clone())
+    }
+
+    fn load_library(&mut self, path: &Path) -> Result<(), String> {
+        if self.entries.iter().any(|(loaded, _)| loaded == path) {
+            return Ok(());
+        }
+        let root = self
+            .root
+            .as_deref()
+            .ok_or("class library has no project scope")?;
+        let definitions =
+            load_pair(path, "vcx", "vct", true, Some(root)).map_err(|error| error.to_string())?;
+        let known: Vec<_> = self
+            .entries
+            .iter()
+            .map(|(path, _)| path.as_path())
+            .collect();
+        let mut discovery = LibraryDiscovery {
+            root,
+            members: &known,
+            workspace: None,
+            libraries: known
+                .iter()
+                .map(|path| path.to_path_buf())
+                .chain([path.to_owned()])
+                .collect(),
+            references: HashSet::new(),
+        };
+        if discovery.libraries.len() > MAX_LIBRARY_COUNT {
+            return Err("Form class library limit exceeded.".into());
+        }
+        discovery
+            .collect(
+                path,
+                &mut definitions
+                    .iter()
+                    .filter(|object| runtime_class(&object.base_class)),
+            )
+            .map_err(|error| error.to_string())?;
+        let dependencies = discovery
+            .libraries
+            .into_iter()
+            .skip(known.len() + 1)
+            .map(|path| {
+                let definitions = load_pair(&path, "vcx", "vct", true, Some(root))
+                    .map_err(|error| error.to_string())?;
+                Ok::<_, String>((path, definitions))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        self.entries.push((path.to_owned(), definitions));
+        self.entries.extend(dependencies);
+        Ok(())
+    }
 }
 
 struct ControlTree<'a> {
@@ -395,7 +581,7 @@ impl<'a> ControlTree<'a> {
                 .expect("class definition belongs to a loaded library");
             for object in objects
                 .iter()
-                .filter(|object| visual_class(&object.base_class))
+                .filter(|object| runtime_class(&object.base_class))
             {
                 let Some(suffix) = child_suffix(&object.parent, &definition.name) else {
                     continue;
@@ -408,12 +594,7 @@ impl<'a> ControlTree<'a> {
                     .iter_mut()
                     .find(|(child, _)| child.name.eq_ignore_ascii_case(&object.name))
                 {
-                    for (name, value) in &object.properties {
-                        child
-                            .properties
-                            .entry(name.clone())
-                            .or_insert_with(|| value.clone());
-                    }
+                    child.inherit_properties(object);
                     if !object.methods.is_empty() {
                         child.inherited_methods.push(object.methods.clone());
                     }
@@ -546,8 +727,7 @@ impl Libraries<'_> {
         let mut best = None;
         let mut ambiguous = false;
         for (path, definitions) in libraries {
-            for definition in definitions
-                .iter()
+            for definition in top_level_classes(definitions)
                 .filter(|definition| class_matches(definition, object))
             {
                 let score = location_suffix(path, location);
@@ -569,8 +749,20 @@ impl Libraries<'_> {
     }
 
     fn inherit(&self, object: &mut Object, owner: &Path) -> Result<Vec<ClassLayer<'_>>, String> {
+        match self.inherit_from(object, owner, false) {
+            Err(_) if ole_control(object) => Ok(Vec::new()),
+            result => result,
+        }
+    }
+
+    fn inherit_from(
+        &self,
+        object: &mut Object,
+        owner: &Path,
+        from_library: bool,
+    ) -> Result<Vec<ClassLayer<'_>>, String> {
         let mut layers = Vec::new();
-        if !native_class(object) {
+        if from_library || !native_class(object) {
             let mut layer = self.definition(object, owner)?;
             loop {
                 if layers.len() == MAX_CLASS_DEPTH {
@@ -587,49 +779,62 @@ impl Libraries<'_> {
             if !definition.methods.is_empty() {
                 object.inherited_methods.push(definition.methods.clone());
             }
-            for (name, value) in &definition.properties {
-                object
-                    .properties
-                    .entry(name.clone())
-                    .or_insert_with(|| value.clone());
-            }
+            object.inherit_properties(definition);
+        }
+        if let Some((_, definition)) = layers.first() {
+            object
+                .properties
+                .entry("parentclass".into())
+                .or_insert_with(|| definition.class.clone());
         }
         Ok(layers)
     }
 }
 
 fn native_class(object: &Object) -> bool {
-    object.class_location.is_empty() && object.class.eq_ignore_ascii_case(&object.base_class)
+    (object.class_location.is_empty() && object.class.eq_ignore_ascii_case(&object.base_class))
+        || ole_control(object) && !has_extension(Path::new(&object.class_location), "vcx")
+}
+
+fn ole_control(object: &Object) -> bool {
+    ["olecontrol", "oleboundcontrol"]
+        .iter()
+        .any(|class| object.base_class.eq_ignore_ascii_case(class))
+}
+
+fn top_level_classes(objects: &[Object]) -> impl Iterator<Item = &Object> {
+    objects.iter().filter(|object| object.parent.is_empty())
 }
 
 fn class_matches(definition: &Object, object: &Object) -> bool {
-    definition.parent.is_empty()
-        && definition.name.eq_ignore_ascii_case(&object.class)
+    definition.name.eq_ignore_ascii_case(&object.class)
         && definition
             .base_class
             .eq_ignore_ascii_case(&object.base_class)
 }
 
 fn place_child(container: &Object, child: &mut Object) -> Result<(), String> {
-    for key in ["left", "top"] {
-        let read = |object: &Object| {
-            object
-                .properties
-                .get(key)
-                .map_or("0", String::as_str)
-                .parse::<f64>()
-                .ok()
-                .filter(|value| {
-                    value.fract() == 0.0
-                        && (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(value)
-                })
-                .map(|value| value as i32)
-                .ok_or_else(|| format!("unsupported {key} coordinate for {}", object.name))
-        };
-        let position = read(container)?
-            .checked_add(read(child)?)
-            .ok_or("control coordinate overflow")?;
-        child.properties.insert(key.into(), position.to_string());
+    if visual_class(&child.base_class) || ole_control(child) {
+        for key in ["left", "top"] {
+            let read = |object: &Object| {
+                object
+                    .properties
+                    .get(key)
+                    .map_or("0", String::as_str)
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|value| {
+                        value.fract() == 0.0
+                            && (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(value)
+                    })
+                    .map(|value| value as i32)
+                    .ok_or_else(|| format!("unsupported {key} coordinate for {}", object.name))
+            };
+            let position = read(container)?
+                .checked_add(read(child)?)
+                .ok_or("control coordinate overflow")?;
+            child.properties.insert(key.into(), position.to_string());
+        }
     }
     child.name = format!("{}.{}", container.name, child.name);
     child.parent = container.name.clone();
@@ -643,6 +848,34 @@ pub(crate) fn visual_class(class: &str) -> bool {
     })
 }
 
+fn standalone_environment(object: &Object) -> bool {
+    object.parent.is_empty() && object.base_class.eq_ignore_ascii_case("dataenvironment")
+}
+
+fn under_environment(object: &Object, environments: &HashSet<String>) -> bool {
+    (object.base_class.eq_ignore_ascii_case("cursor")
+        || object.base_class.eq_ignore_ascii_case("relation"))
+        && object
+            .parent
+            .split('.')
+            .next()
+            .is_some_and(|parent| environments.contains(&parent.to_ascii_lowercase()))
+}
+
+fn runtime_class(class: &str) -> bool {
+    visual_class(class)
+        || [
+            "custom",
+            "olecontrol",
+            "oleboundcontrol",
+            "dataenvironment",
+            "cursor",
+            "relation",
+        ]
+        .iter()
+        .any(|name| class.eq_ignore_ascii_case(name))
+}
+
 pub(crate) fn project_source(
     root: &Path,
     path: &Path,
@@ -653,12 +886,19 @@ pub(crate) fn project_source(
     let (index, formset) = primary_form(objects.iter())?;
     let form = &objects[index];
     let path_prefix = object_path(form);
+    let environments = objects
+        .iter()
+        .filter(|object| standalone_environment(object))
+        .map(|object| object.name.to_ascii_lowercase())
+        .collect();
     let mut reachable = objects.iter().enumerate().filter_map(|(row, object)| {
         (row == index
             || Some(row) == formset
-            || visual_class(&object.base_class)
+            || runtime_class(&object.base_class)
                 && (child_suffix(&object.parent, &path_prefix).is_some()
-                    || child_suffix(&object.parent, &form.name).is_some()))
+                    || child_suffix(&object.parent, &form.name).is_some()
+                    || standalone_environment(object)
+                    || under_environment(object, &environments)))
         .then_some(object)
     });
     let mut discovery = LibraryDiscovery {
@@ -692,7 +932,9 @@ impl LibraryDiscovery<'_> {
         owner: &Path,
         objects: &mut dyn Iterator<Item = &Object>,
     ) -> Result<(), Box<dyn Error>> {
-        for object in objects.filter(|object| !object.class_location.is_empty()) {
+        for object in
+            objects.filter(|object| !object.class_location.is_empty() && !native_class(object))
+        {
             let location = &object.class_location;
             let key = (
                 owner.to_owned(),
@@ -747,10 +989,12 @@ impl LibraryDiscovery<'_> {
                 }
                 candidates
             };
-            let library = candidates
-                .into_iter()
-                .next()
-                .ok_or_else(|| format!("Missing class library {name}."))?;
+            let Some(library) = candidates.into_iter().next() else {
+                if ole_control(object) {
+                    continue;
+                }
+                return Err(format!("Missing class library {name}.").into());
+            };
             if self.libraries.contains(&library) {
                 continue;
             }
@@ -762,7 +1006,7 @@ impl LibraryDiscovery<'_> {
             self.collect(
                 &library,
                 &mut definitions.iter().filter(|object| {
-                    visual_class(&object.base_class)
+                    runtime_class(&object.base_class)
                         || object.base_class.eq_ignore_ascii_case("form")
                 }),
             )?;
@@ -773,9 +1017,7 @@ impl LibraryDiscovery<'_> {
 
 fn library_has_class(root: &Path, path: &Path, object: &Object) -> bool {
     load_pair(path, "vcx", "vct", false, Some(root)).is_ok_and(|definitions| {
-        definitions
-            .iter()
-            .any(|definition| class_matches(definition, object))
+        top_level_classes(&definitions).any(|definition| class_matches(definition, object))
     })
 }
 
@@ -1036,7 +1278,7 @@ mod tests {
             path
         }
 
-        fn objects(&self, relative: &str, rows: &[[&str; 7]]) -> PathBuf {
+        fn objects<const N: usize>(&self, relative: &str, rows: &[[&str; N]]) -> PathBuf {
             let fields = [
                 ("PLATFORM", b'C', 8, 0),
                 ("CLASS", b'M', 4, 0),
@@ -1046,6 +1288,7 @@ mod tests {
                 ("PARENT", b'M', 4, 0),
                 ("PROPERTIES", b'M', 4, 0),
                 ("METHODS", b'M', 4, 0),
+                ("RESERVED3", b'M', 4, 0),
             ];
             let (bytes, memo) = dbf::create(&fields).unwrap();
             let mut editor = dbf::Editor::new(bytes).unwrap();
@@ -1281,6 +1524,143 @@ mod tests {
         assert_eq!(source.libraries, [expected]);
         let prepared = load(source, false).unwrap();
         assert_eq!(prepared.controls[0].properties["caption"], "'Run from FFC'");
+    }
+
+    #[test]
+    fn loads_reserved3_inheritance_and_ignores_nested_vcx_name_collisions() {
+        let workspace = Workspace::new();
+        workspace.objects(
+            "classes.vcx",
+            &[
+                ["container", "", "container", "Unrelated", "", "", "", ""],
+                [
+                    "custom",
+                    "",
+                    "custom",
+                    "Stopwatch",
+                    "Unrelated",
+                    "cWrong = 'nested'",
+                    "",
+                    "cWrong",
+                ],
+                [
+                    "custom",
+                    "",
+                    "custom",
+                    "Stopwatch",
+                    "",
+                    "cSaveSetPath = 'class path'",
+                    "",
+                    "cSaveSetPath description\rlSetFfcPath description",
+                ],
+                [
+                    "Stopwatch",
+                    "",
+                    "custom",
+                    "SpecialWatch",
+                    "",
+                    "lSetFfcPath = .T.",
+                    "",
+                    "lDerived description",
+                ],
+            ],
+        );
+        let path = workspace.objects("demo.scx", &[
+            ["form", "", "form", "Demo", "", "", "PROCEDURE Init\n? THISFORM.Watch.CSAVESETPATH, THISFORM.Watch.lSetFfcPath, THISFORM.Watch.lDerived\nTHISFORM.Watch.cSaveSetPath = 'new path'\nTHISFORM.Watch.lSetFfcPath = .F.\nENDPROC", ""],
+            ["SpecialWatch", "classes.vcx", "custom", "Watch", "Demo", "", "", ""],
+        ]);
+        let prepared = load(
+            project_source(&workspace.0, &path, true, &[]).unwrap(),
+            true,
+        )
+        .unwrap();
+        let object = &prepared.controls[0];
+        assert_eq!(
+            object.custom_properties().collect::<Vec<_>>(),
+            ["csavesetpath", "lderived", "lsetffcpath"]
+        );
+        assert!(!object.properties.contains_key("cwrong"));
+
+        let session = crate::form_engine::runtime::Session::open(
+            prepared,
+            std::rc::Rc::new(std::cell::RefCell::new(Default::default())),
+        )
+        .unwrap();
+        assert_eq!(session.output(), "\r\nclass path .T. .F.");
+        assert_eq!(
+            session.controls()[0].properties["csavesetpath"],
+            "\"new path\""
+        );
+        assert_eq!(session.controls()[0].properties["lsetffcpath"], ".F.");
+    }
+
+    #[test]
+    fn preserves_nonvisual_and_ole_rows_and_loads_newobject_libraries() {
+        let workspace = Workspace::new();
+        workspace.objects(
+            "controls.vcx",
+            &[
+                [
+                    "container",
+                    "",
+                    "container",
+                    "Widget",
+                    "",
+                    "Height = 123",
+                    "",
+                    "lReady",
+                ],
+                [
+                    "timer",
+                    "",
+                    "timer",
+                    "Clock",
+                    "Widget",
+                    "Interval = 100",
+                    "",
+                    "",
+                ],
+            ],
+        );
+        let path = workspace.objects("demo.scx", &[
+            ["custom", "", "custom", "Settings", "Demo", "", ""],
+            ["foreign.ole", "", "olecontrol", "Player", "Demo", "", ""],
+            ["oleboundcontrol", "", "oleboundcontrol", "Bound", "Demo", "", ""],
+            ["timer", "", "timer", "Clock", "Demo", "", ""],
+            ["cursor", "", "cursor", "Items", "DataEnvironment", "", ""],
+            ["dataenvironment", "", "dataenvironment", "DataEnvironment", "", "", ""],
+            ["relation", "", "relation", "ByKey", "DataEnvironment", "", ""],
+            ["form", "", "form", "Demo", "", "", "PROCEDURE Init\nTHISFORM.Clock.Interval = 500\nTHISFORM.NewObject('Panel', 'Widget', 'CONTROLS.VCX')\nTHISFORM.Panel.Show()\n? THISFORM.Panel.Height, THISFORM.Panel.Clock.Interval, THISFORM.Panel.lReady\nENDPROC"],
+        ]);
+        let source = project_source(&workspace.0, &path, true, &[]).unwrap();
+        assert!(source.libraries.is_empty());
+        let prepared = load(source, true).unwrap();
+        let session = crate::form_engine::runtime::Session::open(
+            prepared,
+            std::rc::Rc::new(std::cell::RefCell::new(Default::default())),
+        )
+        .unwrap();
+        assert_eq!(session.output(), "\r\n123 100 .F.");
+        assert_eq!(
+            session
+                .controls()
+                .iter()
+                .map(|control| control.name.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "Settings",
+                "Player",
+                "Bound",
+                "Clock",
+                "DataEnvironment",
+                "DataEnvironment.Items",
+                "DataEnvironment.ByKey",
+                "Panel",
+                "Panel.Clock"
+            ],
+        );
+        assert_eq!(session.controls()[3].properties["interval"], "500");
+        assert_eq!(session.controls()[7].properties["visible"], ".T.");
     }
 
     #[test]

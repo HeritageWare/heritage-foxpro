@@ -9,15 +9,15 @@ use super::super::{
 };
 use super::lexer::{Line, Token, lex};
 use super::{
-    AreaSelector, Argument, ArrayScope, Catch, Child, Class, Command, Expr, ExprKind,
-    FieldDefinition, ForLoop, Function, IndexTarget, Located, Mutation, NameSelection, Op, Program,
-    Property, Routine, SessionCommand, StandardCommand, StandardStatement, Statement, Target,
-    Transaction, Value,
+    AreaSelector, Argument, ArrayScope, Catch, Child, Class, Command, DirectoryAction, Expr,
+    ExprKind, FieldDefinition, ForLoop, Function, IndexTarget, Located, Mutation, NameSelection,
+    Op, Program, Property, Routine, SessionCommand, StandardCommand, StandardStatement, Statement,
+    Target, Transaction, UiAction, Value,
 };
 
 pub(in crate::runtime::prg) const MAX_NESTING: usize = 64;
 const MAX_PARAMETERS: usize = 26;
-const MAX_AREA_NUMBER: u16 = 32_767;
+pub(in crate::runtime::prg) const MAX_AREA_NUMBER: u16 = 32_767;
 
 pub(in crate::runtime::prg) fn parse(source: &str) -> Result<Program, Error> {
     parse_source(source, false, false)
@@ -104,6 +104,85 @@ fn command_head(source: &str) -> (&str, &str) {
         })
 }
 
+pub(super) fn ui_command(verb: &str, target: &str) -> Option<(UiAction, &'static str)> {
+    let target = match target {
+        "WINDOW" | "WIND" => "WINDOW",
+        "WINDOWS" => "WINDOWS",
+        "SCREEN" | "SCRE" => "SCREEN",
+        "MENU" => "MENU",
+        "MENUS" => "MENUS",
+        "POPUP" | "POPU" => "POPUP",
+        "POPUPS" => "POPUPS",
+        "PAD" => "PAD",
+        "BAR" => "BAR",
+        "SELECTION" | "SELE" => "SELECTION",
+        _ => return None,
+    };
+    let action = match (verb, target) {
+        ("ACTIVATE" | "ACTI", "WINDOW" | "SCREEN" | "MENU" | "POPUP")
+        | ("SHOW", "WINDOW" | "MENU" | "POPUP") => UiAction::Show,
+        ("DEACTIVATE" | "DEAC" | "HIDE", "WINDOW" | "MENU" | "POPUP") => UiAction::Hide,
+        ("DEFINE" | "DEFI", "WINDOW" | "MENU" | "POPUP" | "PAD" | "BAR") => UiAction::Define,
+        ("MODIFY" | "MODI" | "MOVE" | "ZOOM", "WINDOW") => UiAction::Manage,
+        ("ON", "SELECTION" | "PAD") => UiAction::Bind,
+        ("CLEA", "WINDOWS" | "MENUS" | "POPUPS") => return Some((UiAction::Manage, target)),
+        _ => return None,
+    };
+    Some((action, target))
+}
+
+pub(super) fn order_direction(tail: &str) -> Option<(&str, bool)> {
+    let (head, direction) = tail.trim_end().rsplit_once(char::is_whitespace)?;
+    let descending = match direction.to_ascii_uppercase().as_str() {
+        "ASCENDING" | "ASCE" | "ASCEND" => false,
+        "DESCENDING" | "DESC" | "DESCEND" => true,
+        _ => return None,
+    };
+    Some((head.trim_end(), descending))
+}
+
+pub(super) fn dll_declaration(tail: &str) -> bool {
+    let (_, rest) = command_head(tail);
+    let (name, rest) = command_head(rest);
+    identifier(name) && command_head(rest).0.eq_ignore_ascii_case("IN")
+}
+
+fn identifier(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    value.len() <= 128
+        && bytes
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn declared_name(tail: &str) -> Result<String, String> {
+    let (kind, rest) = command_head(tail);
+    let (name, rest) = command_head(rest);
+    let (clause, rest) = command_head(rest);
+    if !identifier(kind) || !identifier(name) || !clause.eq_ignore_ascii_case("IN") {
+        return Err("expected DECLARE type function IN library".into());
+    }
+    let (library, rest) = super::super::preprocessor::quoted(rest).map_or_else(
+        || command_head(rest),
+        |width| (&rest[..width], rest[width..].trim_start()),
+    );
+    if library.trim_matches(['"', '\'', '[', ']']).is_empty() {
+        return Err("expected a library name after DECLARE ... IN".into());
+    }
+    let (clause, rest) = command_head(rest);
+    let name = if clause.eq_ignore_ascii_case("AS") {
+        let name = command_head(rest).0;
+        if !identifier(name) {
+            return Err("expected a function alias after AS".into());
+        }
+        name
+    } else {
+        name
+    };
+    Ok(name.to_ascii_uppercase())
+}
+
 fn set_toggle(key: &str, value: &str) -> Result<StandardCommand, String> {
     let value = value.to_ascii_uppercase();
     if !matches!(value.as_str(), "ON" | "OFF") {
@@ -116,7 +195,54 @@ pub(in crate::runtime::prg) fn parse_standard_command(
     source: &str,
 ) -> Result<StandardCommand, String> {
     let (verb, tail) = command_head(source);
-    Ok(match verb.to_ascii_uppercase().as_str() {
+    let keyword = verb.to_ascii_uppercase();
+    let (target, operands) = command_head(tail);
+    if let Some((action, target)) = ui_command(&keyword, &target.to_ascii_uppercase()) {
+        if keyword == "CLEA" {
+            return Ok(StandardCommand::Session(SessionCommand::Clear(
+                target.into(),
+            )));
+        }
+        let name_limit = if matches!(action, UiAction::Show | UiAction::Hide) {
+            usize::MAX
+        } else {
+            1
+        };
+        let names = operands
+            .split(',')
+            .take(name_limit)
+            .map(|part| command_head(part).0.trim_matches(['"', '\'', '[', ']']))
+            .filter(|name| !name.is_empty())
+            .map(str::to_ascii_uppercase)
+            .collect();
+        return Ok(StandardCommand::Session(SessionCommand::Ui {
+            action,
+            target: target.into(),
+            names,
+        }));
+    }
+    Ok(match keyword.as_str() {
+        "CD" | "CHDIR" | "MD" | "MKDIR" | "RD" | "RMDIR" => {
+            if tail.is_empty() {
+                return Err("expected a directory".into());
+            }
+            let expression = if tail.starts_with(['(', '"', '\'', '[']) {
+                parse_expression(tail, &HashSet::from([String::new()]))
+                    .map_err(|error| error.message().to_owned())?
+            } else {
+                Expr {
+                    line: 1,
+                    kind: ExprKind::Literal(Value::Character(tail.into())),
+                }
+            };
+            let action = match keyword.as_str() {
+                "CD" | "CHDIR" => DirectoryAction::Change,
+                "MD" | "MKDIR" => DirectoryAction::Create,
+                _ => DirectoryAction::Remove,
+            };
+            StandardCommand::Directory(action, expression)
+        }
+        "DECLARE" => StandardCommand::DeclareDll(declared_name(tail)?),
         "SET" => {
             let (setting, operand) = command_head(tail);
             let setting = setting.to_ascii_uppercase();
@@ -134,9 +260,55 @@ pub(in crate::runtime::prg) fn parse_standard_command(
                     path: path.trim_matches(['"', '\'', '[', ']']).to_owned(),
                     additive: additive.is_some(),
                 }
+            } else if matches!(setting.as_str(), "MESSAGE" | "LIBRARY" | "FILTER") {
+                let (to, value) = command_head(operand);
+                if !to.eq_ignore_ascii_case("TO") {
+                    return Err(format!("expected SET {setting} TO"));
+                }
+                match setting.as_str() {
+                    "FILTER" => {
+                        if !value.is_empty() {
+                            parse_expression(value, &HashSet::from([String::new()]))
+                                .map_err(|error| error.message().to_owned())?;
+                        }
+                        StandardCommand::SetFilter((!value.is_empty()).then(|| value.to_owned()))
+                    }
+                    "LIBRARY" => {
+                        let (path, additive) = value
+                            .rsplit_once(char::is_whitespace)
+                            .filter(|(_, flag)| flag.eq_ignore_ascii_case("ADDITIVE"))
+                            .map_or((value, false), |(path, _)| (path.trim_end(), true));
+                        StandardCommand::SetExternalLibrary(
+                            path.trim_matches(['"', '\'', '[', ']']).to_owned(),
+                            additive,
+                        )
+                    }
+                    _ => StandardCommand::SetText(setting, value.to_owned()),
+                }
+            } else if setting == "COLOR" {
+                StandardCommand::SetText(setting, operand.to_owned())
+            } else if setting == "ORDER" {
+                let (command, descending) = order_direction(source).unwrap_or((source, false));
+                let lines = super::lexer::lex_command_operands(command)
+                    .map_err(|error| error.message().to_owned())?;
+                let [tokens] = lines.as_slice() else {
+                    return Err("expected one SET ORDER command".into());
+                };
+                let routines = HashSet::new();
+                let mut cursor = Cursor::new(tokens, &routines);
+                let Command::SetOrder(name) = cursor
+                    .setting()
+                    .map_err(|error| error.message().to_owned())?
+                else {
+                    return Err("expected SET ORDER TO".into());
+                };
+                cursor
+                    .finish()
+                    .map_err(|error| error.message().to_owned())?;
+                StandardCommand::SetOrder(name, descending)
             } else if matches!(
                 setting.as_str(),
-                "SYSMENU" | "STATUS" | "RESOURCE" | "NOTIFY"
+                "SYSMENU" | "STATUS" | "RESOURCE" | "NOTIFY" | "HEADINGS" | "CURSOR"
             ) {
                 let key = if setting == "STATUS" {
                     let (bar, value) = command_head(operand);
@@ -269,13 +441,18 @@ fn parse_source(source: &str, form_method: bool, database: bool) -> Result<Progr
     }
     for line in &lines {
         match line.as_slice() {
-            [token]
-                if matches!(&token.value, Token::Standard(source) if {
-                    let (head, tail) = command_head(source);
-                    head.eq_ignore_ascii_case("SET") && command_head(tail).0.eq_ignore_ascii_case("PROCEDURE")
-                }) =>
-            {
-                routine_names.insert(String::new());
+            [token] if let Token::Standard(source) = &token.value => {
+                let (verb, tail) = command_head(source);
+                if verb.eq_ignore_ascii_case("DECLARE")
+                    && let Ok(name) = declared_name(tail)
+                {
+                    routine_names.insert(name);
+                }
+                if verb.eq_ignore_ascii_case("SET")
+                    && command_head(tail).0.eq_ignore_ascii_case("PROCEDURE")
+                {
+                    routine_names.insert(String::new());
+                }
             }
             [verb, kind, ..] if matches!((&verb.value, &kind.value), (Token::Word(verb), Token::Word(kind)) if verb == "DEFINE" && kind == "CLASS") => {
                 class = true
@@ -375,7 +552,7 @@ struct Parser<'a> {
 
 impl Parser<'_> {
     fn parameter_declaration(&mut self) -> Result<(Vec<String>, bool), Error> {
-        let local = self.at_word("LPARAMETERS");
+        let local = self.at_word("LPARAMETERS") || self.at_word("LPARAMETER");
         if !local && !self.at_word("PARAMETERS") && !self.at_word("PARAMETER") {
             return Ok((Vec::new(), true));
         }
@@ -489,7 +666,12 @@ impl Parser<'_> {
         } else {
             return Err(cursor.error("expected PROCEDURE or FUNCTION after routine body"));
         };
-        let name = cursor.variable(false)?;
+        let mut name = cursor.variable(false)?;
+        while class_method && matches!(cursor.peek(), Some(Token::Dot)) {
+            cursor.next += 1;
+            name.push('.');
+            name.push_str(&cursor.variable(false)?);
+        }
         let signature = matches!(cursor.peek(), Some(Token::LeftParen));
         let mut parameters = Vec::new();
         if signature {
@@ -502,7 +684,9 @@ impl Parser<'_> {
         cursor.finish()?;
         self.next += 1;
         if self.at_word("LPARAMETERS")
-            || class_method && (self.at_word("PARAMETERS") || self.at_word("PARAMETER"))
+            || self.at_word("LPARAMETER")
+            || self.at_word("PARAMETERS")
+            || self.at_word("PARAMETER")
         {
             if signature {
                 return Err(Error::new(
@@ -1130,7 +1314,14 @@ impl<'a> Cursor<'a> {
                 };
                 if !matches!(
                     target.as_str(),
-                    "ALL" | "MEMORY" | "WINDOWS" | "SCREEN" | "TYPEAHEAD" | "DLLS"
+                    "ALL"
+                        | "MEMORY"
+                        | "WINDOWS"
+                        | "SCREEN"
+                        | "TYPEAHEAD"
+                        | "DLLS"
+                        | "POPUPS"
+                        | "MENUS"
                 ) {
                     return Err(self.error("unsupported CLEAR target"));
                 }

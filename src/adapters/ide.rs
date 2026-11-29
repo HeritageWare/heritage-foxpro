@@ -559,12 +559,8 @@ impl Workspace {
 
     fn open_designer(&mut self, project: usize, asset: usize) -> Result<Reply, Box<dyn Error>> {
         self.load(project)?;
-        let member = self
-            .loaded
-            .as_ref()
-            .ok_or("No project open.")?
-            .1
-            .member(asset)?;
+        let loaded = &self.loaded.as_ref().ok_or("No project open.")?.1;
+        let member = loaded.member(asset)?;
         if member.view() != "form" {
             return Err("Select a form to modify.".into());
         }
@@ -573,10 +569,13 @@ impl Workspace {
             .checked_add(1)
             .ok_or("Designer ID limit reached.")?;
         let path = member.path(&self.root)?;
-        let designer = Designer::open(&self.root, path, self.next_designer)?;
-        let reply = Reply::new("application/json", describe_designer(&designer)?);
+        let designer = Designer::open(&self.root, path.clone(), self.next_designer)?;
+        let mut body = describe_designer(&designer)?;
+        let cursors = designer::describe_cursors(&self.root, &loaded.directory, &path)?;
+        body.pop();
+        write!(body, r#","cursors":{cursors}}}"#)?;
         self.designer = Some(designer);
-        Ok(reply)
+        Ok(Reply::new("application/json", body))
     }
 
     fn save_designer(&mut self, body: &str) -> Result<Reply, Box<dyn Error>> {
@@ -1448,15 +1447,24 @@ fn run_forms(
         modal: false,
     };
     match target {
-        FormRun::Direct(source) => form_web::FormGroup::new(0)?
-            .pump(
-                vec![source],
-                program::FormExecution::with_data_session(data),
-                control,
-                &mut |_| Err("This form has no project loader.".into()),
-                &mut |urls| publisher.forms_ready(urls, false),
-            )
-            .map(drop),
+        FormRun::Direct(source) => {
+            let execution = match source.project_root.as_deref() {
+                Some(root) => {
+                    let directory = source.path.parent().unwrap_or(root);
+                    program::FormExecution::with_workspace(data, root, directory)
+                }
+                None => program::FormExecution::with_data_session(data),
+            };
+            form_web::FormGroup::new(0)?
+                .pump(
+                    vec![source],
+                    execution,
+                    control,
+                    &mut |_| Err("This form has no project loader.".into()),
+                    &mut |urls| publisher.forms_ready(urls, false),
+                )
+                .map(drop)
+        }
         FormRun::Project {
             root,
             directory,
@@ -1818,20 +1826,112 @@ impl Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
+    use std::net::TcpStream;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let path =
+                std::env::temp_dir().join(format!("heritage-foxpro-{name}-{}", std::process::id()));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn designer_open_returns_data_environment_cursors_and_fields() {
+        let temp = TempDir::new("designer-cursors");
+        let root = temp.0.join("workspace");
+        fs::create_dir_all(root.join("forms")).unwrap();
+        fs::create_dir(root.join("Data")).unwrap();
+        let (table, _) = dbf::create(&[("ID", b'I', 4, 0), ("NAME", b'C', 20, 0)]).unwrap();
+        fs::write(root.join("Data/Clients.DBF"), &table).unwrap();
+        fs::write(root.join("Orders.dbf"), table).unwrap();
+        let (table, _) = dbf::create(&[("TOTAL", b'N', 10, 2)]).unwrap();
+        fs::write(root.join("Data/Orders.dbf"), &table).unwrap();
+        fs::write(temp.0.join("outside.dbf"), &table).unwrap();
+
+        let (scx, sct) = forms::starter().unwrap();
+        fs::write(root.join("forms/empty.scx"), &scx).unwrap();
+        fs::write(root.join("forms/empty.sct"), &sct).unwrap();
+        let (mut scx, mut sct, _) =
+            forms::append_object(scx, sct, "dataenvironment", "DataEnvironment", "", "").unwrap();
+        for (name, properties) in [
+            (
+                "ClientCursor",
+                "Alias = [Clients]\nCursorSource = '..\\data\\clients.dbf'",
+            ),
+            ("OrderCursor", "CursorSource = Orders"),
+            (
+                "ExternalCursor",
+                "Alias = External\nCursorSource = ../../outside.dbf",
+            ),
+        ] {
+            (scx, sct, _) =
+                forms::append_object(scx, sct, "Cursor", name, "DataEnvironment", properties)
+                    .unwrap();
+        }
+        fs::write(root.join("forms/bound.scx"), scx).unwrap();
+        fs::write(root.join("forms/bound.sct"), sct).unwrap();
+
+        let (mut pjx, mut pjt) = project::empty_project("demo.pjx", "").unwrap();
+        for name in ["forms/bound.scx", "forms/empty.scx"] {
+            (pjx, pjt) =
+                project::edit(&pjx, &pjt, project::Edit::Add { name, kind: b'K' }).unwrap();
+        }
+        fs::write(root.join("demo.pjx"), pjx).unwrap();
+        fs::write(root.join("demo.pjt"), pjt).unwrap();
+        let mut workspace = Workspace::open(Args {
+            root: Some(root),
+            open: None,
+            port: 0,
+        })
+        .unwrap();
+
+        let server = Server::http((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = server.server_addr().to_ip().unwrap();
+        let origin = format!("http://{address}");
+        let mut open = |body: &str| {
+            let timeout = Duration::from_secs(5);
+            let mut stream = TcpStream::connect_timeout(&address, timeout).unwrap();
+            stream.set_read_timeout(Some(timeout)).unwrap();
+            write!(
+                stream,
+                "POST /api/designer/open HTTP/1.1\r\nHost: {address}\r\nOrigin: {origin}\r\nContent-Type: text/plain\r\nX-HeritageWare-Event: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+            )
+            .unwrap();
+            let mut request = server.recv_timeout(timeout).unwrap().unwrap();
+            let reply = workspace.route(&mut request, &origin);
+            request.respond(reply.into_http()).unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            response
+        };
+        let bound = open("0:0");
+        assert!(bound.contains(r#"{"id":"1","name":"Form1","objects":["#));
+        assert!(bound.ends_with(concat!(
+            r#""cursors":[{"alias":"Clients","source":"..\\data\\clients.dbf","fields":["ID","NAME"]},"#,
+            r#"{"alias":"Orders","source":"Orders","fields":["TOTAL"]},"#,
+            r#"{"alias":"External","source":"../../outside.dbf","fields":[]}]}"#,
+        )), "{bound}");
+        let empty = open("0:1");
+        assert!(empty.ends_with(r#""cursors":[]}"#), "{empty}");
+    }
 
     #[test]
     fn windows_paths_rebase_and_stay_within_the_workspace() {
-        let root =
-            std::env::temp_dir().join(format!("heritage-foxpro-paths-{}", std::process::id()));
-        fs::create_dir(&root).unwrap();
-        struct RemoveOnDrop(PathBuf);
-        impl Drop for RemoveOnDrop {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-        let _cleanup = RemoveOnDrop(root.clone());
-        let root = root.canonicalize().unwrap();
+        let temp = TempDir::new("paths");
+        let root = temp.0.canonicalize().unwrap();
         let forms = root.join("Forms");
         let data = root.join("Data");
         fs::create_dir(&forms).unwrap();

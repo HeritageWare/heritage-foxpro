@@ -32,6 +32,41 @@ pub struct Object {
     pub inherited_methods: Vec<String>,
 }
 
+// Keep declarations separate from saved values, which may be inherited from a
+// different row. The prefix is outside the VFP property-name grammar.
+const INHERITED_PROPERTY_PREFIX: &str = "\0inherited.";
+const CUSTOM_PROPERTY_PREFIX: &str = "\0reserved3.";
+
+impl Object {
+    /// A class-level value shadowed by instance properties.
+    pub fn inherited_property(&self, name: &str) -> Option<&str> {
+        self.properties
+            .get(&format!("{INHERITED_PROPERTY_PREFIX}{name}"))
+            .map(String::as_str)
+    }
+
+    /// Merge one class layer, keeping values from the nearest layer.
+    pub fn inherit_properties(&mut self, definition: &Self) {
+        for (name, value) in &definition.properties {
+            self.properties
+                .entry(name.clone())
+                .or_insert_with(|| value.clone());
+            if !name.starts_with('\0') {
+                self.properties
+                    .entry(format!("{INHERITED_PROPERTY_PREFIX}{name}"))
+                    .or_insert_with(|| value.clone());
+            }
+        }
+    }
+
+    /// Names declared in the SCX or VCX Reserved3 memo.
+    pub fn custom_properties(&self) -> impl Iterator<Item = &str> {
+        self.properties
+            .range(CUSTOM_PROPERTY_PREFIX.to_owned()..)
+            .map_while(|(key, _)| key.strip_prefix(CUSTOM_PROPERTY_PREFIX))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     Table(dbf::Error),
@@ -104,13 +139,9 @@ pub fn indexed_objects(
     let name = field(&table, "OBJNAME", b'M')?;
     let parent = field(&table, "PARENT", b'M')?;
     let properties = field(&table, "PROPERTIES", b'M')?;
-    let methods = if include_methods
-        && table
-            .fields
-            .iter()
-            .any(|field| field.name.eq_ignore_ascii_case("METHODS"))
-    {
-        Some(field(&table, "METHODS", b'M')?)
+    let reserved = optional_field(&table, "RESERVED3", b'M')?;
+    let methods = if include_methods {
+        optional_field(&table, "METHODS", b'M')?
     } else {
         None
     };
@@ -141,6 +172,14 @@ pub fn indexed_objects(
             return Err(Error::LimitExceeded("object count"));
         }
 
+        let mut saved = property_map(&memos.read(&record, properties)?, &mut assignments_left)?;
+        if let Some(reserved) = reserved {
+            declared_properties(
+                &memos.read(&record, reserved)?,
+                &mut saved,
+                &mut assignments_left,
+            )?;
+        }
         objects.push((
             row,
             Object {
@@ -149,7 +188,7 @@ pub fn indexed_objects(
                 base_class: memos.read(&record, base_class)?.trim().to_owned(),
                 name: object_name.to_owned(),
                 parent: memos.read(&record, parent)?.trim().to_owned(),
-                properties: property_map(&memos.read(&record, properties)?, &mut assignments_left)?,
+                properties: saved,
                 inherited_methods: Vec::new(),
                 methods: methods
                     .map(|field| memos.read(&record, field))
@@ -159,6 +198,19 @@ pub fn indexed_objects(
         ));
     }
     Ok(objects)
+}
+
+fn optional_field<'a>(
+    table: &'a Table<'_>,
+    name: &'static str,
+    kind: u8,
+) -> Result<Option<&'a Field>, Error> {
+    table
+        .fields
+        .iter()
+        .any(|field| field.name.eq_ignore_ascii_case(name))
+        .then(|| field(table, name, kind))
+        .transpose()
 }
 
 fn field<'a>(table: &'a Table<'_>, name: &'static str, kind: u8) -> Result<&'a Field, Error> {
@@ -694,6 +746,37 @@ pub fn class_properties(
     Ok(result)
 }
 
+fn declared_properties(
+    text: &str,
+    properties: &mut BTreeMap<String, String>,
+    assignments_left: &mut usize,
+) -> Result<(), Error> {
+    for line in text.split(['\r', '\n']).map(str::trim) {
+        if line.starts_with('*') {
+            continue;
+        }
+        let name = if let Some(array) = line.strip_prefix('^') {
+            let Some((name, _)) = array.trim_start().split_once('[') else {
+                continue;
+            };
+            name.trim_end()
+        } else {
+            line.split_whitespace().next().unwrap_or("")
+        };
+        if name.contains('.') || !method_identifier(name) {
+            continue;
+        }
+        *assignments_left = assignments_left
+            .checked_sub(1)
+            .ok_or(Error::LimitExceeded("property assignment count"))?;
+        properties.insert(
+            format!("{CUSTOM_PROPERTY_PREFIX}{}", name.to_ascii_lowercase()),
+            String::new(),
+        );
+    }
+    Ok(())
+}
+
 fn property_map(
     text: &str,
     assignments_left: &mut usize,
@@ -704,7 +787,7 @@ fn property_map(
             continue;
         };
         let key = key.trim();
-        if key.is_empty() {
+        if key.is_empty() || key.starts_with('\0') {
             continue;
         }
         *assignments_left = assignments_left
@@ -718,6 +801,35 @@ fn property_map(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_reserved3_scalars_and_arrays_with_or_without_methods() {
+        let (dbf, mut memo) = starter().unwrap();
+        let row = indexed_objects(&dbf, &memo, false).unwrap()[0].0;
+        let reserved = dbf::append_memo(
+            &mut memo,
+            b" cSaveSetPath Saved path\r\n*lHelper Custom method\r^aItems[1,2]\nlSetFfcPath Note\r\nCSAVESETPATH Duplicate\r\ninvalid.name Ignore",
+        )
+        .unwrap();
+        let saved = dbf::append_memo(&mut memo, b"lSetFfcPath = .T.\r\ncOther = 'saved'").unwrap();
+        let mut editor = dbf::Editor::new(dbf).unwrap();
+        editor.set(row, "RESERVED3", &reserved, false).unwrap();
+        editor.set(row, "PROPERTIES", &saved, false).unwrap();
+        let dbf = editor.finish();
+
+        for include_methods in [false, true] {
+            let objects = indexed_objects(&dbf, &memo, include_methods).unwrap();
+            let object = &objects[0].1;
+            assert_eq!(
+                object.custom_properties().collect::<Vec<_>>(),
+                ["aitems", "csavesetpath", "lsetffcpath"]
+            );
+            assert_eq!(object.properties["lsetffcpath"], ".T.");
+            assert_eq!(object.properties["cother"], "'saved'");
+            assert!(!object.properties.contains_key("lhelper"));
+            assert!(!object.properties.contains_key("csavesetpath"));
+        }
+    }
 
     #[test]
     fn reads_dotted_stored_method_names_in_physical_order() {

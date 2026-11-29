@@ -142,32 +142,40 @@ fn lex_with_commands(
                 .unwrap_or("")
                 .to_ascii_uppercase();
             let standard = !tail.starts_with('=')
-                && match keyword.as_str() {
-                    "SET" => !matches!(
-                        operand.as_str(),
-                        "EXACT"
-                            | "DELETED"
-                            | "ENGINEBEHAVIOR"
-                            | "MULTILOCKS"
-                            | "ORDER"
-                            | "DATABASE"
-                    ),
-                    "SCAN" | "SUM" | "AVERAGE" | "CALCULATE" | "SCATTER" | "GATHER" | "COPY"
-                    | "ZAP" | "ASSERT" | "WAIT" | "CLOSE" | "CLOS" | "PUSH" | "POP" | "RELEASE" => {
-                        true
-                    }
-                    "APPEND" => operand == "FROM",
-                    "ON" => operand == "KEY",
-                    "CREATE" => operand == "CURSOR",
-                    "PRIVATE" | "PUBLIC" => operand != "ARRAY",
-                    "CLEAR" => operand != "EVENTS",
-                    _ => false,
-                };
+                && (super::parser::ui_command(&keyword, &operand).is_some()
+                    || match keyword.as_str() {
+                        "SET" => !matches!(
+                            operand.as_str(),
+                            "EXACT" | "DELETED" | "ENGINEBEHAVIOR" | "MULTILOCKS" | "DATABASE"
+                        ),
+                        "SCAN" | "SUM" | "AVERAGE" | "CALCULATE" | "SCATTER" | "GATHER"
+                        | "COPY" | "ZAP" | "ASSERT" | "WAIT" | "CLOSE" | "CLOS" | "PUSH"
+                        | "POP" | "RELEASE" => true,
+                        "CD" | "CHDIR" | "MD" | "MKDIR" | "RD" | "RMDIR" => true,
+                        "DECLARE" => super::parser::dll_declaration(tail),
+                        "APPEND" => operand == "FROM",
+                        "ON" => operand == "KEY",
+                        "CREATE" => operand == "CURSOR",
+                        "PRIVATE" | "PUBLIC" => operand != "ARRAY",
+                        "CLEAR" => operand != "EVENTS",
+                        _ => false,
+                    });
             let kind = if dynamic
                 && (!standard
                     || matches!(
                         keyword.as_str(),
-                        "SET" | "ON" | "CREATE" | "PRIVATE" | "PUBLIC" | "RELEASE"
+                        "SET"
+                            | "ON"
+                            | "CREATE"
+                            | "PRIVATE"
+                            | "PUBLIC"
+                            | "RELEASE"
+                            | "CD"
+                            | "CHDIR"
+                            | "MD"
+                            | "MKDIR"
+                            | "RD"
+                            | "RMDIR"
                     )) {
                 Some(Raw::Dynamic)
             } else if standard {

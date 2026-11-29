@@ -8,7 +8,7 @@ use super::stdlib::commands::{DateFormat, Hours, SetEnvironment, TextDelimiters,
 use super::stdlib::filesys::{self, CastType, FileSearch, Value as FileValue};
 use super::stdlib::math_date::{self, MathDateContext, MathDateValue, VfpDate, VfpDateTime};
 use super::stdlib::strings::{self, StdVal};
-use super::syntax::{ArrayScope, Expr, ExprKind, Target, Value};
+use super::syntax::{self, ArrayScope, Expr, ExprKind, Function, Target, Value};
 use super::{Error, Runtime, decode_windows_1252, encode_windows_1252};
 
 const MAX_LIVE_CELLS: usize = 1_000_000;
@@ -49,12 +49,27 @@ fn array_arity(name: &str) -> Option<Library> {
     })
 }
 
+fn string_function(name: &str) -> &str {
+    match name {
+        "LEFTC" => "LEFT",
+        "RIGHTC" => "RIGHT",
+        "SUBSTRC" => "SUBSTR",
+        "AT_C" => "AT",
+        "RATC" => "RAT",
+        "STUFFC" => "STUFF",
+        "CHRTRANC" => "CHRTRAN",
+        _ => name,
+    }
+}
+
 pub(super) fn arity(name: &str) -> Option<Library> {
-    strings::arity(name)
+    strings::arity(string_function(name))
         .or_else(|| math_arity(name))
         .or_else(|| array_arity(name))
         .or_else(|| {
             Some(match name {
+                "PARAMETERS" | "PCOUNT" => (0, 0),
+                "DBF" => (0, 1),
                 "ISBLANK" | "FILETOSTR" | "FSIZE" | "SYSMETRIC" | "GETENV" | "WEXIST"
                 | "WVISIBLE" => (1, 1),
                 "ON" | "WFONT" => (1, 2),
@@ -78,7 +93,7 @@ pub(super) fn arity(name: &str) -> Option<Library> {
 }
 
 pub(super) fn read_only(name: &str) -> bool {
-    (strings::arity(name).is_some() && name != "MLINE")
+    (strings::arity(string_function(name)).is_some() && name != "MLINE")
         || (math_arity(name).is_some() && name != "RAND")
         || matches!(
             name,
@@ -90,6 +105,9 @@ pub(super) fn read_only(name: &str) -> bool {
                 | "SET"
                 | "VERSION"
                 | "FIELD"
+                | "DBF"
+                | "PARAMETERS"
+                | "PCOUNT"
                 | "ALEN"
                 | "AELEMENT"
                 | "ASUBSCRIPT"
@@ -108,12 +126,30 @@ pub(super) struct StandardState {
     pub(super) last_error: Option<Error>,
     pub(super) class_libraries: Vec<(String, Arc<str>)>,
     pub(super) procedures: Vec<(String, Arc<super::ProgramFrame>)>,
+    pub(super) dll_stubs: std::collections::HashSet<String>,
+    pub(super) windows: std::collections::HashMap<String, bool>,
+    pub(super) area_options: std::collections::HashMap<u16, AreaOptions>,
     calendar: MathDateContext,
     search: Option<(PathBuf, FileSearch)>,
 }
 
+#[derive(Clone, Default)]
+pub(super) struct AreaOptions {
+    pub(super) open_order: u64,
+    pub(super) filter: Option<(Arc<str>, Arc<Expr>)>,
+    pub(super) descending_order: Option<String>,
+}
+
+impl AreaOptions {
+    pub(super) fn descending(&self, area: &super::WorkArea) -> bool {
+        self.descending_order
+            .as_ref()
+            .is_some_and(|order| area.order.as_ref() == Some(order))
+    }
+}
+
 impl Runtime<'_, '_, '_> {
-    fn workspace_root(&self) -> Option<&Path> {
+    pub(super) fn workspace_root(&self) -> Option<&Path> {
         self.files
             .as_ref()
             .map(|files| files.root())
@@ -144,6 +180,71 @@ impl Runtime<'_, '_, '_> {
             Ok(root.to_path_buf())
         } else {
             filesys::fullpath(root, default, None).map_err(|err| Error::new(line, err.to_string()))
+        }
+    }
+
+    pub(super) fn expression_type(&mut self, expression: &str, line: usize) -> &'static str {
+        if expression.len() > 64 * 1024 || self.string_work(expression.len(), line).is_err() {
+            return "U";
+        }
+        let Ok(parsed) = syntax::parse_expression(expression, &Default::default()) else {
+            return "U";
+        };
+        if !self.type_expression_is_read_only(&parsed) {
+            return "U";
+        }
+        match self.eval(&parsed) {
+            Ok(Value::Character(_)) => "C",
+            Ok(Value::Number(_)) => "N",
+            Ok(Value::Date(_)) => "D",
+            Ok(Value::DateTime(_)) => "T",
+            Ok(Value::Currency(_)) => "Y",
+            Ok(Value::Binary(_)) => "Q",
+            Ok(Value::Array(_)) => "A",
+            Ok(Value::Logical(_)) => "L",
+            Ok(Value::Object(_) | Value::FormObject(..) | Value::Exception(_)) => "O",
+            Ok(Value::Null)
+                if !matches!(
+                    expression.trim_ascii().to_ascii_uppercase().as_str(),
+                    "_VFP.ACTIVEFORM" | "THISFORM.PARENT"
+                ) =>
+            {
+                "X"
+            }
+            Ok(Value::Null) | Err(_) => "U",
+        }
+    }
+
+    fn type_expression_is_read_only(&self, expression: &Expr) -> bool {
+        let args_are_read_only = |args: &[Expr]| {
+            args.iter()
+                .all(|arg| self.type_expression_is_read_only(arg))
+        };
+        match &expression.kind {
+            ExprKind::Literal(_)
+            | ExprKind::Variable(_)
+            | ExprKind::MemoryVariable(_)
+            | ExprKind::WithReceiver => true,
+            ExprKind::Unary(_, value)
+            | ExprKind::Grouped(value)
+            | ExprKind::Property(value, _)
+            | ExprKind::Cast(value, _) => self.type_expression_is_read_only(value),
+            ExprKind::Binary(_, left, right) => {
+                self.type_expression_is_read_only(left) && self.type_expression_is_read_only(right)
+            }
+            ExprKind::Call(
+                Function::CreateObject
+                | Function::NewObject
+                | Function::DoDefault
+                | Function::Evaluate
+                | Function::File(_)
+                | Function::Session(_),
+                _,
+            ) => false,
+            ExprKind::Call(_, args) | ExprKind::ArrayIndex(_, args) => args_are_read_only(args),
+            ExprKind::Builtin(name, args) => read_only(name) && args_are_read_only(args),
+            ExprKind::RoutineCall(name, args) => self.has_array(name) && args_are_read_only(args),
+            ExprKind::Macro(_) | ExprKind::MemberCall(..) => false,
         }
     }
 
@@ -192,13 +293,14 @@ impl Runtime<'_, '_, '_> {
             return Ok(character("U"));
         }
         let values = values.into_iter().flatten().collect::<Vec<_>>();
-        if strings::arity(name).is_some() {
+        let string_function = string_function(name);
+        if strings::arity(string_function).is_some() {
             let args = values
                 .iter()
                 .map(|value| string_value(value, line))
                 .collect::<Result<Vec<_>, _>>()?;
             let result = strings::eval_with_memo_width(
-                name,
+                string_function,
                 &args,
                 usize::from(self.standard.settings.memo_width),
             )
@@ -285,6 +387,20 @@ impl Runtime<'_, '_, '_> {
         let io = |error: std::io::Error| Error::new(line, format!("{name}: {error}"));
         let invalid = || args.invalid();
         Ok(match name {
+            "PARAMETERS" | "PCOUNT" => Value::Number(self.argument_count as f64),
+            "DBF" => {
+                let data = self.data.lock();
+                let number = args.area_at(&data, 0)?;
+                let Some(area) = number.and_then(|number| data.areas.get(&number)) else {
+                    return Ok(character(""));
+                };
+                let path = area
+                    .disk
+                    .as_ref()
+                    .filter(|disk| !disk.path.as_os_str().is_empty())
+                    .map(|disk| disk.path.to_string_lossy());
+                character(path.as_deref().or(area.path.as_deref()).unwrap_or(""))
+            }
             "HOME" => self.home(args.optional(0)?.unwrap_or_default()),
             "GETENV" => character(std::env::var(args.text(0)?).unwrap_or_default()),
             "ON" => {
@@ -365,15 +481,7 @@ impl Runtime<'_, '_, '_> {
             "FIELD" => {
                 let index: usize = args.integer(0)?;
                 let data = self.data.lock();
-                let number = if values.len() == 1 {
-                    Some(data.active)
-                } else {
-                    match &values[1] {
-                        Value::Character(alias) => data.alias_number(alias),
-                        Value::Number(_) => Some(args.integer(1)?),
-                        _ => return Err(invalid()),
-                    }
-                };
+                let number = args.area_at(&data, 1)?;
                 character(
                     number
                         .and_then(|area| data.areas.get(&area))
@@ -484,8 +592,18 @@ impl Runtime<'_, '_, '_> {
                 || name.trim_ascii().eq_ignore_ascii_case("_SCREEN")
         });
         let is_screen = exists || window.is_none_or(|name| name.trim_ascii().is_empty());
+        let named = window.and_then(|name| {
+            self.standard
+                .windows
+                .get(&name.trim_ascii().to_ascii_uppercase())
+        });
         if name == "WEXIST" {
-            return Ok(Value::Logical(exists));
+            return Ok(Value::Logical(exists || named.is_some()));
+        }
+        if name == "WVISIBLE"
+            && let Some(&visible) = named
+        {
+            return Ok(Value::Logical(visible));
         }
         let property = |this: &mut Self, property: &str| {
             let Some(Value::Object(id)) = this.system_variable("_SCREEN", args.line)? else {
@@ -582,6 +700,19 @@ impl Runtime<'_, '_, '_> {
                 .and_then(|area| area.order.clone())
                 .unwrap_or_default(),
             ("DATABASE", 0) => data.active_database.clone().unwrap_or_default(),
+            ("FILTER", 0) => data
+                .areas
+                .get(&data.active)
+                .and_then(|area| self.area_options(data.active, area))
+                .and_then(|options| options.filter.as_ref().map(|(source, _)| source.as_ref()))
+                .unwrap_or_default()
+                .into(),
+            ("MESSAGE" | "COLOR" | "LIBRARY", 0) => self
+                .standard
+                .extra_settings
+                .get(&name)
+                .cloned()
+                .unwrap_or_default(),
             ("CLASSLIB", 0) => self
                 .standard
                 .class_libraries
@@ -596,7 +727,10 @@ impl Runtime<'_, '_, '_> {
                 .map(|(path, _)| path.as_str())
                 .collect::<Vec<_>>()
                 .join(","),
-            ("STATUS" | "STATUS BAR" | "RESOURCE" | "NOTIFY" | "SYSMENU", 0) => {
+            (
+                "STATUS" | "STATUS BAR" | "RESOURCE" | "NOTIFY" | "SYSMENU" | "HEADINGS" | "CURSOR",
+                0,
+            ) => {
                 let name = if name == "STATUS" {
                     "STATUS BAR"
                 } else {
@@ -631,6 +765,8 @@ impl Runtime<'_, '_, '_> {
                 None => character("."),
             },
             16 if len <= 2 => self.program_info(true, args.optional(1)?),
+            1271 if len == 2 => Value::Logical(false),
+            1272 if len == 2 => character(""),
             2004 if len == 1 => self.home(1),
             15 if len == 3 => character(decode_windows_1252(&filesys::sys_15(
                 &args.bytes(1)?,
@@ -1301,7 +1437,7 @@ impl Args<'_> {
         }
     }
 
-    fn integer<T: TryFrom<i64>>(&self, index: usize) -> Result<T, Error> {
+    pub(super) fn integer<T: TryFrom<i64>>(&self, index: usize) -> Result<T, Error> {
         match self.values.get(index) {
             Some(Value::Number(value))
                 if value.fract() == 0.0 && (i64::MIN as f64..i64::MAX as f64).contains(value) =>
@@ -1320,10 +1456,14 @@ impl Args<'_> {
     }
 
     pub(super) fn area(&self, data: &super::State) -> Result<Option<u16>, Error> {
-        Ok(match self.values.first() {
+        self.area_at(data, 0)
+    }
+
+    fn area_at(&self, data: &super::State, index: usize) -> Result<Option<u16>, Error> {
+        Ok(match self.values.get(index) {
             None => Some(data.active),
-            Some(Value::Character(alias)) => data.alias_number(alias),
-            Some(Value::Number(_)) => Some(self.integer(0)?),
+            Some(Value::Character(alias)) => data.alias_number(alias.trim_ascii()),
+            Some(Value::Number(_)) => Some(self.integer(index)?),
             _ => return Err(self.invalid()),
         })
     }

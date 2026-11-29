@@ -7,6 +7,7 @@
 //! [FRX Cursor Foundation Class]: https://www.vfphelp.com/vfp9/_5wn12phe1.htm
 //! [Understanding and Extending Report Structure]: https://www.vfphelp.com/vfp9/_5wn12p5pt.htm
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use super::artifact::{number, text};
@@ -74,6 +75,17 @@ pub struct Report {
     pub bands: Vec<Band>,
     pub inch_units: bool,
     pub cursors: Vec<ReportCursor>,
+    pub variables: Vec<ReportVariable>,
+    /// Print conditions keyed by the source row of each layout object.
+    pub print_when: BTreeMap<usize, String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReportVariable {
+    pub name: String,
+    pub value_expr: String,
+    pub initial_expr: String,
+    pub total_type: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -151,11 +163,35 @@ pub fn parse(bytes: &[u8], memo: &[u8]) -> Result<Report, String> {
     let mut bands = Vec::<(f64, Band)>::new();
     let mut objects = Vec::new();
     let mut cursors = Vec::new();
+    let mut variables = Vec::new();
+    let mut print_when = BTreeMap::new();
+    let has_total_type = table
+        .fields
+        .iter()
+        .any(|field| field.name.eq_ignore_ascii_case("TOTALTYPE"));
     let mut remaining_text = MAX_TEXT_BYTES;
     let mut next_band_top: f64 = 0.0;
     let mut total_band_height = 0.0;
     let mut page_width: f64 = 0.0;
     for (index, row) in table.records().enumerate().filter(|(_, row)| !row.deleted) {
+        let kind = number(&table, &row, "OBJTYPE")?;
+        if kind == 18.0 {
+            let name = report_text(&table, &row, memo, "NAME", &mut remaining_text)?;
+            if !name.trim().is_empty() {
+                let total_type = if has_total_type {
+                    number(&table, &row, "TOTALTYPE")? as u8
+                } else {
+                    0
+                };
+                variables.push(ReportVariable {
+                    name: name.trim().to_owned(),
+                    value_expr: report_text(&table, &row, memo, "EXPR", &mut remaining_text)?,
+                    initial_expr: report_text(&table, &row, memo, "TAG", &mut remaining_text)?,
+                    total_type,
+                });
+            }
+            continue;
+        }
         let platform = text(&table, &row, memo, "PLATFORM")?;
         if !platform.is_empty()
             && !platform.eq_ignore_ascii_case("WINDOWS")
@@ -163,7 +199,6 @@ pub fn parse(bytes: &[u8], memo: &[u8]) -> Result<Report, String> {
         {
             continue;
         }
-        let kind = number(&table, &row, "OBJTYPE")?;
         if kind == 1.0 {
             if table
                 .fields
@@ -212,6 +247,10 @@ pub fn parse(bytes: &[u8], memo: &[u8]) -> Result<Report, String> {
             if kind == 5.0 && expression.is_empty() {
                 expression = report_text(&table, &row, memo, "NAME", &mut remaining_text)?;
             }
+            let condition = report_text(&table, &row, memo, "SUPEXPR", &mut remaining_text)?;
+            if !condition.trim().is_empty() {
+                print_when.insert(index, condition);
+            }
             objects.push(ReportObject {
                 expression,
                 label: kind == 5.0,
@@ -241,6 +280,8 @@ pub fn parse(bytes: &[u8], memo: &[u8]) -> Result<Report, String> {
         bands: bands.into_iter().map(|(_, band)| band).collect(),
         inch_units: total_band_height > 8_000.0 || next_band_top > 8_000.0 || page_width > 10_000.0,
         cursors,
+        variables,
+        print_when,
     })
 }
 
@@ -506,6 +547,8 @@ mod tests {
             ("EXPR", b'M', 4, 0),
             ("TAG", b'M', 4, 0),
             ("NAME", b'M', 4, 0),
+            ("SUPEXPR", b'M', 4, 0),
+            ("TOTALTYPE", b'N', 1, 0),
             ("VPOS", b'N', 12, 3),
             ("HPOS", b'N', 12, 3),
             ("HEIGHT", b'N', 12, 3),
@@ -595,6 +638,69 @@ mod tests {
         let mut editor = Editor::new(table).unwrap();
         set_number(&mut editor, 0, "WIDTH", 85_000.0).unwrap();
         assert!(parse(&editor.finish(), &memo).unwrap().inch_units);
+    }
+
+    #[test]
+    fn reads_report_variables_in_record_order_and_object_print_conditions() {
+        let (mut editor, mut memo) = fixture();
+        record(&mut editor, 9.0, 4.0, 0.0, 200.0);
+        let object = record(&mut editor, 8.0, 0.0, 0.0, 200.0);
+        write_text(
+            &mut editor,
+            &mut memo,
+            object,
+            "EXPR",
+            b"LEFTC(notes, nWrapCharPos)",
+        );
+        write_text(&mut editor, &mut memo, object, "SUPEXPR", b"nMemoLen > 0");
+        for (name, value, initial, total_type, deleted) in [
+            ("nMemoLen", "LENC(notes)", "0", 0, false),
+            ("removed", "1", "0", 0, true),
+            (" ", "1", "0", 0, false),
+            (
+                "nWrapCharPos",
+                "MIN(nMemoLen, AT_C(' ', notes))",
+                "",
+                0,
+                false,
+            ),
+            ("nTotal", "nMemoLen", "10", 2, false),
+        ] {
+            let row = record(&mut editor, 18.0, 0.0, 0.0, 0.0);
+            for (field, value) in [("NAME", name), ("EXPR", value), ("TAG", initial)] {
+                write_text(&mut editor, &mut memo, row, field, value.as_bytes());
+            }
+            set_number(&mut editor, row, "TOTALTYPE", f64::from(total_type)).unwrap();
+            editor.mark(row, deleted).unwrap();
+        }
+        let report = parse(&editor.finish(), &memo).unwrap();
+        assert_eq!(
+            report.print_when,
+            BTreeMap::from([(object, "nMemoLen > 0".into())])
+        );
+        assert_eq!(
+            report.variables,
+            [
+                ReportVariable {
+                    name: "nMemoLen".into(),
+                    value_expr: "LENC(notes)".into(),
+                    initial_expr: "0".into(),
+                    total_type: 0,
+                },
+                ReportVariable {
+                    name: "nWrapCharPos".into(),
+                    value_expr: "MIN(nMemoLen, AT_C(' ', notes))".into(),
+                    initial_expr: String::new(),
+                    total_type: 0,
+                },
+                ReportVariable {
+                    name: "nTotal".into(),
+                    value_expr: "nMemoLen".into(),
+                    initial_expr: "10".into(),
+                    total_type: 2,
+                },
+            ]
+        );
     }
 
     #[test]

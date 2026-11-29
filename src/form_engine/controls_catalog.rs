@@ -218,7 +218,7 @@ control_catalog! {
         anchor: None,
         border_style: Some(3),
         ..ControlDefaults::input(375, 250)
-    }, &[("AutoCenter", Boolean(false)), ("ScaleMode", Integer(3))], &[
+    }, &[("AutoCenter", Boolean(false)), ("ScaleMode", Integer(3)), ("ShowTips", Boolean(false))], &[
         "Activate", "AfterDock", "BeforeDock", "Click", "DblClick", "Deactivate",
         "Destroy", "DragDrop", "DragOver", "Error", "GotFocus", "Init", "KeyPress",
         "Load", "LostFocus", "MiddleClick", "MouseDown", "MouseMove", "MouseUp",
@@ -376,6 +376,131 @@ control_catalog! {
         enabled: Some(true),
         ..ControlDefaults::NONE
     }, &[("Interval", Integer(0))], &["Destroy", "Error", "Init", "Timer"];
+}
+
+/// Defaults for additional scalar members exposed by the live form host.
+pub(super) fn runtime_default(base_class: &str, property: &str) -> Option<PropertyDefault> {
+    let class = BaseControlClass::from_name(base_class);
+    if let Some(value) = class.and_then(|class| class.metadata().default_property(property)) {
+        return Some(value);
+    }
+    use BaseControlClass::*;
+    let ole = base_class.eq_ignore_ascii_case("olecontrol")
+        || base_class.eq_ignore_ascii_case("oleboundcontrol");
+    let visual = ole || class.is_some_and(|class| class.metadata().is_visual);
+    let form = class == Some(Form);
+    let text = matches!(
+        class,
+        Some(
+            Form | Label
+                | TextBox
+                | EditBox
+                | CommandButton
+                | OptionButton
+                | CheckBox
+                | ComboBox
+                | ListBox
+                | Spinner
+                | Grid
+                | Column
+                | Header
+                | PageFrame
+                | Page
+        )
+    );
+    let editor = matches!(class, Some(TextBox | EditBox | ComboBox | Spinner));
+    let list = matches!(class, Some(ComboBox | ListBox));
+    let picture = ole
+        || matches!(
+            class,
+            Some(Image | CommandButton | OptionButton | CheckBox | Header | Page | Form)
+        );
+    Some(match property {
+        "tag" | "comment" => Text(""),
+        "left" | "top" if visual || class == Some(Timer) => Integer(0),
+        "width" | "height" if visual => Integer(0),
+        "enabled" | "visible" if visual => Boolean(true),
+        "caption" | "value" if visual => Text(""),
+        "anchor" | "helpcontextid" | "mousepointer" | "tabindex" if visual => Integer(0),
+        "tabstop" if visual => Boolean(false),
+        "themes" if visual => Boolean(true),
+        "whatsthishelp" if form => Boolean(false),
+        "whatsthishelpid" if visual => Integer(0),
+        "tooltiptext" | "statusbartext" if visual => Text(""),
+        "forecolor" if visual => Integer(0),
+        "backcolor" if visual => Integer(0xff_ffff),
+        "fontname" if text => Text("Arial"),
+        "fontsize" if text => Integer(9),
+        "fontbold" | "fontitalic" | "fontunderline" | "fontstrikethru" | "fontoutline"
+        | "fontshadow" | "fontcondense" | "fontextend"
+            if text =>
+        {
+            Boolean(false)
+        }
+        "disabledforecolor" | "selectedbackcolor" if text => Integer(0x80_8080),
+        "disabledbackcolor" | "selectedforecolor" if text => Integer(0xff_ffff),
+        "borderwidth" if visual => Integer(1),
+        "bordercolor" | "fillcolor" if visual => Integer(0),
+        "backstyle" if visual => Integer(1),
+        "borderstyle" | "specialeffect" if visual => Integer(0),
+        "fillstyle" if matches!(class, Some(Form | Shape)) => Integer(1),
+        "currentx" | "currenty" | "drawmode" | "drawstyle" if form => Integer(0),
+        "drawwidth" if form => Integer(1),
+        "controlbox" | "closable" | "maxbutton" | "minbutton" | "movable" if form => Boolean(true),
+        "lockscreen" | "keypreview" | "alwaysontop" | "desktop" | "halfheightcaption"
+        | "showtips" | "autoscroll"
+            if form =>
+        {
+            Boolean(false)
+        }
+        "clipcontrols" if matches!(class, Some(Form | Container | Control | Page)) => Boolean(true),
+        "windowstate" | "windowtype" | "showwindow" | "maxwidth" | "maxheight" | "minwidth"
+        | "minheight" | "viewportleft" | "viewporttop"
+            if form =>
+        {
+            Integer(0)
+        }
+        "titlebar" | "datasession" | "datasessionid" if form => Integer(1),
+        "icon" if form => Text(""),
+        "scrollbars" if class == Some(Grid) => Integer(3),
+        "scrollbars" if matches!(class, Some(Form | EditBox)) => Integer(0),
+        "leftcolumn" if class == Some(Grid) => Integer(1),
+        "relativerow" | "relativecolumn" if class == Some(Grid) => Integer(0),
+        "picture" | "downpicture" | "disabledpicture" if picture => Text(""),
+        "pictureposition" if picture => Integer(0),
+        "style" | "alignment" if text => Integer(0),
+        "wordwrap" | "autosize" if text => Boolean(false),
+        "inputmask" | "format" | "passwordchar" | "seltext" if editor => Text(""),
+        "maxlength" | "selstart" | "sellength" if editor => Integer(0),
+        "margin" if text => Integer(0),
+        "selectonentry" if editor => Boolean(false),
+        "controlsource"
+            if editor || list || ole || matches!(class, Some(CheckBox | OptionGroup)) =>
+        {
+            Text("")
+        }
+        "readonly" if editor || list || ole => Boolean(false),
+        "multiselect" if list => Boolean(false),
+        "listcount" | "topindex" if list => Integer(0),
+        "displayvalue" if list => Text(""),
+        "initialselectedalias" if base_class.eq_ignore_ascii_case("dataenvironment") => Text(""),
+        "autoopentables" | "autoclosetables"
+            if base_class.eq_ignore_ascii_case("dataenvironment") =>
+        {
+            Boolean(true)
+        }
+        "alias" | "database" | "cursorsource" | "order"
+            if base_class.eq_ignore_ascii_case("cursor") =>
+        {
+            Text("")
+        }
+        "childalias" | "parentalias" | "relationalexpr"
+            if base_class.eq_ignore_ascii_case("relation") =>
+        {
+            Text("")
+        }
+        _ => return None,
+    })
 }
 
 /// The eight border flags in the requested 0–255 subset of the VFP Anchor property.

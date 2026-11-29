@@ -15,8 +15,8 @@ pub(super) use lexer::{numeric_prefix, starts_text};
 #[cfg(test)]
 pub(super) use parser::MAX_NESTING;
 pub(super) use parser::{
-    parse, parse_dynamic_command, parse_expression, parse_for_session, parse_method,
-    parse_property, parse_standard_command, parse_stored_routine, parse_target,
+    MAX_AREA_NUMBER, parse, parse_dynamic_command, parse_expression, parse_for_session,
+    parse_method, parse_property, parse_standard_command, parse_stored_routine, parse_target,
 };
 
 #[derive(Clone, Debug)]
@@ -187,12 +187,11 @@ impl Function {
             Self::Session(Session::CursorGetProp | Session::GetFldState | Session::OldVal) => 1..=2,
             Self::Session(Session::TableUpdate) => 0..=3,
             Self::Session(Session::TableRevert) => 0..=2,
-            Self::Alias
-            | Self::Used
-            | Self::SelectedArea
+            Self::Used
             | Self::ErrorNumber
-            | Self::Table(_)
+            | Self::Table(TableFunction::Cpdbf | TableFunction::Found)
             | Self::File(File::Error) => 0..=0,
+            Self::Alias | Self::SelectedArea | Self::Table(_) => 0..=1,
             Self::Message | Self::LineNumber | Self::ProgramName => 0..=1,
             Self::DoDefault => 0..=26,
             Self::CreateObject => 1..=27,
@@ -242,7 +241,7 @@ impl Function {
             "ERROR" => Self::ErrorNumber,
             "MESSAGE" => Self::Message,
             "LINENO" => Self::LineNumber,
-            "PROGRAM" => Self::ProgramName,
+            "PROGRAM" | "PROG" => Self::ProgramName,
             "CREATEOBJECT" => Self::CreateObject,
             "NEWOBJECT" => Self::NewObject,
             "DODEFAULT" => Self::DoDefault,
@@ -367,6 +366,11 @@ pub(super) enum StandardCommand {
         additive: bool,
     },
     Set(commands::SetAction),
+    Directory(DirectoryAction, Expr),
+    SetFilter(Option<String>),
+    SetOrder(Option<String>, bool),
+    SetExternalLibrary(String, bool),
+    DeclareDll(String),
     SetLibrary {
         class: bool,
         path: String,
@@ -428,13 +432,40 @@ fn wildcard_name(pattern: &str, name: &str) -> bool {
     pattern[p..].iter().all(|&byte| byte == b'*')
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum DirectoryAction {
+    Change,
+    Create,
+    Remove,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum UiAction {
+    Define,
+    Show,
+    Hide,
+    Manage,
+    Bind,
+}
+
 pub(super) enum SessionCommand {
     Clear(String),
     Close(String, bool),
     Release(String, String),
-    Key { push: bool, modifier: bool },
-    Menu { push: bool, name: String },
+    Key {
+        push: bool,
+        modifier: bool,
+    },
+    Menu {
+        push: bool,
+        name: String,
+    },
     OnKey(String, String),
+    Ui {
+        action: UiAction,
+        target: String,
+        names: Vec<String>,
+    },
 }
 
 pub(super) enum Command {

@@ -314,6 +314,7 @@ pub enum Toggle {
     Exact,
     Exclusive,
     Fixed,
+    Help,
     Multilocks,
     Near,
     Safety,
@@ -337,6 +338,7 @@ impl Toggle {
             "EXACT" => Self::Exact,
             "EXCLUSIVE" => Self::Exclusive,
             "FIXED" => Self::Fixed,
+            "HELP" => Self::Help,
             "MULTILOCKS" => Self::Multilocks,
             "NEAR" => Self::Near,
             "SAFETY" => Self::Safety,
@@ -375,19 +377,31 @@ pub enum DateFormat {
 
 impl DateFormat {
     fn parse(value: &str) -> CommandResult<Self> {
-        Ok(match value.to_ascii_uppercase().as_str() {
-            "AMERICAN" => Self::American,
+        let trimmed = value.trim();
+        let unquoted = trimmed
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| {
+                trimmed
+                    .strip_prefix('\'')
+                    .and_then(|s| s.strip_suffix('\''))
+            })
+            .or_else(|| trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')))
+            .unwrap_or(trimmed)
+            .trim();
+        Ok(match unquoted.to_ascii_uppercase().as_str() {
+            "AMERICAN" | "AMER" => Self::American,
             "ANSI" => Self::Ansi,
-            "BRITISH" | "FRENCH" => Self::British,
-            "GERMAN" => Self::German,
-            "ITALIAN" => Self::Italian,
-            "JAPAN" => Self::Japan,
-            "TAIWAN" => Self::Taiwan,
+            "BRITISH" | "BRIT" | "FRENCH" | "FREN" => Self::British,
+            "GERMAN" | "GERM" => Self::German,
+            "ITALIAN" | "ITAL" => Self::Italian,
+            "JAPAN" | "JAPA" => Self::Japan,
+            "TAIWAN" | "TAIW" => Self::Taiwan,
             "USA" => Self::Usa,
             "MDY" => Self::Mdy,
             "DMY" => Self::Dmy,
             "YMD" => Self::Ymd,
-            "SHORT" => Self::Short,
+            "SHORT" | "SHOR" => Self::Short,
             "LONG" => Self::Long,
             _ => return Err(format!("unknown date format {value:?}")),
         })
@@ -518,6 +532,7 @@ pub struct TextMergeSetting {
 pub enum SetAction {
     Toggle(Toggle, bool),
     BellFile(String),
+    HelpFile(String),
     CenturyWindow(Option<(u8, Option<u8>)>),
     Date(DateFormat),
     Decimals(u8),
@@ -563,6 +578,8 @@ pub struct SetEnvironment {
     pub exact: bool,
     pub exclusive: bool,
     pub fixed: bool,
+    pub help: bool,
+    pub help_file: String,
     pub hours: Hours,
     pub memo_width: u16,
     pub multilocks: bool,
@@ -616,6 +633,8 @@ impl Default for SetEnvironment {
             exact: false,
             exclusive: true,
             fixed: false,
+            help: true,
+            help_file: String::new(),
             hours: Hours::Twelve,
             memo_width: 50,
             multilocks: false,
@@ -687,6 +706,7 @@ impl SetEnvironment {
             Toggle::Exact => &mut self.exact,
             Toggle::Exclusive => &mut self.exclusive,
             Toggle::Fixed => &mut self.fixed,
+            Toggle::Help => &mut self.help,
             Toggle::Multilocks => &mut self.multilocks,
             Toggle::Near => &mut self.near,
             Toggle::Safety => &mut self.safety,
@@ -701,6 +721,7 @@ impl SetEnvironment {
         match action {
             SetAction::Toggle(option, value) => *self.toggle(option) = value,
             SetAction::BellFile(file) => self.bell_file = file,
+            SetAction::HelpFile(file) => self.help_file = file,
             SetAction::CenturyWindow(Some((century, rollover))) => {
                 self.century_number = century;
                 if let Some(rollover) = rollover {
@@ -766,6 +787,7 @@ impl SetEnvironment {
         let name = name.trim().to_ascii_uppercase();
         let result = match (name.as_str(), mode) {
             ("BELL", 1) => &self.bell_file,
+            ("HELP", 1) => &self.help_file,
             ("CENTURY", 1) => return self.century_number.to_string(),
             ("CENTURY", 2) => return format!("ROLLOVER {}", self.rollover),
             ("CENTURY", 3) => &self.regional_calendar,
@@ -827,6 +849,7 @@ impl SetEnvironment {
                 "EXACT" => return status(self.exact),
                 "EXCLUSIVE" => return status(self.exclusive),
                 "FIXED" => return status(self.fixed),
+                "HELP" => return status(self.help),
                 "HOURS" => match self.hours {
                     Hours::Twelve => "12",
                     Hours::TwentyFour => "24",
@@ -865,6 +888,7 @@ pub fn parse_set_command(line: &str) -> CommandResult<SetAction> {
     let name = parts.pop().to_ascii_uppercase();
     let action = match name.as_str() {
         "BELL" if parts.take("TO") => SetAction::BellFile(argument(parts.pop())),
+        "HELP" if parts.take("TO") => SetAction::HelpFile(argument(parts.until(&[]))),
         "CENTURY" if parts.take("TO") => {
             let window = if parts.done() {
                 None

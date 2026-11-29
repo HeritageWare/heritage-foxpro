@@ -5,6 +5,8 @@ use std::sync::Arc;
 
 use super::{
     CommandSession, Error, MAX_STRING_WORK_BYTES, ProceduralState, ProjectHost, Value, Variable,
+    preprocessor,
+    stdlib::math_date::{VfpDate, VfpDateTime},
     syntax::{self, Command, Statement},
 };
 
@@ -57,6 +59,32 @@ impl FormValue {
     }
 }
 
+/// A live form property, including the types that require dedicated PRG values.
+#[derive(Clone, Debug)]
+pub enum FormProperty {
+    Scalar(FormValue),
+    Date(VfpDate),
+    DateTime(VfpDateTime),
+    /// Fixed-point currency as a number of ten-thousandths.
+    Currency(i64),
+}
+
+impl FormProperty {
+    pub(super) fn into_value(self, line: usize) -> Result<Value, Error> {
+        match self {
+            Self::Scalar(value) => Ok(value.into_value()),
+            Self::Date(value) => value
+                .to_prg_bytes()
+                .map(Value::Date)
+                .ok_or_else(|| Error::new(line, "invalid date property")),
+            Self::DateTime(value) => VfpDateTime::new(value.date, value.seconds)
+                .map(Value::DateTime)
+                .ok_or_else(|| Error::new(line, "invalid datetime property")),
+            Self::Currency(value) => Ok(Value::Currency(value)),
+        }
+    }
+}
+
 use crate::data_session::DataSession;
 
 /// Object lookup, live properties and native controls provided by a form session.
@@ -70,6 +98,12 @@ pub trait FormHost {
     fn parent(&self, object: FormObject) -> Option<FormObject>;
     fn child(&self, object: FormObject, name: &str) -> Option<FormObject>;
     fn property(&self, object: FormObject, name: &str) -> Result<FormValue, String>;
+
+    /// Read a property while retaining its runtime type.
+    fn typed_property(&self, object: FormObject, name: &str) -> Result<FormProperty, String> {
+        self.property(object, name).map(FormProperty::Scalar)
+    }
+
     fn set_property(
         &mut self,
         object: FormObject,
@@ -111,22 +145,57 @@ pub struct FormMethodSession<'a> {
 /// A bounded form method parsed by the PRG parser.
 pub struct FormMethod {
     pub(super) source: String,
-    pub(super) program: syntax::Program,
+    pub(super) program: Option<syntax::Program>,
 }
 
 impl FormMethod {
-    /// Parse method source, including an optional leading PARAMETERS or LPARAMETERS declaration.
+    /// Parse method source and its optional leading parameter declaration.
+    /// Methods with active includes finish compiling when a project host runs them.
     pub fn compile(source: String) -> Result<Self, Error> {
         if source.len() > MAX_METHOD_BYTES {
             return Err(Error::new(1, "form method source limit exceeded"));
         }
-        let program = syntax::parse_method(&source)?;
-        Ok(Self { source, program })
+        match preprocessor::preprocess_form(&source, None)? {
+            Some(expanded) => Self::parse(expanded),
+            None => Ok(Self {
+                source,
+                program: None,
+            }),
+        }
     }
 
-    /// Whether this method contains a physical record movement.
+    fn parse(source: String) -> Result<Self, Error> {
+        if source.len() > MAX_METHOD_BYTES {
+            return Err(Error::new(1, "expanded form method source limit exceeded"));
+        }
+        let program = syntax::parse_method(&source)?;
+        Ok(Self {
+            source,
+            program: Some(program),
+        })
+    }
+
+    pub(super) fn resolve(
+        &self,
+        host: &mut Option<&mut dyn ProjectHost>,
+    ) -> Result<Option<Self>, Error> {
+        if self.program.is_some() {
+            return Ok(None);
+        }
+        // Method callers provide the project workspace at execution time.
+        let source = match host {
+            Some(host) => preprocessor::preprocess_form(&self.source, Some(&mut **host))?
+                .expect("scoped form preprocessor"),
+            None => preprocessor::preprocess(&self.source, "", None)?,
+        };
+        Self::parse(source).map(Some)
+    }
+
+    /// Whether this method may contain a physical record movement.
     pub fn moves_record(&self) -> bool {
-        moves_record(&self.program.main)
+        self.program
+            .as_ref()
+            .is_none_or(|program| moves_record(&program.main))
     }
 
     /// Run a method with its object receiver, shared data and procedural handlers.
@@ -149,8 +218,11 @@ impl FormMethod {
         event: Option<FormErrorEvent<'_>>,
         object_handler: bool,
         receiver: FormObject,
-        execution: FormMethodSession<'_>,
+        mut execution: FormMethodSession<'_>,
     ) -> Result<bool, Error> {
+        let resolved = self.resolve(&mut execution.host)?;
+        let compiled = resolved.as_ref().unwrap_or(self);
+        let program = compiled.program.as_ref().expect("resolved form method");
         let mut session = CommandSession {
             program_name: method.into(),
             data: execution
@@ -170,17 +242,17 @@ impl FormMethod {
                 Value::Character(event.method.into()),
                 Value::Number(event.line as f64),
             ];
-            for (name, value) in self.program.parameters.iter().zip(arguments) {
-                session.variables.insert(
-                    name.clone(),
-                    Variable::new(self.program.parameters_local, value),
-                );
+            session.argument_count = arguments.len();
+            for (name, value) in program.parameters.iter().zip(arguments) {
+                session
+                    .variables
+                    .insert(name.clone(), Variable::new(program.parameters_local, value));
             }
         }
         let result = session
             .run_parsed(
-                &self.source,
-                &self.program,
+                &compiled.source,
+                program,
                 execution.host,
                 None,
                 execution.output,

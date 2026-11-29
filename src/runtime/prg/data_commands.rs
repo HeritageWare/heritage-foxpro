@@ -12,13 +12,15 @@ use crate::data_session::{
 };
 use crate::{dbf, sql};
 
-use super::standard_functions::{Args, character, from_array_value};
+use super::standard_functions::{AreaOptions, Args, character, from_array_value};
 use super::stdlib::filesys;
 use super::stdlib::xml_cursor::{
     self, CursorCell, CursorColumn, CursorData, CursorType, VfpDate, XmlOptions,
 };
-use super::syntax::{Expr, ExprKind, FieldDefinition, Mutation, Value};
-use super::{Error, Runtime, Table, decode_windows_1252, encode_windows_1252, finite, truth};
+use super::syntax::{self, Expr, ExprKind, FieldDefinition, Mutation, Value};
+use super::{
+    Error, Runtime, Table, WorkArea, decode_windows_1252, encode_windows_1252, finite, truth,
+};
 
 pub(super) struct TablePath {
     pub(super) database: Option<PathBuf>,
@@ -43,7 +45,237 @@ pub(super) enum Edit<'a> {
     Zap(&'a super::stdlib::commands::ZapSpec),
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Navigation {
+    First,
+    Last,
+    Skip(i32),
+    Count,
+}
+
+impl Navigation {
+    fn command(self) -> &'static str {
+        match self {
+            Self::First => "GO TOP",
+            Self::Last => "GO BOTTOM",
+            Self::Skip(_) => "SKIP",
+            Self::Count => "COUNT",
+        }
+    }
+}
+
 impl Runtime<'_, '_, '_> {
+    pub(super) fn area_options(&self, number: u16, area: &WorkArea) -> Option<&AreaOptions> {
+        self.standard
+            .area_options
+            .get(&number)
+            .filter(|options| options.open_order == area.open_order)
+    }
+
+    fn selected_area_options(
+        &mut self,
+        line: usize,
+        command: &str,
+    ) -> Result<&mut AreaOptions, Error> {
+        if self.scan.is_some() {
+            return Err(Error::new(
+                line,
+                format!("{command} requires a live work area"),
+            ));
+        }
+        let mut data = self.data.lock();
+        let number = data.active;
+        let open_order = Self::work_area(&mut data, line, command)?.open_order;
+        self.standard.area_options.retain(|number, options| {
+            data.areas
+                .get(number)
+                .is_some_and(|area| area.open_order == options.open_order)
+        });
+        let options = self.standard.area_options.entry(number).or_default();
+        options.open_order = open_order;
+        Ok(options)
+    }
+
+    pub(super) fn set_area_filter(
+        &mut self,
+        source: Option<&str>,
+        line: usize,
+    ) -> Result<(), Error> {
+        let filter = source
+            .map(|source| {
+                syntax::parse_expression(source, &routine_names(self))
+                    .map(|expr| (Arc::from(source), Arc::new(expr)))
+                    .map_err(|error| Error::new(line, error.message()))
+            })
+            .transpose()?;
+        self.selected_area_options(line, "SET FILTER")?.filter = filter;
+        Ok(())
+    }
+
+    pub(super) fn set_area_order(
+        &mut self,
+        name: Option<&str>,
+        descending: bool,
+        line: usize,
+    ) -> Result<(), Error> {
+        self.set_order(name, line)?;
+        let order = if descending {
+            let data = self.data.lock();
+            data.areas
+                .get(&data.active)
+                .and_then(|area| area.order.clone())
+        } else {
+            None
+        };
+        self.selected_area_options(line, "SET ORDER")?
+            .descending_order = order;
+        Ok(())
+    }
+
+    pub(super) fn filter_record(
+        &mut self,
+        number: u16,
+        image: &Arc<WorkArea>,
+        position: usize,
+        expression: &Expr,
+        line: usize,
+    ) -> Result<bool, Error> {
+        let previous = self.scan.replace(ScanRow {
+            area: number,
+            image: Arc::clone(image),
+            position,
+        });
+        let result = self.eval(expression);
+        self.scan = previous;
+        truth(&result?, line)
+    }
+
+    pub(super) fn navigate_records(
+        &mut self,
+        navigation: Navigation,
+        line: usize,
+    ) -> Result<usize, Error> {
+        let mut data = self.data.lock();
+        let number = data.active;
+        let deleted = data.deleted;
+        let area = Self::work_area(&mut data, line, navigation.command())?;
+        let options = self.area_options(number, area);
+        let descending = options.is_some_and(|options| options.descending(area));
+        let filter =
+            options.and_then(|options| options.filter.as_ref().map(|(_, expr)| Arc::clone(expr)));
+        if filter.is_none() && (!descending || matches!(navigation, Navigation::Count))
+            || matches!(navigation, Navigation::Skip(0))
+        {
+            match navigation {
+                Navigation::First => area.go_top(deleted),
+                Navigation::Last => area.go_bottom(deleted),
+                Navigation::Skip(offset) => area.skip(offset, deleted, line)?,
+                Navigation::Count => return Ok(area.count(deleted)),
+            }
+            return Ok(0);
+        }
+        let image = Arc::new(area.clone());
+        drop(data);
+
+        let records = image.table.record_count;
+        let index = image.active_index();
+        let logical_position = index.map_or(image.position, |index| {
+            index.ranks.get(image.position).map_or(records, |rank| {
+                if descending {
+                    records - 1 - rank
+                } else {
+                    *rank
+                }
+            })
+        });
+        let (start, end, backwards, distance) = match navigation {
+            Navigation::First | Navigation::Count => (0, records, false, 1),
+            Navigation::Last => (0, records, true, 1),
+            Navigation::Skip(offset) if offset > 0 => {
+                if image.eof() {
+                    return Err(Error::vfp(
+                        line,
+                        super::END_OF_FILE,
+                        "end of file encountered",
+                    ));
+                }
+                (logical_position + 1, records, false, offset as usize)
+            }
+            Navigation::Skip(offset) => {
+                if image.before_first {
+                    return Err(Error::vfp(
+                        line,
+                        super::BEGINNING_OF_FILE,
+                        "beginning of file encountered",
+                    ));
+                }
+                (0, logical_position, true, offset.unsigned_abs() as usize)
+            }
+        };
+
+        let mut select = |start: usize, end: usize, backwards, distance| -> Result<_, Error> {
+            let mut found = 0;
+            for offset in start..end {
+                self.step(line)?;
+                let rank = if backwards {
+                    end - 1 - (offset - start)
+                } else {
+                    offset
+                };
+                let position = index.map_or(rank, |index| {
+                    let rank = if descending { records - 1 - rank } else { rank };
+                    index.entries[rank].1
+                });
+                if deleted && image.table.deleted_at(position) {
+                    continue;
+                }
+                if let Some(filter) = &filter
+                    && !self.filter_record(number, &image, position, filter, line)?
+                {
+                    continue;
+                }
+                found += 1;
+                if found == distance {
+                    return Ok((Some(position), found));
+                }
+            }
+            Ok((None, found))
+        };
+        let (position, count) = select(
+            start,
+            end,
+            backwards,
+            if matches!(navigation, Navigation::Count) {
+                usize::MAX
+            } else {
+                distance
+            },
+        )?;
+        let before_first = records == 0 || position.is_none() && backwards;
+        let position =
+            if position.is_none() && matches!(navigation, Navigation::Skip(offset) if offset < 0) {
+                select(0, records, false, 1)?.0
+            } else {
+                position
+            };
+        let mut data = self.data.lock();
+        let area = data
+            .areas
+            .get_mut(&number)
+            .filter(|area| {
+                area.open_order == image.open_order
+                    && Arc::ptr_eq(&area.table, &image.table)
+                    && Arc::ptr_eq(&area.indexes, &image.indexes)
+                    && area.position == image.position
+                    && area.before_first == image.before_first
+                    && area.order == image.order
+            })
+            .ok_or_else(|| Error::new(line, "work area changed during record navigation"))?;
+        area.position = position.unwrap_or(records);
+        area.before_first = before_first;
+        Ok(count)
+    }
+
     pub(super) fn data_path(
         &mut self,
         name: &str,
@@ -1249,6 +1481,7 @@ pub(super) fn date_literal(text: &str) -> Option<[u8; 8]> {
 
 pub(super) fn routine_names(runtime: &Runtime<'_, '_, '_>) -> HashSet<String> {
     let mut names: HashSet<_> = runtime.program.routines.keys().cloned().collect();
+    names.extend(runtime.standard.dll_stubs.iter().cloned());
     if runtime.data.database().is_some() || !runtime.standard.procedures.is_empty() {
         names.insert(String::new());
     }

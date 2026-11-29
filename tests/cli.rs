@@ -3672,3 +3672,162 @@ CLEAR ALL
     assert!(xml.contains("PRODUCT=\"coffee\""));
     assert!(!root.join("products.dbf").exists());
 }
+
+#[test]
+fn stage_6a_table_functions_address_other_areas_without_reselecting() {
+    let script = Fixture::new(
+        "areas.prg",
+        br#"
+USE left ALIAS first
+SKIP
+USE right IN 0 ALIAS second
+? RECCOUNT('SECOND'), RECNO('first'), RECNO(2), EOF('second'), DELETED(1)
+? BOF(2), FCOUNT('first'), FIELD(2, 'second'), FIELD(1, 1), ALIAS(2)
+? JUSTFNAME(DBF('first')), JUSTFNAME(DBF(2)), SELECT(), SELECT(0), SELECT('second')
+? SELECT(1), SELECT('missing')
+SELECT 32767
+USE right ALIAS third
+? SELECT(1), SELECT(), ALIAS(), RECCOUNT()
+SELECT second
+SKIP 2
+? EOF('second'), EOF('first'), RECNO('second'), RECNO('first')
+"#,
+    );
+    let root = script.0.parent().unwrap();
+    let data = synthetic_table();
+    fs::write(root.join("left.dbf"), &data).unwrap();
+    fs::write(root.join("right.dbf"), &data).unwrap();
+    let result = script.invoke(&["run"], &["--data-dir", root.to_str().unwrap()]);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        result.stdout,
+        b"\r\n2 2 1 .F. .T.\r\n.F. 2 TOTAL NAME SECOND\r\nleft.dbf right.dbf 1 1 2\r\n32767 0\r\n32766 32767 THIRD 2\r\n.T. .F. 3 2"
+    );
+}
+
+#[test]
+fn stage_6a_form_init_preprocesses_includes_and_runs_headless_commands() {
+    let script = Fixture::new("entry.prg", b"DO FORM dialog.scx\nREAD EVENTS");
+    let root = script.0.parent().unwrap();
+    let (table, memo) = object_pair_with_methods(&[[
+        "form",
+        "",
+        "form",
+        "Dialog",
+        "",
+        "Caption = 'Dialog'",
+        r#"PROCEDURE Init
+#INCLUDE setup.h
+#DEFINE MSG_LOC "initialized"
+#IF ENABLED
+DECLARE INTEGER GetTickCount IN kernel32
+DEFINE WINDOW Inspector FROM 1, 1 TO 8, 25
+ACTIVATE WINDOW Inspector
+? MSG_LOC, TYPE("THIS"), TYPE("THIS.missing.child"), PCOUNT(), WVISIBLE("Inspector")
+DEAC WIND Inspector
+ACTI WIND Inspector
+? WVISIBLE("Inspector")
+#ELSE
+unsupported skipped syntax
+#ENDIF
+ENDPROC"#,
+    ]]);
+    fs::write(root.join("dialog.scx"), table).unwrap();
+    fs::write(root.join("dialog.sct"), memo).unwrap();
+    fs::write(root.join("setup.h"), b"#DEFINE ENABLED 1\n").unwrap();
+    let result = script.invoke(&["run"], &["--data-dir", root.to_str().unwrap()]);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(result.stdout, b"\r\ninitialized O U 0 .T.\r\n.T.");
+}
+
+#[test]
+fn stage_6a_directories_legacy_ui_and_set_commands_run_in_a_scoped_prg() {
+    let script = Fixture::new(
+        "setup.prg",
+        br#"
+MD child
+lcDir = "child"
+CD (lcDir)
+MKDIR nested
+CHDIR "nested"
+? JUSTFNAME(CURDIR()), JUSTFNAME(FULLPATH("test.txt"))
+CD ..
+RMDIR nested
+CHDIR ..
+RD child
+? DIRECTORY("child")
+ACTI SCRE
+DEFI WINDOW Inspector FROM 1,1 TO 5,10
+MODI WIND Inspector TITLE "Inspect"
+MOVE WINDOW Inspector TO 2,2
+ZOOM WINDOW Inspector MAX
+SHOW WINDOW Inspector
+? WEXIST("Inspector"), WVISIBLE("Inspector")
+HIDE WINDOW Inspector
+? WVISIBLE("Inspector")
+CLEAR WINDOWS
+? WEXIST("Inspector")
+DEFINE MENU Example BAR
+DEFINE PAD Edit OF Example PROMPT "Edit"
+DEFINE POPUP Choices FROM 1,1
+DEFINE BAR 1 OF Choices PROMPT "Choice"
+ON SELECTION BAR 1 OF Choices ? "chosen"
+ON PAD Edit OF Example ACTIVATE POPUP Choices
+ACTIVATE MENU Example
+ACTIVATE POPUP Choices
+SHOW MENU Example
+HIDE POPUP Choices
+DEACTIVATE MENU Example
+CLEAR POPUPS
+CLEAR MENUS
+SET MESSAGE TO "ready"
+SET HEADINGS OFF
+SET CURSOR OFF
+SET LIBRARY TO example.fll
+SET SYSMENU OFF
+SET COLOR TO W/B
+? SET("HEADINGS"), SET("CURSOR"), SET("LIBRARY"), SET("SYSMENU")
+CREATE TABLE scores (rank N(4,0))
+APPEND BLANK
+REPLACE rank WITH 1
+APPEND BLANK
+REPLACE rank WITH 2
+APPEND BLANK
+REPLACE rank WITH 3
+INDEX ON rank TAG rnk
+SET ORDER TO TAG rnk ;
+  DESCENDING
+SET FILTER TO rank <> 2
+GO TOP
+? rank
+SKIP
+? rank
+SKIP
+? EOF()
+SKIP -1
+? rank
+SCAN
+    ? rank
+ENDSCAN
+COUNT TO visible
+? visible
+SET FILTER TO
+SET ORDER TO rnk ASCENDING
+GO TOP
+? rank, EMPTY(SET("FILTER"))
+"#,
+    );
+    let root = script.0.parent().unwrap();
+    let result = script.invoke(&["run"], &["--data-dir", root.to_str().unwrap()]);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        result.stdout,
+        b"\r\nnested test.txt\r\n.F.\r\n.T. .T.\r\n.F.\r\n.F.\r\nOFF OFF example.fll OFF\r\n3\r\n1\r\n.T.\r\n1\r\n3\r\n1\r\n2\r\n1 .T."
+    );
+    assert!(!root.join("child").exists());
+
+    fs::write(&script.0, b"CD ..").unwrap();
+    let result = script.invoke(&["run"], &["--data-dir", root.to_str().unwrap()]);
+    assert!(!result.status.success(), "{result:?}");
+    assert!(String::from_utf8_lossy(&result.stderr).contains("outside the scoped workspace"));
+}
