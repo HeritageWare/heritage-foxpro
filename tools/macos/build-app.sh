@@ -52,9 +52,21 @@ trap 'rm -rf -- "$stage"' EXIT
 trap 'exit 1' HUP INT TERM
 app="$stage/$app_name"
 macos="$app/Contents/MacOS"
-mkdir -p -- "$macos"
+resources="$app/Contents/Resources"
+mkdir -p -- "$macos" "$resources"
 cp -- "$source_dir/Info.plist" "$app/Contents/Info.plist"
 install -m 755 -- "$binary" "$macos/heritage-foxpro"
+
+iconset="$stage/AppIcon.iconset"
+mkdir -- "$iconset"
+for size in 16 32 128 256 512; do
+    sips -z "$size" "$size" "$source_dir/AppIcon.png" \
+        --out "$iconset/icon_${size}x${size}.png" >/dev/null
+    doubled=$((size * 2))
+    sips -z "$doubled" "$doubled" "$source_dir/AppIcon.png" \
+        --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+done
+iconutil -c icns "$iconset" -o "$resources/AppIcon.icns"
 
 target="$(uname -m)-apple-macos12.0"
 xcrun swiftc -O -parse-as-library -target "$target" "$source_dir/main.swift" -o "$macos/HeritageFoxPro"

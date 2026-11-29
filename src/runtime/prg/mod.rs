@@ -1,67 +1,85 @@
 //! A bounded, independent subset of Visual FoxPro 9.0 SP2 PRG source.
 //!
-//! Supports scalar memory variables, expression output, IF, DO WHILE, and a
-//! small set of scalar functions. A caller can supply one read-only work area
-//! for metadata, record counts, and relative navigation. Character expressions
+//! Supports scalar memory variables, expression output, IF, DO WHILE, FOR,
+//! DO CASE, and a small set of scalar functions. Same-file procedures and functions support
+//! scalar parameters, LOCAL scopes and nested calls. A caller can supply a
+//! read-only work area for metadata, record counts, and relative navigation.
+//! Source character literals
 //! and identifiers are ASCII. Numeric expressions use finite f64 values and
 //! the writer receives Rust's decimal rendering, without Visual FoxPro's
 //! display-width and decimal settings. Language behavior is specification-derived
 //! from the [VFP 9 SP2 Help] and the [Hacker's Guide to Visual FoxPro], with
 //! synthetic tests.
 //!
-//! A project host may provide bounded DO, DO FORM, and terminal READ EVENTS.
-//! Opening tables from PRG code, SQL, the shell, macros, preprocessing,
-//! procedures, objects, arrays, dates, currency, and display options are
-//! outside this subset.
+//! A project host may provide bounded DO, DO FORM, READ EVENTS, and
+//! read-only table acquisition. The current run shares SET DELETED across
+//! work areas and keeps a separate physical record pointer for each area.
+//! Field expressions, data sessions, SQL, the shell, macros, preprocessing,
+//! private/public declarations, external procedure lookup, objects, arrays,
+//! dates, currency, and display options are outside this subset.
+//!
+//! A routine accepts untyped signature parameters or a leading [LPARAMETERS]
+//! declaration. Missing parameters default to false. Routine expressions pass
+//! scalars by value. Same-file [DO] WITH passes bare memory variables by
+//! reference and expressions, including parenthesized variables, by value.
+//! Typed parameters, explicit `@` references and SET UDFPARMS are pending.
+//! Low-level file functions require an explicitly supplied file directory.
+//! FOR accepts a scalar counter and a nonzero numeric STEP. Its bounds and
+//! increment are evaluated once. ENDFOR and NEXT both terminate the loop.
+//! [ASC] and [CHR] use the runtime's Windows-1252 byte projection. ASC
+//! requires a first character, and CHR accepts integer byte values.
+//! [CPCONVERT] supports exact CP437, CP850, and Windows-1252 conversion.
+//! Unsupported pages and bytes without an exact mapping report errors.
 //!
 //! [VFP 9 SP2 Help]: https://www.vfphelp.com/vfp9/index.htm
 //! [Hacker's Guide to Visual FoxPro]: https://hackfox.github.io/section4/s4g038.html
+//! [LPARAMETERS]: https://www.vfphelp.com/vfp9/_5wn12pdvw.htm
+//! [DO]: https://www.vfphelp.com/vfp9/_5wn12pdii.htm
+//! [ASC]: https://www.vfphelp.com/vfp9/_5wn12pph7.htm
+//! [CHR]: https://www.vfphelp.com/vfp9/_5wn12ppum.htm
+//! [CPCONVERT]: https://www.vfphelp.com/vfp9/_5wn12ppyw.htm
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::fmt;
 use std::io::Write;
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::{Arc, OnceLock};
 
-use crate::dbf::{Record, Table};
+use crate::dbf::Table;
+use crate::text::{CodePage, decode_windows_1252, encode_windows_1252};
 
+mod diagnostic;
+mod file_io;
+mod form_method;
+mod handlers;
 mod syntax;
 
+use diagnostic::{
+    ALIAS_NOT_FOUND, BEGINNING_OF_FILE, DATA_TYPE_MISMATCH, DIVIDE_BY_ZERO, END_OF_FILE,
+    NO_OPEN_TABLE, USER_ERROR, VARIABLE_NOT_FOUND,
+};
+pub use diagnostic::{
+    ERROR_INDEX_URL, Error, ErrorKind, ErrorReference, error_catalog, error_reference,
+};
+use file_io::FileIo;
+pub use form_method::{FormCaptions, FormErrorEvent, FormMethod, FormMethodSession};
+use handlers::Handlers;
+
 use syntax::{
-    Command, Expr, ExprKind, Function, Op, Statement, TableFunction, Value, numeric_prefix,
+    AreaSelector, Argument, Command, Expr, ExprKind, ForLoop, Function, Op, Routine, Statement,
+    TableFunction, Value, numeric_prefix,
 };
 
 const MAX_STEPS: usize = 100_000;
+const MAX_CALL_DEPTH: usize = 24;
+const MAX_EXECUTION_NESTING: usize = 192;
 const MAX_STRING_WORK_BYTES: usize = 8 * 1024 * 1024;
 const MIN_SKIP_SCAN_BUDGET: usize = 8 * 1024 * 1024;
-
-/// A syntax, execution, limit, or output error on a physical source line.
-#[derive(Debug)]
-pub struct Error {
-    line: usize,
-    message: String,
-}
-
-impl Error {
-    fn new(line: usize, message: impl Into<String>) -> Self {
-        Self {
-            line,
-            message: message.into(),
-        }
-    }
-
-    /// The one-based physical source line that caused the error.
-    pub fn line(&self) -> usize {
-        self.line
-    }
-}
-
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "line {}: {}", self.line, self.message)
-    }
-}
-
-impl std::error::Error for Error {}
+const MAX_OPEN_AREAS: usize = 32;
+const MAX_LOADED_RECORDS: usize = 8 * 1024 * 1024;
+const MAX_TABLE_INPUT_BYTES: usize = 128 * 1024 * 1024;
 
 /// Parses and runs a single PRG, writing the results of ? and ?? to `output`.
 ///
@@ -94,7 +112,9 @@ pub fn run_with_table(
     table: &Table<'_>,
     output: &mut impl Write,
 ) -> Result<(), Error> {
-    CommandSession::default().run_program(source, Some(table), None, output)
+    CommandSession::default()
+        .run_program(source, Some(table), None, None, output)
+        .map_err(Error::into_unhandled)
 }
 
 /// Operations that require a project workspace rather than a standalone PRG.
@@ -103,6 +123,13 @@ pub enum ProjectCommand<'a> {
     Do(&'a str),
     DoForm(&'a str),
     ReadEvents,
+    ClearEvents,
+}
+
+/// A scoped PRG resolved by a project host.
+pub struct ProjectSource {
+    pub name: String,
+    pub source: String,
 }
 
 /// The host resolves project-relative paths and supplies the form event loop.
@@ -112,6 +139,60 @@ pub trait ProjectHost {
         command: ProjectCommand<'_>,
         output: &mut dyn Write,
     ) -> Result<(), String>;
+
+    /// Runs a project command and preserves diagnostics from nested programs.
+    fn execute_with_diagnostic(
+        &mut self,
+        command: ProjectCommand<'_>,
+        output: &mut dyn Write,
+        line: usize,
+    ) -> Result<(), Error> {
+        self.execute(command, output)
+            .map_err(|error| Error::host(line, error))
+    }
+
+    /// Open a PRG for execution in the current runtime and error-handler scope.
+    /// Returning a source must be paired with a call to `leave_program`.
+    fn enter_program(
+        &mut self,
+        _target: &str,
+        _line: usize,
+    ) -> Result<Option<ProjectSource>, Error> {
+        Ok(None)
+    }
+
+    /// Open a PRG relative to the executing source when the host tracks source paths.
+    fn enter_program_from(
+        &mut self,
+        target: &str,
+        _source: &str,
+        line: usize,
+    ) -> Result<Option<ProjectSource>, Error> {
+        self.enter_program(target, line)
+    }
+
+    /// Restore the calling program's workspace location.
+    fn leave_program(&mut self) {}
+
+    /// Pump events while the calling PRG is suspended, then return its updated state.
+    fn read_events(
+        &mut self,
+        _state: &mut ProceduralState,
+        output: &mut dyn Write,
+        line: usize,
+    ) -> Result<(), Error> {
+        self.execute_with_diagnostic(ProjectCommand::ReadEvents, output, line)
+    }
+
+    /// Read the bounded contents of a DBF resolved within the host's workspace.
+    fn read_table(&mut self, _path: &str) -> Result<Vec<u8>, String> {
+        Err("opening a table requires a scoped table loader".into())
+    }
+
+    /// Read a table relative to the executing source when available.
+    fn read_table_from(&mut self, path: &str, _source: &str) -> Result<Vec<u8>, String> {
+        self.read_table(path)
+    }
 }
 
 /// Run a program with project commands enabled and a fresh memory scope.
@@ -120,7 +201,69 @@ pub fn run_in_project(
     host: &mut dyn ProjectHost,
     output: &mut dyn Write,
 ) -> Result<(), Error> {
-    CommandSession::default().run_program(source, None, Some(host), output)
+    run_named_project(source, "", host, output)
+}
+
+/// Run a project entry PRG with a workspace-relative name for diagnostics.
+pub fn run_named_project(
+    source: &str,
+    name: &str,
+    host: &mut dyn ProjectHost,
+    output: &mut dyn Write,
+) -> Result<(), Error> {
+    run_project_startup(source, name, host, output).map(drop)
+}
+
+/// Run project startup and return the procedural handler state for its event loop.
+pub fn run_project_startup(
+    source: &str,
+    name: &str,
+    host: &mut dyn ProjectHost,
+    output: &mut dyn Write,
+) -> Result<ProceduralState, Error> {
+    let mut session = CommandSession {
+        program_name: name.into(),
+        ..CommandSession::default()
+    };
+    session
+        .run_program(source, None, Some(host), None, output)
+        .map_err(Error::into_unhandled)?;
+    session.procedural.inherited = session
+        .variables
+        .into_iter()
+        .filter(|(_, variable)| !variable.local)
+        .map(|(name, variable)| (name, variable.value.borrow().clone()))
+        .collect();
+    session.procedural.startup_work_left = Some(session.string_work_left);
+    Ok(session.procedural)
+}
+
+/// Runs a project call and preserves structured errors for the caller's handlers.
+///
+/// Use [run_in_project] at the outermost project boundary.
+pub fn run_project_call(
+    source: &str,
+    host: &mut dyn ProjectHost,
+    output: &mut dyn Write,
+) -> Result<(), Error> {
+    CommandSession::default().run_program(source, None, Some(host), None, output)
+}
+
+/// Runs a PRG with low-level file functions scoped to an explicitly supplied directory.
+pub fn run_with_files(source: &str, root: &Path, output: &mut impl Write) -> Result<(), Error> {
+    let files = FileIo::new(root).map_err(|error| Error::host(1, error.to_string()))?;
+    CommandSession::default()
+        .run_program(source, None, None, Some(files), output)
+        .map_err(Error::into_unhandled)
+}
+
+/// Procedural diagnostics shared by startup code and a form's event loop.
+#[derive(Clone, Default)]
+pub struct ProceduralState {
+    on_error: Option<handlers::RegisteredHandler>,
+    last_message: Option<Arc<str>>,
+    inherited: HashMap<String, Value>,
+    startup_work_left: Option<usize>,
 }
 
 /// A bounded Command Window data session. Memory variables and SET EXACT
@@ -129,6 +272,10 @@ pub struct CommandSession {
     variables: HashMap<String, Variable>,
     exact: bool,
     string_work_left: usize,
+    procedural: ProceduralState,
+    program_name: Arc<str>,
+    form_method: Option<FormCaptions>,
+    suppress_on_error: bool,
 }
 
 impl Default for CommandSession {
@@ -137,13 +284,18 @@ impl Default for CommandSession {
             variables: HashMap::new(),
             exact: false,
             string_work_left: MAX_STRING_WORK_BYTES,
+            procedural: ProceduralState::default(),
+            program_name: Arc::from(""),
+            form_method: None,
+            suppress_on_error: false,
         }
     }
 }
 
 impl CommandSession {
     pub fn execute(&mut self, source: &str, output: &mut impl Write) -> Result<(), Error> {
-        self.run_program(source, None, None, output)
+        self.run_program(source, None, None, None, output)
+            .map_err(Error::into_unhandled)
     }
 
     fn run_program<'run>(
@@ -151,43 +303,123 @@ impl CommandSession {
         source: &str,
         table: Option<&Table<'_>>,
         host: Option<&'run mut dyn ProjectHost>,
+        files: Option<FileIo>,
         output: &'run mut dyn Write,
     ) -> Result<(), Error> {
         let program = syntax::parse(source)?;
+        self.run_parsed(source, &program, table, host, files, output)
+    }
+
+    fn run_parsed(
+        &mut self,
+        source: &str,
+        program: &syntax::Program,
+        table: Option<&Table<'_>>,
+        host: Option<&mut dyn ProjectHost>,
+        files: Option<FileIo>,
+        output: &mut dyn Write,
+    ) -> Result<(), Error> {
+        let work_areas = table
+            .map(|table| (1, WorkArea::new(None, table, Rows::Borrowed(table))))
+            .into_iter()
+            .collect();
         let mut runtime = Runtime {
             output,
             host,
+            files,
+            program: Arc::new(ProgramFrame::new(
+                source,
+                Arc::clone(&self.program_name),
+                program.routines.clone(),
+            )),
+            procedure: Arc::clone(&self.program_name),
+            procedure_line: 0,
+            handlers: Handlers::new(
+                self.procedural.on_error.take(),
+                self.procedural.last_message.take(),
+            ),
+            form_method: self.form_method.take(),
+            suppress_on_error: self.suppress_on_error,
             variables: std::mem::take(&mut self.variables),
-            work_area: table.map(|table| WorkArea {
-                table,
-                hide_deleted: false,
-                undeleted_count: None,
-                first_undeleted: None,
-                last_undeleted: None,
-                position: 0,
-                before_first: table.record_count == 0,
-                skip_scan_left: MIN_SKIP_SCAN_BUDGET.max(table.record_count.saturating_mul(2)),
-            }),
+            inherited: std::mem::take(&mut self.procedural.inherited)
+                .into_iter()
+                .map(|(name, value)| (name, Variable::new(false, value)))
+                .collect(),
+            callers: Vec::new(),
+            work_areas,
+            active_area: 1,
+            hide_deleted: false,
             exact: self.exact,
             steps_left: MAX_STEPS,
+            nesting: 0,
             string_work_left: self.string_work_left,
         };
-        let result = runtime.block(&program);
+        for name in &program.parameters {
+            runtime
+                .variables
+                .entry(name.clone())
+                .or_insert_with(|| Variable::new(program.parameters_local, Value::Logical(false)));
+        }
+        let result = runtime.block(&program.main);
         self.variables = runtime.variables;
+        self.procedural.inherited = runtime
+            .inherited
+            .into_iter()
+            .map(|(name, variable)| (name, variable.value.borrow().clone()))
+            .collect();
         self.exact = runtime.exact;
         self.string_work_left = runtime.string_work_left;
+        self.form_method = runtime.form_method;
+        self.procedural.on_error = runtime.handlers.on_error;
+        self.procedural.last_message = runtime.handlers.last_message;
         result.map(|_| ())
     }
 }
 
 struct Variable {
     local: bool,
-    value: Value,
+    value: Rc<RefCell<Value>>,
+}
+
+impl Variable {
+    fn new(local: bool, value: Value) -> Self {
+        Self {
+            local,
+            value: Rc::new(RefCell::new(value)),
+        }
+    }
+}
+
+enum Rows<'a> {
+    Borrowed(&'a Table<'a>),
+    Opened(Box<[bool]>),
+}
+
+impl Rows<'_> {
+    fn deleted(&self, index: usize) -> bool {
+        match self {
+            Self::Borrowed(table) => table
+                .records()
+                .nth(index)
+                .is_some_and(|record| record.deleted),
+            Self::Opened(records) => records.get(index).copied().unwrap_or(false),
+        }
+    }
+
+    fn owned_len(&self) -> usize {
+        match self {
+            Self::Borrowed(_) => 0,
+            Self::Opened(records) => records.len(),
+        }
+    }
 }
 
 struct WorkArea<'a> {
-    table: &'a Table<'a>,
-    hide_deleted: bool,
+    alias: Option<String>,
+    rows: Rows<'a>,
+    record_count: usize,
+    field_count: usize,
+    code_page: u16,
     undeleted_count: Option<usize>,
     first_undeleted: Option<usize>,
     last_undeleted: Option<usize>,
@@ -196,45 +428,61 @@ struct WorkArea<'a> {
     skip_scan_left: usize,
 }
 
-impl WorkArea<'_> {
-    fn count(&mut self) -> usize {
-        self.position = self.table.record_count;
-        self.before_first = self.table.record_count == 0;
-        if !self.hide_deleted {
-            return self.table.record_count;
+impl<'a> WorkArea<'a> {
+    fn new(alias: Option<String>, table: &Table<'_>, rows: Rows<'a>) -> Self {
+        Self {
+            alias,
+            rows,
+            record_count: table.record_count,
+            field_count: table.fields.len(),
+            code_page: table.code_page().unwrap_or(0),
+            undeleted_count: None,
+            first_undeleted: None,
+            last_undeleted: None,
+            position: 0,
+            before_first: table.record_count == 0,
+            skip_scan_left: MIN_SKIP_SCAN_BUDGET.max(table.record_count.saturating_mul(2)),
+        }
+    }
+
+    fn count(&mut self, hide_deleted: bool) -> usize {
+        self.position = self.record_count;
+        self.before_first = self.record_count == 0;
+        if !hide_deleted {
+            return self.record_count;
         }
         *self.undeleted_count.get_or_insert_with(|| {
-            self.table
-                .records()
-                .filter(|record| !record.deleted)
+            (0..self.record_count)
+                .filter(|&index| !self.rows.deleted(index))
                 .count()
         })
     }
 
     fn eof(&self) -> bool {
-        self.position == self.table.record_count
+        self.position == self.record_count
     }
 
-    fn go_top(&mut self) {
-        self.position = if self.hide_deleted {
-            let first = self.first_undeleted.unwrap_or_else(|| self.next_visible(0));
-            self.first_undeleted = Some(first);
-            first
+    fn go_top(&mut self, hide_deleted: bool) {
+        self.position = if hide_deleted {
+            *self.first_undeleted.get_or_insert_with(|| {
+                (0..self.record_count)
+                    .find(|&index| !self.rows.deleted(index))
+                    .unwrap_or(self.record_count)
+            })
         } else {
             0
         };
-        self.before_first = self.table.record_count == 0;
+        self.before_first = self.record_count == 0;
     }
 
-    fn go_bottom(&mut self) {
-        let count = self.table.record_count;
-        self.position = if self.hide_deleted {
+    fn go_bottom(&mut self, hide_deleted: bool) {
+        let count = self.record_count;
+        self.position = if hide_deleted {
             *self.last_undeleted.get_or_insert_with(|| {
-                self.table
-                    .records()
+                (0..count)
                     .rev()
-                    .position(|record| !record.deleted)
-                    .map_or(count, |offset| count - 1 - offset)
+                    .find(|&index| !self.rows.deleted(index))
+                    .unwrap_or(count)
             })
         } else {
             count.saturating_sub(1)
@@ -242,37 +490,46 @@ impl WorkArea<'_> {
         self.before_first = self.eof();
     }
 
-    fn skip(&mut self, offset: i32) -> Result<(), &'static str> {
-        let count = self.table.record_count;
+    fn skip(&mut self, offset: i32, hide_deleted: bool, line: usize) -> Result<(), Error> {
+        let count = self.record_count;
         let distance = offset.unsigned_abs() as usize;
         match offset.cmp(&0) {
             Ordering::Equal => {}
-            Ordering::Greater if self.eof() => return Err("end of file encountered"),
-            Ordering::Less if self.before_first => return Err("beginning of file encountered"),
+            Ordering::Greater if self.eof() => {
+                return Err(Error::vfp(line, END_OF_FILE, "end of file encountered"));
+            }
+            Ordering::Less if self.before_first => {
+                return Err(Error::vfp(
+                    line,
+                    BEGINNING_OF_FILE,
+                    "beginning of file encountered",
+                ));
+            }
             Ordering::Greater => {
                 let start = self.position + 1;
-                self.position = if self.hide_deleted {
+                self.position = if hide_deleted {
                     Self::visible_offset(
-                        self.table.records().skip(start),
-                        count - start,
+                        &self.rows,
+                        start..count,
                         distance,
                         &mut self.skip_scan_left,
-                    )?
-                    .map_or(count, |index| start + index)
+                    )
+                    .map_err(|message| Error::new(line, message))?
+                    .unwrap_or(count)
                 } else {
                     self.position.saturating_add(distance).min(count)
                 };
                 self.before_first = false;
             }
             Ordering::Less => {
-                let previous = if self.hide_deleted {
+                let previous = if hide_deleted {
                     Self::visible_offset(
-                        self.table.records().rev().skip(count - self.position),
-                        self.position,
+                        &self.rows,
+                        (0..self.position).rev(),
                         distance,
                         &mut self.skip_scan_left,
-                    )?
-                    .map(|index| self.position - 1 - index)
+                    )
+                    .map_err(|message| Error::new(line, message))?
                 } else {
                     self.position.checked_sub(distance)
                 };
@@ -280,7 +537,7 @@ impl WorkArea<'_> {
                     self.position = position;
                     self.before_first = false;
                 } else {
-                    self.go_top();
+                    self.go_top(hide_deleted);
                     self.before_first = true;
                 }
             }
@@ -288,79 +545,230 @@ impl WorkArea<'_> {
         Ok(())
     }
 
-    fn visible_offset<'row>(
-        records: impl Iterator<Item = Record<'row>>,
-        available: usize,
+    fn visible_offset(
+        rows: &Rows<'_>,
+        positions: impl ExactSizeIterator<Item = usize>,
         distance: usize,
         budget: &mut usize,
     ) -> Result<Option<usize>, &'static str> {
+        let available = positions.len();
         let scan_limit = available.min(*budget);
-        let found = records
+        let found = positions
             .take(scan_limit)
             .enumerate()
-            .filter(|(_, record)| !record.deleted)
-            .nth(distance - 1)
-            .map(|(index, _)| index);
-        *budget -= found.map_or(scan_limit, |index| index + 1);
+            .filter(|&(_, index)| !rows.deleted(index))
+            .nth(distance - 1);
+        *budget -= found.map_or(scan_limit, |(steps, _)| steps + 1);
         if found.is_none() && scan_limit < available {
             return Err("record navigation work limit exceeded");
         }
-        Ok(found)
-    }
-
-    fn next_visible(&self, start: usize) -> usize {
-        if self.hide_deleted {
-            self.table
-                .records()
-                .skip(start)
-                .position(|record| !record.deleted)
-                .map_or(self.table.record_count, |offset| start + offset)
-        } else {
-            start
-        }
+        Ok(found.map(|(_, index)| index))
     }
 }
 
-struct Runtime<'a, 'table> {
-    output: &'a mut dyn Write,
-    host: Option<&'a mut dyn ProjectHost>,
+struct ProgramFrame {
+    name: Arc<str>,
+    source: Arc<str>,
+    source_offsets: OnceLock<Vec<usize>>,
+    routines: HashMap<String, Arc<Routine>>,
+}
+
+impl ProgramFrame {
+    fn new(
+        source: impl Into<Arc<str>>,
+        name: Arc<str>,
+        routines: HashMap<String, Arc<Routine>>,
+    ) -> Self {
+        Self {
+            name,
+            source: source.into(),
+            source_offsets: OnceLock::new(),
+            routines,
+        }
+    }
+
+    fn line_contents(&self, line: usize) -> Option<Arc<str>> {
+        let offsets = self.source_offsets.get_or_init(|| {
+            let mut starts = vec![0];
+            let mut bytes = self.source.bytes().enumerate().peekable();
+            while let Some((index, byte)) = bytes.next() {
+                match byte {
+                    b'\r' if bytes.peek().is_some_and(|(_, next)| *next == b'\n') => {}
+                    b'\r' | b'\n' => starts.push(index + 1),
+                    _ => {}
+                }
+            }
+            starts
+        });
+        let index = line.checked_sub(1)?;
+        let start = *offsets.get(index)?;
+        let end = offsets.get(index + 1).copied().unwrap_or(self.source.len());
+        let text = self.source.get(start..end)?.trim_end_matches(['\r', '\n']);
+        (text.len() <= 4096).then(|| Arc::from(text))
+    }
+}
+
+struct Runtime<'out, 'host, 'table> {
+    output: &'out mut dyn Write,
+    host: Option<&'host mut dyn ProjectHost>,
+    files: Option<FileIo>,
     variables: HashMap<String, Variable>,
-    work_area: Option<WorkArea<'table>>,
+    inherited: HashMap<String, Variable>,
+    callers: Vec<HashMap<String, Variable>>,
+    program: Arc<ProgramFrame>,
+    procedure: Arc<str>,
+    procedure_line: usize,
+    handlers: Handlers,
+    form_method: Option<FormCaptions>,
+    suppress_on_error: bool,
+    work_areas: HashMap<u16, WorkArea<'table>>,
+    active_area: u16,
+    hide_deleted: bool,
     exact: bool,
     steps_left: usize,
+    nesting: usize,
     string_work_left: usize,
 }
 
-#[derive(Clone, Copy)]
 enum Flow {
     Next,
     Loop,
     Exit,
-    Return,
+    Return(Value),
 }
 
-impl<'table> Runtime<'_, 'table> {
+impl<'table> Runtime<'_, '_, 'table> {
     fn work_area(&mut self, line: usize, operation: &str) -> Result<&mut WorkArea<'table>, Error> {
-        self.work_area.as_mut().ok_or_else(|| {
-            Error::new(
-                line,
-                format!("{operation} requires an open table in the current work area"),
-            )
+        self.work_areas.get_mut(&self.active_area).ok_or_else(|| {
+            let message = format!("{operation} requires an open table in the current work area");
+            if matches!(operation, "GO TOP" | "GO BOTTOM" | "SKIP") {
+                Error::vfp(line, NO_OPEN_TABLE, message)
+            } else {
+                Error::new(line, message)
+            }
         })
     }
 
-    fn store(&mut self, name: &str, value: Value) {
-        if let Some(variable) = self.variables.get_mut(name) {
-            variable.value = value;
-        } else {
-            self.variables.insert(
-                name.to_owned(),
-                Variable {
-                    local: false,
-                    value,
-                },
-            );
+    fn area_number(&self, area: &AreaSelector, line: usize) -> Result<u16, Error> {
+        match area {
+            AreaSelector::Number(0) => Ok((1..=u16::MAX)
+                .find(|number| !self.work_areas.contains_key(number))
+                .expect("bounded work areas always leave a free number")),
+            AreaSelector::Number(number) => Ok(*number),
+            AreaSelector::Alias(alias) => self
+                .work_areas
+                .iter()
+                .find_map(|(&number, area)| (area.alias.as_ref() == Some(alias)).then_some(number))
+                .or_else(|| match alias.as_bytes() {
+                    [letter @ b'A'..=b'J'] => Some(u16::from(letter - b'A') + 1),
+                    _ => None,
+                })
+                .ok_or_else(|| {
+                    Error::vfp(
+                        line,
+                        ALIAS_NOT_FOUND,
+                        format!("unknown table alias {alias}"),
+                    )
+                }),
         }
+    }
+
+    fn use_table(
+        &mut self,
+        path: Option<&Expr>,
+        area: Option<&AreaSelector>,
+        alias: Option<&str>,
+        line: usize,
+    ) -> Result<(), Error> {
+        let number = area.map_or(Ok(self.active_area), |area| self.area_number(area, line))?;
+        let Some(path) = path else {
+            self.work_areas.remove(&number);
+            return Ok(());
+        };
+        if self.work_areas.len() == MAX_OPEN_AREAS && !self.work_areas.contains_key(&number) {
+            return Err(Error::new(line, "open work area limit exceeded"));
+        }
+        let Value::Character(path) = self.eval(path)? else {
+            return Err(Error::new(line, "USE file name must be character data"));
+        };
+        let alias = alias.map(str::to_owned).unwrap_or_else(|| {
+            let file = path.rsplit(['/', '\\']).next().expect("one path component");
+            file.rsplit_once('.')
+                .map_or(file, |(stem, _)| stem)
+                .to_ascii_uppercase()
+        });
+        let mut letters = alias.bytes();
+        if alias.len() > 128
+            || !letters
+                .next()
+                .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+            || !letters.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        {
+            return Err(Error::new(line, "USE requires a valid table alias"));
+        }
+        if self
+            .work_areas
+            .iter()
+            .any(|(&area, open)| area != number && open.alias.as_ref() == Some(&alias))
+        {
+            return Err(Error::new(
+                line,
+                format!("table alias {alias} is already in use"),
+            ));
+        }
+        let bytes = self
+            .host
+            .as_deref_mut()
+            .ok_or_else(|| Error::new(line, "opening a table requires a scoped table loader"))?
+            .read_table_from(&path, &self.program.name)
+            .map_err(|message| Error::new(line, message))?;
+        if bytes.len() > MAX_TABLE_INPUT_BYTES {
+            return Err(Error::new(line, "table input limit exceeded"));
+        }
+        let table = Table::parse(&bytes)
+            .map_err(|error| Error::new(line, format!("invalid DBF: {error}")))?;
+        let existing_records: usize = self
+            .work_areas
+            .iter()
+            .filter(|&(&area, _)| area != number)
+            .map(|(_, open)| open.rows.owned_len())
+            .sum();
+        if table.record_count > MAX_LOADED_RECORDS - existing_records {
+            return Err(Error::new(line, "open table record limit exceeded"));
+        }
+        let rows = Rows::Opened(table.records().map(|row| row.deleted).collect());
+        self.work_areas
+            .insert(number, WorkArea::new(Some(alias), &table, rows));
+        Ok(())
+    }
+
+    fn variable(&self, name: &str) -> Option<&Variable> {
+        self.variables
+            .get(name)
+            .or_else(|| {
+                self.callers
+                    .iter()
+                    .rev()
+                    .find_map(|caller| caller.get(name).filter(|variable| !variable.local))
+            })
+            .or_else(|| self.inherited.get(name))
+    }
+
+    fn store(&mut self, name: &str, value: Value) {
+        if let Some(variable) = self.variable(name) {
+            *variable.value.borrow_mut() = value;
+        } else {
+            self.variables
+                .insert(name.to_owned(), Variable::new(false, value));
+        }
+    }
+
+    fn enter(&mut self, line: usize) -> Result<(), Error> {
+        if self.nesting == MAX_EXECUTION_NESTING {
+            return Err(Error::new(line, "execution nesting limit exceeded"));
+        }
+        self.nesting += 1;
+        Ok(())
     }
 
     fn step(&mut self, line: usize) -> Result<(), Error> {
@@ -383,145 +791,487 @@ impl<'table> Runtime<'_, 'table> {
         self.string_work(text.len(), line)?;
         self.output
             .write_all(text.as_bytes())
-            .map_err(|err| Error::new(line, format!("output error: {err}")))
+            .map_err(|err| Error::host(line, format!("output error: {err}")))
     }
 
     fn block(&mut self, statements: &[Statement]) -> Result<Flow, Error> {
+        self.enter(statements.first().map_or(1, |statement| statement.line))?;
+        let result = self.run_block(statements);
+        self.nesting -= 1;
+        result
+    }
+
+    fn run_block(&mut self, statements: &[Statement]) -> Result<Flow, Error> {
         for statement in statements {
-            let line = statement.line;
-            self.step(line)?;
-            match &statement.value {
-                Command::Local(names) => {
-                    for name in names {
-                        let var = self.variables.entry(name.clone()).or_insert(Variable {
-                            local: true,
-                            value: Value::Logical(false),
-                        });
-                        if !var.local {
-                            return Err(Error::new(
-                                line,
-                                format!("LOCAL follows assignment to {name}"),
-                            ));
+            loop {
+                self.step(statement.line)?;
+                match self.run_statement(statement) {
+                    Ok(Flow::Next) => break,
+                    Ok(flow) => return Ok(flow),
+                    Err(error) => {
+                        let error = self.capture_error(error);
+                        if !self.dispatch_error(error)? {
+                            break;
                         }
                     }
-                }
-                Command::Store(names, expr) => {
-                    let value = self.eval(expr)?;
-                    for name in names {
-                        self.store(name, value.clone());
-                    }
-                }
-                Command::Print(newline, expressions) => {
-                    if *newline {
-                        self.write("\r\n", line)?;
-                    }
-                    for (index, expr) in expressions.iter().enumerate() {
-                        let value = self.eval(expr)?;
-                        if index > 0 {
-                            self.write(" ", line)?;
-                        }
-                        match value {
-                            Value::Character(text) => self.write(&text, line)?,
-                            Value::Number(number) => self.write(&number.to_string(), line)?,
-                            Value::Logical(true) => self.write(".T.", line)?,
-                            Value::Logical(false) => self.write(".F.", line)?,
-                            Value::Null => self.write(".NULL.", line)?,
-                        }
-                    }
-                }
-                Command::If(condition, yes, no) => {
-                    let branch = if truth(&self.eval(condition)?, condition.line)? {
-                        yes
-                    } else {
-                        no
-                    };
-                    match self.block(branch)? {
-                        Flow::Next => {}
-                        flow => return Ok(flow),
-                    }
-                }
-                Command::While(condition, body) => {
-                    while truth(&self.eval(condition)?, condition.line)? {
-                        match self.block(body)? {
-                            Flow::Next | Flow::Loop => {}
-                            Flow::Exit => break,
-                            Flow::Return => return Ok(Flow::Return),
-                        }
-                    }
-                }
-                Command::Loop => return Ok(Flow::Loop),
-                Command::Exit => return Ok(Flow::Exit),
-                Command::Return(value) => {
-                    if let Some(value) = value {
-                        self.eval(value)?;
-                    }
-                    return Ok(Flow::Return);
-                }
-                Command::Launch { form, path } => {
-                    let Value::Character(path) = self.eval(path)? else {
-                        return Err(Error::new(line, "project file name must be character data"));
-                    };
-                    let command = if *form {
-                        ProjectCommand::DoForm(&path)
-                    } else {
-                        ProjectCommand::Do(&path)
-                    };
-                    self.project_command(command, line)?;
-                }
-                Command::ReadEvents => self.project_command(ProjectCommand::ReadEvents, line)?,
-                Command::Exact(on) => self.exact = *on,
-                Command::Deleted(on) => {
-                    self.work_area(line, "SET DELETED")?.hide_deleted = *on;
-                }
-                Command::Count(name) => {
-                    let count = self.work_area(line, "COUNT")?.count();
-                    self.store(name, Value::Number(count as f64));
-                }
-                Command::GoTop => self.work_area(line, "GO TOP")?.go_top(),
-                Command::GoBottom => self.work_area(line, "GO BOTTOM")?.go_bottom(),
-                Command::Skip(offset) => {
-                    let offset = if let Some(expr) = offset {
-                        let Value::Number(value) = self.eval(expr)? else {
-                            return Err(Error::new(line, "SKIP offset must be numeric"));
-                        };
-                        let value = value.trunc();
-                        if !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&value) {
-                            return Err(Error::new(
-                                line,
-                                "SKIP offset is outside the signed 32-bit range",
-                            ));
-                        }
-                        value as i32
-                    } else {
-                        1
-                    };
-                    self.work_area(line, "SKIP")?
-                        .skip(offset)
-                        .map_err(|message| Error::new(line, message))?;
                 }
             }
         }
         Ok(Flow::Next)
     }
 
+    fn run_statement(&mut self, statement: &Statement) -> Result<Flow, Error> {
+        let line = statement.line;
+        match &statement.value {
+            Command::Local(names) => {
+                for name in names {
+                    let var = self
+                        .variables
+                        .entry(name.clone())
+                        .or_insert_with(|| Variable::new(true, Value::Logical(false)));
+                    if !var.local {
+                        return Err(Error::new(
+                            line,
+                            format!("LOCAL follows assignment to {name}"),
+                        ));
+                    }
+                }
+            }
+            Command::Store(names, expr) => {
+                let value = self.eval(expr)?;
+                for name in names {
+                    self.store(name, value.clone());
+                }
+            }
+            Command::SetCaption(form, expression) => {
+                if self.form_method.is_none() {
+                    return Err(Error::new(
+                        line,
+                        "Caption assignment requires a form method",
+                    ));
+                }
+                let Value::Character(value) = self.eval(expression)? else {
+                    return Err(Error::vfp(
+                        line,
+                        DATA_TYPE_MISMATCH,
+                        "Caption requires character data",
+                    ));
+                };
+                self.string_work(value.len(), line)?;
+                let captions = self.form_method.as_mut().expect("validated form method");
+                captions.set(*form, value.to_string());
+            }
+            Command::Print(newline, expressions) => {
+                if *newline {
+                    self.write("\r\n", line)?;
+                }
+                for (index, expr) in expressions.iter().enumerate() {
+                    let value = self.eval(expr)?;
+                    if index > 0 {
+                        self.write(" ", line)?;
+                    }
+                    match value {
+                        Value::Character(text) => self.write(&text, line)?,
+                        Value::Number(number) => self.write(&number.to_string(), line)?,
+                        Value::Logical(true) => self.write(".T.", line)?,
+                        Value::Logical(false) => self.write(".F.", line)?,
+                        Value::Null => self.write(".NULL.", line)?,
+                        Value::Exception(_) => self.write("(Object)", line)?,
+                    }
+                }
+            }
+            Command::If(condition, yes, no) => {
+                let branch = if truth(&self.eval(condition)?, condition.line)? {
+                    yes
+                } else {
+                    no
+                };
+                match self.block(branch)? {
+                    Flow::Next => {}
+                    flow => return Ok(flow),
+                }
+            }
+            Command::While(condition, body) => {
+                while truth(&self.eval(condition)?, condition.line)? {
+                    match self.block(body)? {
+                        Flow::Next | Flow::Loop => {}
+                        Flow::Exit => break,
+                        flow @ Flow::Return(_) => return Ok(flow),
+                    }
+                }
+            }
+            Command::For(spec) => match self.for_loop(spec, line)? {
+                Flow::Next => {}
+                flow => return Ok(flow),
+            },
+            Command::Case(cases, otherwise) => match self.case(cases, otherwise)? {
+                Flow::Next => {}
+                flow => return Ok(flow),
+            },
+            Command::Loop => return Ok(Flow::Loop),
+            Command::Exit => return Ok(Flow::Exit),
+            Command::Return(value) => {
+                let value = value
+                    .as_ref()
+                    .map_or(Ok(Value::Logical(true)), |expr| self.eval(expr))?;
+                return Ok(Flow::Return(value));
+            }
+            Command::Raise(value, detail) => return self.raise(value, detail.as_ref(), line),
+            Command::OnError(handler) => {
+                self.register_handler(handler.as_ref());
+            }
+            Command::Retry => return self.retry(line),
+            Command::Try {
+                body,
+                catches,
+                finally,
+            } => return self.try_block(body, catches, finally),
+            Command::Throw(value) => return self.throw(value.as_ref(), line),
+            Command::CallRoutine(name, args) => {
+                let routine = self.resolve_routine(name, args.len(), line)?;
+                let bound = self.bind_arguments(args)?;
+                self.run_routine(name, &routine, bound)?;
+            }
+            Command::Launch {
+                form,
+                path,
+                arguments,
+            } => {
+                let Value::Character(path) = self.eval(path)? else {
+                    return Err(Error::new(line, "project file name must be character data"));
+                };
+                if *form {
+                    self.project_command(ProjectCommand::DoForm(&path), line)?;
+                } else {
+                    let bound = self.bind_arguments(arguments)?;
+                    self.call_program(&path, bound, line)?;
+                }
+            }
+            Command::ReadEvents => self.read_events(line)?,
+            Command::ClearEvents => self.project_command(ProjectCommand::ClearEvents, line)?,
+            Command::Exact(on) => self.exact = *on,
+            Command::Deleted(on) => {
+                if self.host.is_none() && self.work_areas.is_empty() {
+                    self.work_area(line, "SET DELETED")?;
+                }
+                self.hide_deleted = *on;
+            }
+            Command::Use { path, area, alias } => {
+                self.use_table(path.as_ref(), area.as_ref(), alias.as_deref(), line)?;
+            }
+            Command::SelectArea(area) => self.active_area = self.area_number(area, line)?,
+            Command::Count(name) => {
+                let hide_deleted = self.hide_deleted;
+                let count = self.work_area(line, "COUNT")?.count(hide_deleted);
+                self.store(name, Value::Number(count as f64));
+            }
+            Command::GoTop => {
+                let hide_deleted = self.hide_deleted;
+                self.work_area(line, "GO TOP")?.go_top(hide_deleted);
+            }
+            Command::GoBottom => {
+                let hide_deleted = self.hide_deleted;
+                self.work_area(line, "GO BOTTOM")?.go_bottom(hide_deleted);
+            }
+            Command::Skip(offset) => {
+                let offset = if let Some(expr) = offset {
+                    let Value::Number(value) = self.eval(expr)? else {
+                        return Err(Error::new(line, "SKIP offset must be numeric"));
+                    };
+                    let value = value.trunc();
+                    if !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&value) {
+                        return Err(Error::new(
+                            line,
+                            "SKIP offset is outside the signed 32-bit range",
+                        ));
+                    }
+                    value as i32
+                } else {
+                    1
+                };
+                let hide_deleted = self.hide_deleted;
+                self.work_area(line, "SKIP")?
+                    .skip(offset, hide_deleted, line)?;
+            }
+        }
+        Ok(Flow::Next)
+    }
+
+    fn for_loop(&mut self, spec: &ForLoop, line: usize) -> Result<Flow, Error> {
+        let mut value = self.for_number(&spec.initial)?;
+        let limit = self.for_number(&spec.limit)?;
+        let step = spec
+            .step
+            .as_ref()
+            .map_or(Ok(1.0), |expr| self.for_number(expr))?;
+        if step == 0.0 {
+            return Err(Error::new(line, "the FOR profile requires a nonzero STEP"));
+        }
+        self.store(&spec.counter, Value::Number(value));
+        while if step > 0.0 {
+            value <= limit
+        } else {
+            value >= limit
+        } {
+            self.step(line)?;
+            match self.block(&spec.body)? {
+                Flow::Next | Flow::Loop => {}
+                Flow::Exit => break,
+                flow @ Flow::Return(_) => return Ok(flow),
+            }
+            let counter = self
+                .variable(&spec.counter)
+                .and_then(|variable| match *variable.value.borrow() {
+                    Value::Number(value) => Some(value),
+                    _ => None,
+                })
+                .ok_or_else(|| Error::new(line, "FOR counter must remain numeric"))?;
+            value = counter + step;
+            self.store(&spec.counter, finite(value, line)?);
+        }
+        Ok(Flow::Next)
+    }
+
+    fn for_number(&mut self, expr: &Expr) -> Result<f64, Error> {
+        match self.eval(expr)? {
+            Value::Number(number) => Ok(number),
+            _ => Err(Error::new(expr.line, "FOR bounds and STEP must be numeric")),
+        }
+    }
+
+    fn case(
+        &mut self,
+        cases: &[(Expr, Vec<Statement>)],
+        otherwise: &[Statement],
+    ) -> Result<Flow, Error> {
+        for (condition, body) in cases {
+            if truth(&self.eval(condition)?, condition.line)? {
+                return self.block(body);
+            }
+        }
+        self.block(otherwise)
+    }
+
+    fn read_events(&mut self, line: usize) -> Result<(), Error> {
+        let host = self
+            .host
+            .as_deref_mut()
+            .ok_or_else(|| Error::new(line, "READ EVENTS requires a project workspace"))?;
+        let visible: HashMap<_, _> = self
+            .inherited
+            .iter()
+            .chain(
+                self.callers
+                    .iter()
+                    .flat_map(|frame| frame.iter())
+                    .filter(|(_, variable)| !variable.local),
+            )
+            .chain(&self.variables)
+            .collect();
+        let mut state = ProceduralState {
+            on_error: self.handlers.on_error.take(),
+            last_message: self.handlers.last_message.take(),
+            inherited: visible
+                .iter()
+                .filter(|(_, variable)| !variable.local)
+                .map(|(name, variable)| ((*name).clone(), variable.value.borrow().clone()))
+                .collect(),
+            startup_work_left: Some(self.string_work_left),
+        };
+        let result = host.read_events(&mut state, self.output, line);
+        self.handlers.on_error = state.on_error;
+        self.handlers.last_message = state.last_message;
+        self.string_work_left = state.startup_work_left.unwrap_or(self.string_work_left);
+        for (name, value) in state.inherited {
+            if let Some(variable) = visible.get(&name) {
+                *variable.value.borrow_mut() = value;
+            }
+        }
+        result
+    }
+
     fn project_command(&mut self, command: ProjectCommand<'_>, line: usize) -> Result<(), Error> {
         self.host
             .as_deref_mut()
             .ok_or_else(|| Error::new(line, "command requires a project workspace"))?
-            .execute(command, self.output)
-            .map_err(|message| Error::new(line, message))
+            .execute_with_diagnostic(command, self.output, line)
+    }
+
+    fn bind_arguments(&mut self, args: &[Argument]) -> Result<Vec<Variable>, Error> {
+        args.iter()
+            .map(|arg| match arg {
+                Argument::Value(expr) => Ok(Variable::new(true, self.eval(expr)?)),
+                Argument::Reference(name, line) => self
+                    .variable(name)
+                    .map(|var| Variable {
+                        local: true,
+                        value: Rc::clone(&var.value),
+                    })
+                    .ok_or_else(|| {
+                        Error::vfp(
+                            *line,
+                            VARIABLE_NOT_FOUND,
+                            format!("undefined memory variable {name}"),
+                        )
+                    }),
+            })
+            .collect()
+    }
+
+    fn call_program(
+        &mut self,
+        path: &str,
+        arguments: Vec<Variable>,
+        line: usize,
+    ) -> Result<(), Error> {
+        if self.callers.len() >= MAX_CALL_DEPTH {
+            return Err(Error::new(line, "routine call depth limit exceeded"));
+        }
+        let source = self
+            .host
+            .as_deref_mut()
+            .ok_or_else(|| Error::new(line, "command requires a project workspace"))?
+            .enter_program_from(path, &self.program.name, line)?;
+        let Some(source) = source else {
+            if !arguments.is_empty() {
+                return Err(Error::new(
+                    line,
+                    "project host does not support external PRG parameters",
+                ));
+            }
+            return self.project_command(ProjectCommand::Do(path), line);
+        };
+        let result = self.run_external(source, arguments, line);
+        self.host
+            .as_deref_mut()
+            .expect("external PRG has a host")
+            .leave_program();
+        result
+    }
+
+    fn run_external(
+        &mut self,
+        source: ProjectSource,
+        arguments: Vec<Variable>,
+        line: usize,
+    ) -> Result<(), Error> {
+        let name: Arc<str> = source.name.into();
+        let program =
+            syntax::parse(&source.source).map_err(|error| error.with_program(name.to_string()))?;
+        if arguments.len() > program.parameters.len() {
+            return Err(Error::new(line, format!("too many arguments to {name}")));
+        }
+        let frame = Arc::new(ProgramFrame::new(
+            source.source,
+            Arc::clone(&name),
+            program.routines,
+        ));
+        let previous = std::mem::replace(&mut self.program, frame);
+        let result = self.run_frame(
+            &name,
+            0,
+            &program.parameters,
+            program.parameters_local,
+            &program.main,
+            arguments,
+        );
+        self.program = previous;
+        result.map(|_| ())
+    }
+
+    fn resolve_routine(
+        &self,
+        name: &str,
+        arguments: usize,
+        line: usize,
+    ) -> Result<Arc<Routine>, Error> {
+        let routine = self
+            .program
+            .routines
+            .get(name)
+            .ok_or_else(|| Error::new(line, format!("undefined routine {name}")))?;
+        if arguments > routine.parameters.len() {
+            return Err(Error::new(line, format!("too many arguments to {name}")));
+        }
+        if self.callers.len() == MAX_CALL_DEPTH {
+            return Err(Error::new(line, "routine call depth limit exceeded"));
+        }
+        Ok(Arc::clone(routine))
+    }
+
+    fn run_routine(
+        &mut self,
+        name: &str,
+        routine: &Routine,
+        arguments: Vec<Variable>,
+    ) -> Result<Value, Error> {
+        self.run_frame(
+            name,
+            routine.line,
+            &routine.parameters,
+            true,
+            &routine.body,
+            arguments,
+        )
+    }
+
+    fn run_frame(
+        &mut self,
+        name: &str,
+        declaration_line: usize,
+        parameters: &[String],
+        parameters_local: bool,
+        body: &[Statement],
+        arguments: Vec<Variable>,
+    ) -> Result<Value, Error> {
+        let mut arguments = arguments.into_iter();
+        let frame = parameters
+            .iter()
+            .map(|name| {
+                let mut variable = arguments
+                    .next()
+                    .unwrap_or_else(|| Variable::new(parameters_local, Value::Logical(false)));
+                variable.local = parameters_local;
+                (name.clone(), variable)
+            })
+            .collect();
+        self.callers
+            .push(std::mem::replace(&mut self.variables, frame));
+        let previous_name = std::mem::replace(&mut self.procedure, Arc::from(name));
+        let previous_line = std::mem::replace(&mut self.procedure_line, declaration_line);
+        let result = self.block(body);
+        self.procedure = previous_name;
+        self.procedure_line = previous_line;
+        self.variables = self.callers.pop().expect("routine has a caller");
+        match result? {
+            Flow::Return(value) => Ok(value),
+            Flow::Next => Ok(Value::Logical(true)),
+            Flow::Loop | Flow::Exit => unreachable!("parser confines LOOP and EXIT to loops"),
+        }
     }
 
     fn eval(&mut self, expr: &Expr) -> Result<Value, Error> {
+        self.step(expr.line)?;
+        self.enter(expr.line)?;
+        let result = self.eval_inner(expr);
+        self.nesting -= 1;
+        result
+    }
+
+    fn eval_inner(&mut self, expr: &Expr) -> Result<Value, Error> {
         let line = expr.line;
-        self.step(line)?;
         match &expr.kind {
             ExprKind::Literal(value) => Ok(value.clone()),
             ExprKind::Variable(name) => self
-                .variables
-                .get(name)
-                .map(|var| var.value.clone())
-                .ok_or_else(|| Error::new(line, format!("undefined memory variable {name}"))),
+                .variable(name)
+                .map(|var| var.value.borrow().clone())
+                .ok_or_else(|| {
+                    Error::vfp(
+                        line,
+                        VARIABLE_NOT_FOUND,
+                        format!("undefined memory variable {name}"),
+                    )
+                }),
             ExprKind::Unary(op, arg) => match (op, self.eval(arg)?) {
                 (_, Value::Null) => Ok(Value::Null),
                 (Op::Not, Value::Logical(value)) => Ok(Value::Logical(!value)),
@@ -540,7 +1290,19 @@ impl<'table> Runtime<'_, 'table> {
                 let right = self.eval(right)?;
                 self.binary(*op, left, right, line)
             }
+            ExprKind::Property(object, name) => {
+                let object = self.eval(object)?;
+                self.exception_property(object, name, line)
+            }
             ExprKind::Call(function, args) => self.call(*function, args, line),
+            ExprKind::RoutineCall(name, args) => {
+                let routine = self.resolve_routine(name, args.len(), line)?;
+                let mut bound = Vec::with_capacity(args.len());
+                for expr in args {
+                    bound.push(Variable::new(true, self.eval(expr)?));
+                }
+                self.run_routine(name, &routine, bound)
+            }
         }
     }
 
@@ -556,7 +1318,7 @@ impl<'table> Runtime<'_, 'table> {
                     Op::Subtract => left - right,
                     Op::Multiply => left * right,
                     Op::Divide | Op::Modulo if right == 0.0 => {
-                        return Err(Error::new(line, "division by zero"));
+                        return Err(Error::vfp(line, DIVIDE_BY_ZERO, "division by zero"));
                     }
                     Op::Divide => left / right,
                     Op::Modulo => {
@@ -601,11 +1363,52 @@ impl<'table> Runtime<'_, 'table> {
                 comparison(op, order, line)
             }
             (Value::Logical(left), Value::Logical(right)) => comparison(op, left.cmp(&right), line),
-            _ => Err(Error::new(line, "operands have incompatible types")),
+            _ => Err(Error::vfp(
+                line,
+                DATA_TYPE_MISMATCH,
+                "operands have incompatible types",
+            )),
         }
     }
 
     fn call(&mut self, function: Function, args: &[Expr], line: usize) -> Result<Value, Error> {
+        match function {
+            Function::File(function) => {
+                if self.files.is_none() {
+                    return Err(Error::new(
+                        line,
+                        "file functions require an explicit file directory",
+                    ));
+                }
+                let values = args
+                    .iter()
+                    .map(|arg| self.eval(arg))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let files = self.files.as_mut().expect("checked above");
+                return files.call(function, &values, line);
+            }
+            Function::Alias => {
+                let name = self
+                    .work_areas
+                    .get(&self.active_area)
+                    .and_then(|area| area.alias.as_deref())
+                    .unwrap_or("");
+                return Ok(Value::Character(name.into()));
+            }
+            Function::Used => {
+                return Ok(Value::Logical(
+                    self.work_areas.contains_key(&self.active_area),
+                ));
+            }
+            Function::SelectedArea => return Ok(Value::Number(f64::from(self.active_area))),
+            Function::ErrorNumber
+            | Function::Message
+            | Function::LineNumber
+            | Function::ProgramName => {
+                return self.error_function(function, args, line);
+            }
+            _ => {}
+        }
         if let Function::Table(function) = function {
             let operation = match function {
                 TableFunction::Reccount => "RECCOUNT()",
@@ -617,18 +1420,12 @@ impl<'table> Runtime<'_, 'table> {
                 TableFunction::Bof => "BOF()",
             };
             let area = self.work_area(line, operation)?;
-            let table = area.table;
             return Ok(match function {
-                TableFunction::Reccount => Value::Number(table.record_count as f64),
-                TableFunction::Fcount => Value::Number(table.fields.len() as f64),
-                TableFunction::Cpdbf => Value::Number(f64::from(table.code_page().unwrap_or(0))),
+                TableFunction::Reccount => Value::Number(area.record_count as f64),
+                TableFunction::Fcount => Value::Number(area.field_count as f64),
+                TableFunction::Cpdbf => Value::Number(f64::from(area.code_page)),
                 TableFunction::Recno => Value::Number((area.position + 1) as f64),
-                TableFunction::Deleted => Value::Logical(
-                    table
-                        .records()
-                        .nth(area.position)
-                        .is_some_and(|record| record.deleted),
-                ),
+                TableFunction::Deleted => Value::Logical(area.rows.deleted(area.position)),
                 TableFunction::Eof => Value::Logical(area.eof()),
                 TableFunction::Bof => Value::Logical(area.before_first),
             });
@@ -648,16 +1445,37 @@ impl<'table> Runtime<'_, 'table> {
                 });
             }
             Function::Isnull => return Ok(Value::Logical(matches!(first, Value::Null))),
+            Function::Cpconvert => {
+                let second = self.eval(&args[1])?;
+                let text = self.eval(&args[2])?;
+                return self.cpconvert(first, second, text, line);
+            }
             _ => {}
         }
         match (function, first) {
             (_, Value::Null) => Ok(Value::Null),
             (Function::Abs, Value::Number(number)) => finite(number.abs(), line),
             (Function::Int, Value::Number(number)) => finite(number.trunc(), line),
+            (Function::Asc, Value::Character(text)) => {
+                let first = text
+                    .chars()
+                    .next()
+                    .ok_or_else(|| Error::new(line, "ASC requires a nonempty character value"))?;
+                let mut utf8 = [0; 4];
+                let byte = encode_windows_1252(first.encode_utf8(&mut utf8))
+                    .ok_or_else(|| Error::new(line, "ASC requires a Windows-1252 character"))?[0];
+                Ok(Value::Number(f64::from(byte)))
+            }
+            (Function::Chr, Value::Number(byte))
+                if (0.0..=255.0).contains(&byte) && byte.fract() == 0.0 =>
+            {
+                Ok(Value::Character(decode_windows_1252(&[byte as u8]).into()))
+            }
+            (Function::Chr, _) => Err(Error::new(line, "CHR requires an integer from 0 to 255")),
             (function, Value::Character(text)) => {
                 self.string_work(text.len(), line)?;
                 match function {
-                    Function::Len => Ok(Value::Number(text.len() as f64)),
+                    Function::Len => Ok(Value::Number(text.chars().count() as f64)),
                     Function::Upper => Ok(Value::Character(text.to_ascii_uppercase().into())),
                     Function::Lower => Ok(Value::Character(text.to_ascii_lowercase().into())),
                     Function::Alltrim => Ok(Value::Character(text.trim_matches(' ').into())),
@@ -670,6 +1488,50 @@ impl<'table> Runtime<'_, 'table> {
             _ => Err(Error::new(line, "function requires a character argument")),
         }
     }
+
+    fn cpconvert(
+        &mut self,
+        from: Value,
+        to: Value,
+        text: Value,
+        line: usize,
+    ) -> Result<Value, Error> {
+        if matches!(from, Value::Null) || matches!(to, Value::Null) || matches!(text, Value::Null) {
+            return Ok(Value::Null);
+        }
+        let (Value::Number(from), Value::Number(to), Value::Character(text)) = (from, to, text)
+        else {
+            return Err(Error::new(
+                line,
+                "CPCONVERT requires two code pages and character text",
+            ));
+        };
+        let from = conversion_page(from, line)?;
+        let to = conversion_page(to, line)?;
+        self.string_work(text.len(), line)?;
+        let bytes = encode_windows_1252(&text)
+            .ok_or_else(|| Error::new(line, "CPCONVERT requires Windows-1252 byte storage"))?;
+        let decoded = from
+            .decode(&bytes)
+            .map_err(|error| Error::new(line, error.to_string()))?;
+        self.string_work(decoded.len(), line)?;
+        let bytes = to
+            .encode(&decoded)
+            .map_err(|error| Error::new(line, error.to_string()))?;
+        // Project the converted bytes back into the runtime representation so
+        // subsequent ASC, CPCONVERT and file writes recover those exact bytes.
+        Ok(Value::Character(decode_windows_1252(&bytes).into()))
+    }
+}
+
+fn conversion_page(number: f64, line: usize) -> Result<CodePage, Error> {
+    if !(0.0..=f64::from(u16::MAX)).contains(&number) || number.fract() != 0.0 {
+        return Err(Error::new(
+            line,
+            "CPCONVERT requires integer code page identifiers",
+        ));
+    }
+    CodePage::try_from(number as u16).map_err(|error| Error::new(line, error.to_string()))
 }
 
 fn val(text: &str, line: usize) -> Result<Value, Error> {
@@ -742,7 +1604,7 @@ mod tests {
     use super::syntax::{MAX_LINE_TOKENS, MAX_NESTING, MAX_SOURCE_BYTES};
 
     #[test]
-    fn project_commands_follow_control_flow_and_require_terminal_read_events() {
+    fn project_commands_follow_control_flow_and_resume_after_read_events() {
         #[derive(Default)]
         struct Host(Vec<String>);
         impl ProjectHost for Host {
@@ -776,16 +1638,9 @@ READ EVENTS
             ]
         );
         host.0.clear();
-        let error = run_in_project(
-            "DO helper
-READ EVENTS
-? 1",
-            &mut host,
-            &mut output,
-        )
-        .unwrap_err();
-        assert_eq!(error.line(), 2);
-        assert!(host.0.is_empty());
+        run_in_project("DO helper\nREAD EVENTS\n? 1", &mut host, &mut output).unwrap();
+        assert_eq!(output, b"\r\n1");
+        assert_eq!(host.0, ["Do(\"helper\")", "ReadEvents"]);
         assert!(
             run("DO helper", &mut output)
                 .unwrap_err()
@@ -800,6 +1655,85 @@ READ EVENTS
         let mut bytes = Vec::new();
         run(source, &mut bytes).unwrap();
         String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn routines_return_values_and_isolate_locals_across_nested_calls() {
+        let source = r#"LOCAL temp
+temp = 10
+shared = 3
+? Outer(temp), temp, shared
+? Missing(.T.), DefaultResult()
+FUNCTION Outer
+  LPARAMETERS input
+  LOCAL temp
+  temp = Inner(input)
+  shared = shared + 1
+  RETURN temp
+ENDFUNC
+PROCEDURE Inner(input)
+  input = input * 2
+  RETURN input + shared
+ENDPROC
+FUNCTION Missing(first, second)
+  RETURN first AND NOT second
+FUNCTION DefaultResult()
+  RETURN
+"#;
+        assert_eq!(output(source), "\r\n23 10 4\r\n.T. .T.");
+    }
+
+    #[test]
+    fn named_do_binds_bare_variables_by_reference() {
+        let source = r#"LOCAL counter
+counter = 5
+DO Increase WITH counter, 2
+DO Increase WITH (counter), 20
+DO Increase WITH counter + 1, 50
+? counter, ChangeCopy(counter), counter
+PROCEDURE Increase
+  LPARAMETERS destination, amount
+  destination = destination + amount
+ENDPROC
+FUNCTION ChangeCopy(value)
+  value = value + 10
+  RETURN value
+ENDFUNC
+"#;
+        assert_eq!(output(source), "\r\n7 17 7");
+    }
+
+    #[test]
+    fn routine_errors_restore_the_calling_frame() {
+        let mut session = CommandSession::default();
+        let mut bytes = Vec::new();
+        let error = session
+            .execute(
+                "LOCAL kept\nkept = 8\nDO Fails\nPROCEDURE Fails\nLOCAL kept\nkept = 2\n? 1 / 0",
+                &mut bytes,
+            )
+            .unwrap_err();
+        assert_eq!(error.line(), 7);
+        bytes.clear();
+        session.execute("? kept", &mut bytes).unwrap();
+        assert_eq!(bytes, b"\r\n8");
+    }
+
+    #[test]
+    fn routine_recursion_is_bounded_and_malformed_bodies_prevent_output() {
+        assert_eq!(
+            output(
+                "? Twice(4)\nFUNCTION Twice(n)\nIF n = 0\nRETURN 0\nENDIF\nRETURN 2 + Twice(n - 1)"
+            ),
+            "\r\n8"
+        );
+        let mut bytes = Vec::new();
+        let error = run("? 1\nPROCEDURE Unused\nIF .T.\nRETURN", &mut bytes).unwrap_err();
+        assert_eq!(error.line(), 3);
+        assert!(bytes.is_empty());
+        let error = run("? Recur()\nFUNCTION Recur\nRETURN Recur()", &mut bytes).unwrap_err();
+        assert!(error.to_string().contains("routine call depth limit"));
+        assert_eq!(error.line(), 3);
     }
 
     // Independently constructed fixed-width VFP table with two user fields,
@@ -840,6 +1774,99 @@ READ EVENTS
         let mut output = Vec::new();
         run_with_table(source, &table, &mut output).unwrap();
         String::from_utf8(output).unwrap()
+    }
+
+    #[test]
+    fn use_and_select_keep_independent_record_pointers() {
+        struct Tables;
+        impl ProjectHost for Tables {
+            fn execute(&mut self, _: ProjectCommand<'_>, _: &mut dyn Write) -> Result<(), String> {
+                panic!("unexpected project command");
+            }
+
+            fn read_table(&mut self, path: &str) -> Result<Vec<u8>, String> {
+                match path {
+                    "orders.dbf" => Ok(table_bytes(0x03, &[false, true, false])),
+                    "inventory.dbf" => Ok(table_bytes(0x01, &[true, false])),
+                    _ => Err("unknown table fixture".into()),
+                }
+            }
+        }
+
+        let source = r#"USE orders.dbf NOUPDATE
+SKIP
+USE inventory.dbf IN 0 ALIAS stock
+? SELECT(), ALIAS(), RECNO(), CPDBF()
+SELECT stock
+? SELECT(), ALIAS(), RECNO(), RECCOUNT(), DELETED()
+SET DELETED ON
+GO TOP
+? RECNO()
+SELECT orders
+? RECNO()
+GO TOP
+SKIP
+? RECNO()
+USE IN orders
+? SELECT(), USED()
+SELECT 0
+? SELECT()
+SELECT B
+? RECNO()
+USE
+? USED()
+"#;
+        let mut bytes = Vec::new();
+        run_in_project(source, &mut Tables, &mut bytes).unwrap();
+        assert_eq!(
+            bytes,
+            b"\r\n1 ORDERS 2 1252\r\n2 STOCK 1 2 .T.\r\n2\r\n2\r\n3\r\n1 .F.\r\n1\r\n2\r\n.F."
+        );
+    }
+
+    #[test]
+    fn failed_use_does_not_replace_the_existing_area() {
+        struct InvalidTable;
+        impl ProjectHost for InvalidTable {
+            fn execute(&mut self, _: ProjectCommand<'_>, _: &mut dyn Write) -> Result<(), String> {
+                panic!("unexpected project command");
+            }
+
+            fn read_table(&mut self, _: &str) -> Result<Vec<u8>, String> {
+                Ok(b"invalid".to_vec())
+            }
+        }
+
+        let table_bytes = table_bytes(0, &[false, true]);
+        let table = Table::parse(&table_bytes).unwrap();
+        let mut runtime = Runtime {
+            output: &mut Vec::new(),
+            host: Some(&mut InvalidTable),
+            files: None,
+            variables: HashMap::new(),
+            inherited: HashMap::new(),
+            callers: Vec::new(),
+            program: Arc::new(ProgramFrame::new("", Arc::from(""), HashMap::new())),
+            procedure: Arc::from(""),
+            procedure_line: 0,
+            handlers: Handlers::default(),
+            form_method: None,
+            suppress_on_error: false,
+            work_areas: [(1, WorkArea::new(None, &table, Rows::Borrowed(&table)))].into(),
+            active_area: 1,
+            hide_deleted: false,
+            exact: false,
+            steps_left: MAX_STEPS,
+            nesting: 0,
+            string_work_left: MAX_STRING_WORK_BYTES,
+        };
+        let program = syntax::parse("SKIP\nUSE broken.dbf").unwrap();
+        let error = runtime.block(&program.main).err().unwrap();
+        assert_eq!(error.line(), 2);
+        assert!(error.to_string().contains("invalid DBF"));
+        assert_eq!(runtime.active_area, 1);
+        assert_eq!(runtime.work_areas[&1].position, 1);
+        assert_eq!(runtime.work_areas[&1].record_count, 2);
     }
 
     #[test]
@@ -918,6 +1945,7 @@ GO BOTTOM
         )
         .unwrap_err();
         assert_eq!(error.to_string(), "line 4: end of file encountered");
+        assert_eq!(error.code(), Some(4));
     }
 
     #[test]
@@ -949,6 +1977,7 @@ SKIP -1
         )
         .unwrap_err();
         assert_eq!(error.to_string(), "line 4: beginning of file encountered");
+        assert_eq!(error.code(), Some(38));
     }
 
     #[test]
@@ -995,17 +2024,11 @@ SKIP 0.5
     fn skip_scan_budget_bounds_filtered_work_without_moving_the_cursor() {
         let bytes = table_bytes(0, &[false, true, true, false]);
         let table = Table::parse(&bytes).unwrap();
-        let mut area = WorkArea {
-            table: &table,
-            hide_deleted: true,
-            undeleted_count: None,
-            first_undeleted: None,
-            last_undeleted: None,
-            position: 0,
-            before_first: false,
-            skip_scan_left: 2,
-        };
-        assert_eq!(area.skip(1), Err("record navigation work limit exceeded"));
+        let mut area = WorkArea::new(None, &table, Rows::Borrowed(&table));
+        area.skip_scan_left = 2;
+        let error = area.skip(1, true, 1).unwrap_err();
+        assert_eq!(error.message(), "record navigation work limit exceeded");
+        assert_eq!(error.code(), None);
         assert_eq!(area.position, 0);
         assert!(!area.before_first);
     }
@@ -1129,6 +2152,59 @@ SET EXACT OFF
     }
 
     #[test]
+    fn asc_and_chr_preserve_all_projected_bytes() {
+        let source = r#"
+FOR i = 0 TO 255
+   IF ASC(CHR(i)) <> i
+      ? 'byte mismatch', i
+   ENDIF
+ENDFOR
+? ASC('AZ'), ASC(CHR(0)), ASC(CHR(130)), ASC(CHR(129)), ASC(CHR(255)), LEN(CHR(0))
+? ASC(.NULL.), CHR(.NULL.)
+"#;
+        assert_eq!(output(source), "\r\n65 0 130 129 255 1\r\n.NULL. .NULL.");
+    }
+
+    #[test]
+    fn cpconvert_projects_destination_bytes_for_subsequent_operations() {
+        let source = r#"
+? ASC(CPCONVERT(437, 1252, CHR(130))), ASC(CPCONVERT(1252, 437, CHR(233)))
+? ASC(CPCONVERT(850, 1252, CHR(155))), ASC(CPCONVERT(437, 1252, CHR(155)))
+? ASC(CPCONVERT(850, 850, CHR(155))), LEN(CPCONVERT(437, 1252, CHR(0) + CHR(130)))
+? 'Jos' + CPCONVERT(437, 1252, CHR(130)), CPCONVERT(437, 1252, .NULL.)
+"#;
+        assert_eq!(
+            output(source),
+            "\r\n233 130\r\n248 162\r\n155 2\r\nJosé .NULL."
+        );
+    }
+
+    #[test]
+    fn code_page_functions_report_unsupported_inputs_at_the_call_line() {
+        for (expression, message) in [
+            ("ASC('')", "ASC requires a nonempty character value"),
+            ("CHR(-1)", "CHR requires an integer from 0 to 255"),
+            ("CHR(65.5)", "CHR requires an integer from 0 to 255"),
+            ("CHR(256)", "CHR requires an integer from 0 to 255"),
+            (
+                "CPCONVERT(437.5, 1252, 'A')",
+                "integer code page identifiers",
+            ),
+            ("CPCONVERT(65535, 1252, 'A')", "unsupported code page 65535"),
+            ("CPCONVERT(1252, 850, CHR(129))", "undefined byte 0x81"),
+            (
+                "CPCONVERT(437, 1252, CHR(179))",
+                "unrepresentable in code page 1252",
+            ),
+        ] {
+            let source = format!("* comment\nx = {expression}");
+            let error = run(&source, &mut Vec::new()).unwrap_err();
+            assert_eq!(error.line(), 2, "{expression}");
+            assert!(error.to_string().contains(message), "{expression}: {error}");
+        }
+    }
+
+    #[test]
     fn bounded_control_and_memory_variables() {
         let source = "
 LOCAL lnIndex, lcLetter
@@ -1157,13 +2233,121 @@ RETURN 123
     }
 
     #[test]
+    fn for_and_do_case_follow_control_flow_and_hold_initial_bounds() {
+        let source = r#"
+LOCAL out, i, j, k, n, lim, delta
+out = ""
+lim = 4
+delta = 1
+FOR i = 1 TO lim STEP delta
+   lim = 1
+   delta = 9
+   DO CASE
+   CASE i = 1
+      out = out + "A"
+   CASE i = 2
+      out = out + "B"
+      LOOP
+   OTHERWISE
+      out = out + "C"
+   ENDCASE
+   out = out + "D"
+NEXT
+FOR j = 4 TO 0 STEP -2
+   IF j = 0
+      EXIT
+   ENDIF
+   out = out + "E"
+ENDFOR
+FOR k = 5 TO 3
+   out = out + "wrong"
+ENDFOR
+FOR n = 1 TO 5
+   n = n + 1
+   EXIT
+ENDFOR
+DO CASE
+CASE .T.
+   out = out + "F"
+CASE 1 / 0 > 0
+   out = out + "wrong"
+ENDCASE
+? out, i, j, k, n
+"#;
+        assert_eq!(output(source), "\r\nADBCDCDEEF 5 0 5 2");
+    }
+
+    #[test]
+    fn for_observes_counter_changes_and_propagates_routine_return() {
+        let source = r#"
+FOR i = 1 TO 5
+   ?? i
+   i = i + 1
+ENDFOR
+? i, firstMatch()
+FUNCTION firstMatch
+LOCAL i
+FOR m.i = 1 TO 3
+   DO CASE
+   CASE i = 2
+      RETURN i
+   ENDCASE
+ENDFOR
+RETURN -1
+ENDFUNC
+"#;
+        assert_eq!(output(source), "135\r\n7 2");
+    }
+
+    #[test]
+    fn invalid_for_and_case_blocks_are_rejected_before_execution() {
+        for (source, message) in [
+            ("? 1\nFOR i = 1\nNEXT", "expected TO"),
+            ("? 1\nFOR i = 1 TO 3\nNEXT i", "unexpected token"),
+            ("? 1\nFOR i = 1 TO 3\nENDDO", "expected ENDFOR"),
+            ("? 1\nDO CASE\nOTHERWISE\nENDCASE", "expected CASE"),
+            (
+                "? 1\nDO CASE\nCASE .T.\nOTHERWISE\nCASE .F.\nENDCASE",
+                "expected ENDCASE",
+            ),
+            ("? 1\nCASE .T.", "unexpected block terminator"),
+        ] {
+            let mut bytes = Vec::new();
+            assert!(
+                run(source, &mut bytes)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(message)
+            );
+            assert!(bytes.is_empty());
+        }
+    }
+
+    #[test]
+    fn empty_for_loops_are_bounded_and_invalid_numeric_controls_report_lines() {
+        let error = run("FOR i = 1 TO 1e6\nNEXT", &mut Vec::new()).unwrap_err();
+        assert_eq!(error.line(), 1);
+        assert!(error.to_string().contains("step limit"));
+        let error = run("FOR i = 1 TO 3 STEP 0\nNEXT", &mut Vec::new()).unwrap_err();
+        assert!(error.to_string().contains("nonzero STEP"));
+        let error = run("FOR i = 1 TO 3\ni = 'text'\nNEXT", &mut Vec::new()).unwrap_err();
+        assert!(error.to_string().contains("counter must remain numeric"));
+        let error = run("FOR i = 1 TO .T.\nNEXT", &mut Vec::new()).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("bounds and STEP must be numeric")
+        );
+    }
+
+    #[test]
     fn validates_all_syntax_before_output() {
         let mut bytes = Vec::new();
         for (source, line, message) in [
             (
-                "? 1\r\nIF .F.\r\n? fopen('data')\r\nENDIF",
+                "? 1\r\nIF .F.\r\n? fopen()\r\nENDIF",
                 3,
-                "unsupported function",
+                "requires 1 or 2 argument",
             ),
             ("? 1\r? 2\rRUN hostname", 3, "unsupported statement"),
             ("IF .T.\nENDDO", 2, "expected ENDIF"),
@@ -1184,9 +2368,67 @@ RETURN 123
     }
 
     #[test]
+    fn reports_documented_numbers_and_unhandled_error_statements() {
+        let mut session = CommandSession::default();
+        for (source, code, message) in [
+            ("? absent", Some(12), "undefined memory variable ABSENT"),
+            ("SELECT missing", Some(13), "unknown table alias MISSING"),
+            ("? 1 + 'a'", Some(9), "operands have incompatible types"),
+            ("ERROR 1307", Some(1307), "Cannot divide by 0."),
+            (
+                "ERROR 2202",
+                Some(2202),
+                "Buffer manager internal consistency error",
+            ),
+            ("ERROR '<sample>'", Some(1098), "<sample>"),
+            (
+                "ERROR 65535",
+                None,
+                "ERROR number 65535 is outside the documented profile",
+            ),
+            (
+                "ERROR 1.5",
+                None,
+                "ERROR requires a documented integer code or a character message",
+            ),
+            ("? unsupported()", None, "unsupported function UNSUPPORTED"),
+        ] {
+            let error = session.execute(source, &mut Vec::new()).unwrap_err();
+            assert_eq!(error.code(), code, "{source}");
+            assert_eq!(error.message(), message, "{source}");
+        }
+        let mut bytes = Vec::new();
+        let error = session
+            .execute("? 'before'\nERROR 'stop'\n? 'after'", &mut bytes)
+            .unwrap_err();
+        assert_eq!(error.line(), 2);
+        session.execute("? ERROR()", &mut bytes).unwrap();
+        assert_eq!(bytes, b"\r\nbefore\r\n0");
+    }
+
+    #[test]
+    fn documents_each_error_number_once() {
+        let entries = error_catalog().collect::<Vec<_>>();
+        assert_eq!(entries.len(), 853);
+        assert!(entries.windows(2).all(|pair| pair[0].code < pair[1].code));
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| entry.runtime_condition().is_some())
+                .count(),
+            10
+        );
+        assert_eq!(
+            error_reference(2087).unwrap().url(),
+            "https://www.vfphelp.com/vfp9/html/35ad7206-ca40-43e7-82fd-19e9f64e1782.htm"
+        );
+    }
+
+    #[test]
     fn reports_runtime_and_output_errors_with_lines() {
         let error = run("? 1\r\n? (;\r\n  1 / 0)", &mut Vec::new()).unwrap_err();
         assert_eq!(error.to_string(), "line 3: division by zero");
+        assert_eq!(error.code(), Some(1307));
         let error = run("testValue = 4\nLOCAL testValue", &mut Vec::new()).unwrap_err();
         assert_eq!(
             error.to_string(),

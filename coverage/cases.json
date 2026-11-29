@@ -1,0 +1,409 @@
+{
+  "cases": [
+    {
+      "id": "project-event-loop-resumes-after-clear",
+      "packet": "PRG-03",
+      "title": "Suspend and resume a PRG with multiple active forms",
+      "status": "partial",
+      "topics": ["_5wn12pecc", "_5wn12pcwd"],
+      "expected": "Keep the caller suspended during form events. Share private variables while keeping form state independent. Open a third form from an event and release another independently. Resume the PRG after CLEAR EVENTS, then reuse the remaining form instances in a second READ EVENTS.",
+      "evidence": "Documentation and synthetic loopback and Chromium tests. Synchronous initialization inside the calling event, modal activation and original-runtime verification remain pending."
+    },
+    {
+      "id": "error-project-handler-in-live-form",
+      "packet": "PRG-03",
+      "title": "Share a project ON ERROR handler with a live form",
+      "status": "partial",
+      "topics": ["_5wn12pe3e", "_5wn12pop9", "_5wn12p8fn", "_5wn12pekd"],
+      "expected": "Handle errors from Init, Click, and InteractiveChange, retain private startup state, and retry a failed method statement. CATCH and object Error take priority. Form actions can replace or clear the handler. Reopening the project starts a fresh session.",
+      "evidence": "Documentation and synthetic IDE-to-form loopback integration. Original-runtime verification and full event-loop suspension remain pending."
+    },
+    {
+      "id": "error-resumes-in-external-prg",
+      "packet": "PRG-03",
+      "title": "Handle errors across external DO calls",
+      "status": "partial",
+      "topics": ["_5wn12pe3e", "_5wn12pdii", "_5wn12pekd", "_5wn12p8fn"],
+      "expected": "Share handler changes across PRGs, report the failing source, and resume or retry inside the called PRG. A structured handler has priority within its protected scope.",
+      "evidence": "Documentation and synthetic CLI project execution. Original-runtime verification remains pending."
+    },
+    {
+      "id": "error-form-dispatch-and-forwarding",
+      "packet": "PRG-03",
+      "title": "Dispatch a form object's Error event",
+      "status": "partial",
+      "topics": ["_5wn12pop9", "_5wn12p8f3", "_5wn12p8fn"],
+      "expected": "Use the nearest class Error code, pass the method-relative arguments, and forward to a container only on explicit request. A failing handler terminates the action.",
+      "evidence": "Documentation, synthetic SCX/VCX and loopback event tests, and a local sample-derived forwarding probe. Full method execution and original-runtime verification remain pending."
+    },
+    {
+      "id": "error-procedural-handler-resumes-and-retries",
+      "packet": "PRG-03",
+      "title": "Handle and retry a PRG statement",
+      "status": "partial",
+      "topics": ["_5wn12pe3e", "_5wn12pqg9", "_5wn12prk3", "_5wn12pekd"],
+      "expected": "Expose the active error and source context, resume after a handled statement or retry it, and restore default handling on bare ON ERROR.",
+      "evidence": "Documentation and synthetic Rust tests. Original-runtime handler lifetime and dispatch remain pending."
+    },
+    {
+      "id": "error-structured-catch-and-cleanup",
+      "packet": "PRG-03",
+      "title": "Catch, escalate and clean up structured exceptions",
+      "status": "partial",
+      "topics": ["_5wn12pfte", "_5wn12p8fd", "_5wn12p8fn", "_5wn12pg7c"],
+      "expected": "Evaluate catches in order, preserve the original exception or its user value across THROW, and execute FINALLY during unwinding.",
+      "evidence": "Documentation, synthetic Rust and project integration tests, and a local sample-derived control-flow check. Original-runtime and form event dispatch remain pending."
+    },
+    {
+      "id": "error-raises-number-and-custom-message",
+      "packet": "PRG-03",
+      "title": "Raise an unhandled ERROR",
+      "status": "partial",
+      "topics": ["_5wn12pdm1", "_5wn12pqg9", "_5wn12q0uf"],
+      "expected": "Report the documented number or the supplied message as error 1098. Preserve earlier output and return zero from ERROR() outside a handler.",
+      "evidence": "Documentation and synthetic Rust, HTTP, and browser tests. Original dispatch, message interpolation, and continuation remain pending."
+    },
+    {
+      "id": "error-propagates-nested-source-line",
+      "packet": "PRG-03",
+      "title": "Report a nested PRG error",
+      "status": "partial",
+      "topics": ["_5wn12q0uf", "_5wn12preh", "_5wn12prwf"],
+      "expected": "Report numeric division by zero as error 1307 with the child program and physical line, while preserving earlier output.",
+      "evidence": "Documentation and a synthetic CLI integration test. Original line-number conventions for LINENO() and PROGRAM() remain pending."
+    },
+    {
+      "id": "new-project-creates-empty-pair",
+      "packet": "PJX-01",
+      "title": "File > New > Project",
+      "status": "implemented",
+      "topics": [
+        "_5wn12p3l4",
+        "_5wn12q0q4"
+      ],
+      "expected": "Create and reopen an empty PJX/PJT pair in the open directory.",
+      "evidence": "Synthetic browser and on-disk reader: ide_designer_browser_round_trip."
+    },
+    {
+      "id": "new-project-cancel-writes-nothing",
+      "packet": "PJX-01",
+      "title": "Cancel project creation",
+      "status": "implemented",
+      "topics": [
+        "_5wn12p3l4"
+      ],
+      "expected": "Neither target path is created on Cancel.",
+      "evidence": "Synthetic browser and on-disk reader: ide_designer_browser_round_trip."
+    },
+    {
+      "id": "new-project-rejects-existing-pair",
+      "packet": "PJX-01",
+      "title": "Project name collision",
+      "status": "implemented",
+      "topics": [
+        "_5wn12p3l4"
+      ],
+      "expected": "A case-insensitive collision leaves the existing pair in place.",
+      "evidence": "Synthetic browser and on-disk reader: ide_designer_browser_round_trip."
+    },
+    {
+      "id": "new-project-opens-in-vfp",
+      "packet": "PJX-01",
+      "title": "Reopen the Heritage pair in Visual FoxPro",
+      "status": "pending",
+      "topics": [
+        "_5wn12p3l4",
+        "_5wn12pdzy"
+      ],
+      "expected": "The original opens the empty project with a readable companion memo."
+    },
+    {
+      "id": "create-project-command-options",
+      "packet": "PJX-01",
+      "title": "CREATE PROJECT command options",
+      "status": "pending",
+      "topics": [
+        "_5wn12pd3t"
+      ],
+      "expected": "Test filename defaults, NOWAIT, SAVE, NOSHOW and NOPROJECTHOOK separately from the GUI."
+    },
+    {
+      "id": "prg-nested-function-local-frames",
+      "packet": "PRG-02",
+      "title": "Nested function calls and LOCAL isolation",
+      "status": "implemented",
+      "topics": [
+        "_5wn12pdvw",
+        "_5wn12pekn"
+      ],
+      "expected": "A nested same-source function returns its value and does not overwrite the caller local.",
+      "evidence": "Synthetic: routines_return_values_and_isolate_locals_across_nested_calls."
+    },
+    {
+      "id": "prg-do-bare-variable-reference",
+      "packet": "PRG-02",
+      "title": "DO WITH variable by reference",
+      "status": "implemented",
+      "topics": [
+        "_5wn12pdii",
+        "_5wn12pdvw"
+      ],
+      "expected": "A bare memory-variable argument is updated by the called procedure.",
+      "evidence": "Synthetic: named_do_binds_bare_variables_by_reference."
+    },
+    {
+      "id": "prg-set-udfparms-modes",
+      "packet": "PRG-02",
+      "title": "SET UDFPARMS and external procedure scope",
+      "status": "pending",
+      "topics": [
+        "_5wn12pfoq",
+        "_5wn12pffw"
+      ],
+      "expected": "Exercise passing mode, procedure libraries, and PUBLIC/PRIVATE interaction against the original."
+    },
+    {
+      "id": "data-select-independent-cursors",
+      "packet": "DATA-01",
+      "title": "USE IN 0 and SELECT an alias",
+      "status": "implemented",
+      "topics": [
+        "_5wn12pfut",
+        "_5wn12pesg",
+        "_5wn12p6bj"
+      ],
+      "expected": "Opening the second table in a free area leaves the first selected. Each retains its own record position.",
+      "evidence": "Synthetic CLI: prg_cli_data_directory_keeps_independent_work_areas."
+    },
+    {
+      "id": "data-failed-use-retains-current-table",
+      "packet": "DATA-01",
+      "title": "Failed USE retains loaded state",
+      "status": "implemented",
+      "topics": [
+        "_5wn12pfut"
+      ],
+      "expected": "A failed scoped load leaves the original slot and record position available.",
+      "evidence": "Synthetic: failed_use_does_not_replace_the_existing_area."
+    },
+    {
+      "id": "sql-where-after-join-before-grouping",
+      "packet": "SQL-01",
+      "title": "Filter joined rows before grouping",
+      "status": "implemented",
+      "topics": [
+        "_5wn12peq9",
+        "_5wn12peqj"
+      ],
+      "expected": "Only rows satisfying the post-join WHERE predicate are aggregated.",
+      "evidence": "Synthetic: where_filters_joined_rows_before_grouping."
+    },
+    {
+      "id": "sql-where-three-valued-logic",
+      "packet": "SQL-01",
+      "title": "WHERE logical precedence and unknown",
+      "status": "implemented",
+      "topics": [
+        "_5wn12peq9"
+      ],
+      "expected": "NOT, AND, OR and NULL preserve SQL three-valued truth tables.",
+      "evidence": "Synthetic: where_preserves_unknown_and_logical_precedence."
+    },
+    {
+      "id": "sql-where-bind-empty-relations",
+      "packet": "SQL-01",
+      "title": "WHERE binding without rows",
+      "status": "implemented",
+      "topics": [
+        "_5wn12peq9"
+      ],
+      "expected": "Unknown fields and incompatible types fail before evaluating rows.",
+      "evidence": "Synthetic: where_binds_and_checks_even_an_empty_source."
+    },
+    {
+      "id": "sql-having-aggregate-filters",
+      "packet": "SQL-01",
+      "title": "HAVING filters an aggregate result",
+      "status": "pending",
+      "topics": [
+        "_5wn12per7"
+      ],
+      "expected": "Evaluate aggregate predicates after grouping and compare result metadata."
+    },
+    {
+      "id": "text-codec-exact-round-trip",
+      "packet": "I18N-01",
+      "title": "Strict single-byte code page round trips",
+      "status": "implemented",
+      "topics": [
+        "_5wn12p5rj",
+        "_5wn12p5s3"
+      ],
+      "expected": "Round-trip every defined byte in CP437, CP850 and Windows-1252.",
+      "evidence": "Synthetic exact byte vectors: round_trips_every_defined_byte."
+    },
+    {
+      "id": "text-cpconvert-collation",
+      "packet": "I18N-01",
+      "title": "CPCONVERT and accented collation",
+      "status": "pending",
+      "topics": [
+        "_5wn12ppyw",
+        "_5wn12p5ts"
+      ],
+      "expected": "Compare conversion and sorting rules for accents and unmappable bytes in the original."
+    },
+    {
+      "id": "file-handle-copy-bytes",
+      "packet": "IO-01",
+      "title": "Low-level file read/write round trip",
+      "status": "implemented",
+      "topics": [
+        "_5wn12pqob",
+        "_5wn12pqqa",
+        "_5wn12pqs8",
+        "_5wn12pqie"
+      ],
+      "expected": "Open, read, write and close an exact byte sequence under an explicit directory scope.",
+      "evidence": "Synthetic CLI: prg_cli_file_directory_is_explicit_and_preserves_bytes."
+    },
+    {
+      "id": "file-handle-rejects-outside-scope",
+      "packet": "IO-01",
+      "title": "Scoped file operations refuse links and traversal",
+      "status": "implemented",
+      "topics": [
+        "_5wn12pqob",
+        "_5wn12pqj0"
+      ],
+      "expected": "An outside target retains its original bytes.",
+      "evidence": "Synthetic: refusing_links_leaves_outside_files_untouched."
+    },
+    {
+      "id": "file-ferror-vfp-mapping",
+      "packet": "IO-01",
+      "title": "FERROR legacy and host-specific mapping",
+      "status": "pending",
+      "topics": [
+        "_5wn12pqjw"
+      ],
+      "expected": "Check file/share access, handle and disk errors against the original runtime."
+    },
+    {
+      "id": "build-fxp-original-load",
+      "packet": "BUILD-04",
+      "title": "Load an original FXP produced by COMPILE",
+      "status": "pending",
+      "topics": [
+        "_5wn12pcx6",
+        "_5wn12pdii"
+      ],
+      "expected": "Identify format and version, reject malformed input, and execute with matching observable behavior."
+    },
+    {
+      "id": "build-app-original-load",
+      "packet": "BUILD-04",
+      "title": "Load an original APP produced by BUILD APP",
+      "status": "pending",
+      "topics": [
+        "_5wn12pctr",
+        "_5wn12pdii"
+      ],
+      "expected": "Resolve the entry point and resources with verified offsets and version-specific semantics."
+    },
+    {
+      "id": "help-topic-to-case",
+      "packet": "MAP-01",
+      "title": "Lookup from Help topic to a testable case",
+      "status": "implemented",
+      "topics": [
+        "_5wn12pc9j",
+        "_5wn12p3l4"
+      ],
+      "expected": "A stable case ID links the implementation packet, expected behavior and cited Help topics.",
+      "evidence": "Synthetic browser: ide_designer_browser_round_trip."
+    },
+    {
+      "id": "project-membership-round-trip",
+      "packet": "PJX-02",
+      "title": "Edit and reopen a project membership list",
+      "status": "implemented",
+      "topics": [
+        "_5wn12p3lp",
+        "_5wn12p3p0",
+        "_5wn12p8hy"
+      ],
+      "expected": "Add files, set Main, exclude one file, and remove it without erasing the source.",
+      "evidence": "Synthetic: ide_designer_browser_round_trip."
+    },
+    {
+      "id": "build-plan-explicit-members",
+      "packet": "BUILD-01",
+      "title": "Preview included and excluded files and identify Main",
+      "status": "implemented",
+      "topics": [
+        "_5wn12pycu",
+        "_5wn12p3p0"
+      ],
+      "expected": "Show the explicit project members and distinguish an included Main from excluded resources.",
+      "evidence": "Synthetic: ide_designer_browser_round_trip."
+    },
+    {
+      "id": "prg-for-step-and-case",
+      "packet": "PRG-01",
+      "title": "FOR bounds and ordered DO CASE branches",
+      "status": "implemented",
+      "topics": [
+        "_5wn12pdnr",
+        "_5wn12pdi8"
+      ],
+      "expected": "Evaluate limit and step once, respect LOOP and EXIT, and execute the first true CASE.",
+      "evidence": "Synthetic: for_and_do_case_follow_control_flow_and_hold_initial_bounds."
+    },
+    {
+      "id": "prg-byte-asc-chr",
+      "packet": "PRG-01",
+      "title": "ASC and CHR preserve projected bytes",
+      "status": "implemented",
+      "topics": [
+        "_5wn12pph7",
+        "_5wn12ppum"
+      ],
+      "expected": "Round-trip single byte values through ASC(CHR(value)).",
+      "evidence": "Synthetic: asc_and_chr_preserve_all_projected_bytes."
+    },
+    {
+      "id": "prg-cpconvert-exact-pages",
+      "packet": "I18N-01",
+      "title": "CPCONVERT exact conversion between supported pages",
+      "status": "implemented",
+      "topics": [
+        "_5wn12ppyw"
+      ],
+      "expected": "Return destination bytes through the active byte projection; exercise CP437, CP850 and CP1252.",
+      "evidence": "Synthetic: cpconvert_projects_destination_bytes_for_subsequent_operations."
+    },
+    {
+      "id": "sql-having-alias-and-filter-order",
+      "packet": "SQL-01",
+      "title": "HAVING evaluates SUM after grouping",
+      "status": "implemented",
+      "topics": [
+        "_5wn12per7"
+      ],
+      "expected": "Apply the post-group predicate after WHERE and before ordering or TOP.",
+      "evidence": "Synthetic: having_filters_grouped_aggregates_after_where_and_before_order."
+    },
+    {
+      "id": "sql-having-null-aggregate",
+      "packet": "SQL-01",
+      "title": "HAVING distinguishes unknown aggregate comparisons",
+      "status": "implemented",
+      "topics": [
+        "_5wn12per7"
+      ],
+      "expected": "Keep SQL three-valued predicate behavior for an outer join group with NULL values.",
+      "evidence": "Synthetic: having_observes_unknown_aggregate_comparisons_and_outer_join_nulls."
+    }
+  ]
+}

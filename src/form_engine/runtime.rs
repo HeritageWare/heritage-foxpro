@@ -1,14 +1,21 @@
 //! Read-only form session with explicitly dispatched, bounded event handlers.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
+use std::rc::Rc;
 
-use heritage_foxpro::dbf::{Table, Value};
+use heritage_foxpro::dbf::Value;
 use heritage_foxpro::forms::Object;
+use heritage_foxpro::prg::{FormCaptions, FormErrorEvent, FormMethod};
 use heritage_foxpro::text::decode_windows_1252;
 
-use super::events::{Instruction, body, handler};
+use super::events::{Instruction, Method, body, handler, method};
 use super::navigation::{Condition, Statement, compile};
+use crate::application::{
+    forms::{LoadedBinding, LoadedForm},
+    program::FormExecution,
+};
 use crate::output::write_escaped;
 
 const MAX_LIST_ITEMS: usize = 512;
@@ -20,6 +27,7 @@ pub enum Action {
     Select(String, usize),
     Move(Move),
     Click(String),
+    Close,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -54,6 +62,8 @@ impl Move {
 pub type Lists = BTreeMap<String, List>;
 
 pub struct RunResult {
+    pub form: Object,
+    pub controls: Vec<Object>,
     pub lists: Lists,
     pub closed: bool,
 }
@@ -65,13 +75,11 @@ pub struct List {
 }
 
 pub fn run(
-    controls: &mut [Object],
-    table: Option<(&str, &Table<'_>)>,
-    initializers: &[String],
+    prepared: LoadedForm,
     actions: &[Action],
     trace: Option<&mut dyn Write>,
 ) -> Result<RunResult, String> {
-    let mut session = Session::open(controls, table, initializers)?;
+    let mut session = Session::open(prepared, Rc::new(RefCell::new(FormExecution::default())))?;
     let mut rows = Vec::new();
     if trace.is_some() {
         rows.extend_from_slice(b"action\trecno\tcontrol\tclass\tvalue\titems\n");
@@ -87,49 +95,105 @@ pub fn run(
         writer.write_all(&rows).map_err(|error| error.to_string())?;
     }
     Ok(RunResult {
+        form: session.form,
+        controls: session.controls,
         lists: session.lists,
         closed: session.closed,
     })
 }
 
-pub struct Session<'a, 'table> {
-    controls: &'a mut [Object],
+#[derive(Clone)]
+enum ClickMethod {
+    Navigation(Rc<[Statement]>),
+    Scalar(Rc<FormMethod>),
+}
+
+impl ClickMethod {
+    fn moves_record(&self) -> bool {
+        matches!(self, Self::Navigation(program) if moves_record(program))
+    }
+}
+
+pub struct Session {
+    form: Object,
+    controls: Vec<Object>,
     names: HashMap<String, usize>,
-    table: Option<&'table Table<'table>>,
+    binding: Option<LoadedBinding>,
+    record_count: Option<usize>,
     bindings: Vec<(usize, usize)>,
     /// Zero-based physical record number, with no record for an empty table.
     position: Option<usize>,
     lists: Lists,
     alias: Option<String>,
-    clicks: HashMap<usize, Vec<Statement>>,
+    clicks: HashMap<usize, ClickMethod>,
     bof: bool,
     closed: bool,
+    execution: Rc<RefCell<FormExecution>>,
+    output: String,
 }
 
-impl<'a, 'table> Session<'a, 'table> {
+impl Session {
     pub fn open(
-        controls: &'a mut [Object],
-        input: Option<(&str, &'table Table<'table>)>,
-        initializers: &[String],
+        prepared: LoadedForm,
+        execution: Rc<RefCell<FormExecution>>,
     ) -> Result<Self, String> {
-        let mut session = Self::new(controls, input)?;
+        let LoadedForm {
+            form,
+            controls,
+            binding,
+            initializers,
+        } = prepared;
+        let mut session = Self::new(form, controls, binding, execution)?;
+        session.execution.borrow_mut().begin_action();
         session.refresh()?;
-        for name in initializers {
-            let index = session.index(name)?;
-            session.dispatch(index, "Init")?;
-        }
-        if session.table.is_some() {
-            for index in session.navigator_parents() {
-                if let Some(program) = navigation(&session.controls[index], "Init")? {
-                    session.execute_method(index, &program)?;
-                }
+        for name in &initializers {
+            if name.eq_ignore_ascii_case(&session.form.name) {
+                let program = scalar_method(&session.form, "Init")?
+                    .ok_or("Form has no stored Init handler")?;
+                session.execute_scalar(None, "Init", &program)?;
+            } else {
+                let index = session.index(name)?;
+                session.dispatch(index, "Init")?;
             }
         }
+        let navigator_parents = if session.binding.is_some() {
+            session.navigator_parents()
+        } else {
+            Vec::new()
+        };
+        for &index in &navigator_parents {
+            if let Some(program) = navigation(&session.controls[index], "Init")? {
+                session.execute_method(index, &program)?;
+            }
+        }
+        for index in 0..session.controls.len() {
+            let object = &session.controls[index];
+            if !navigator_parents.contains(&index)
+                && !initializers
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(&object.name))
+                && let Ok(Some(program)) = scalar_method(object, "Init")
+            {
+                session.execute_scalar(Some(index), "Init", &program)?;
+            }
+        }
+        if !initializers
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(&session.form.name))
+            && let Ok(Some(program)) = scalar_method(&session.form, "Init")
+        {
+            session.execute_scalar(None, "Init", &program)?;
+        }
+        session.output = session.execution.borrow().output().into_owned();
         Ok(session)
     }
 
+    pub fn form(&self) -> &Object {
+        &self.form
+    }
+
     pub fn controls(&self) -> &[Object] {
-        self.controls
+        &self.controls
     }
 
     pub fn lists(&self) -> &Lists {
@@ -137,12 +201,8 @@ impl<'a, 'table> Session<'a, 'table> {
     }
 
     pub fn record(&self) -> Option<(usize, usize)> {
-        self.table.map(|table| {
-            (
-                self.position.map_or(0, |position| position + 1),
-                table.record_count,
-            )
-        })
+        self.record_count
+            .map(|count| (self.position.map_or(0, |position| position + 1), count))
     }
 
     pub fn closed(&self) -> bool {
@@ -161,14 +221,29 @@ impl<'a, 'table> Session<'a, 'table> {
     pub fn has_record_buttons(&self) -> bool {
         self.clicks
             .iter()
-            .any(|(&index, program)| self.parent(index).is_ok() && moves_record(program))
+            .any(|(&index, program)| self.parent(index).is_ok() && program.moves_record())
+    }
+
+    pub fn output(&self) -> &str {
+        &self.output
     }
 
     pub fn apply(&mut self, action: &Action) -> Result<String, String> {
         if self.closed {
             return Err("the form has been closed".into());
         }
+        self.execution.borrow_mut().begin_action();
+        let result = self.apply_action(action);
+        self.output = self.execution.borrow().output().into_owned();
+        result
+    }
+
+    fn apply_action(&mut self, action: &Action) -> Result<String, String> {
         match action {
+            Action::Close => {
+                self.closed = true;
+                Ok("close".to_owned())
+            }
             Action::Move(direction) => {
                 self.navigate(*direction)?;
                 Ok(direction.name().to_owned())
@@ -187,12 +262,19 @@ impl<'a, 'table> Session<'a, 'table> {
     }
 
     fn new(
-        controls: &'a mut [Object],
-        input: Option<(&str, &'table Table<'table>)>,
+        form: Object,
+        controls: Vec<Object>,
+        binding: Option<LoadedBinding>,
+        execution: Rc<RefCell<FormExecution>>,
     ) -> Result<Self, String> {
         if controls.len() > MAX_CONTROLS {
             return Err("form session control limit exceeded".into());
         }
+        let table = binding
+            .as_ref()
+            .map(LoadedBinding::table)
+            .transpose()
+            .map_err(|error| error.to_string())?;
         let mut names = HashMap::new();
         let mut bindings = Vec::new();
         for (index, control) in controls.iter().enumerate() {
@@ -209,8 +291,10 @@ impl<'a, 'table> Session<'a, 'table> {
             if source.is_empty() {
                 continue;
             }
-            let (alias, table) =
-                input.ok_or_else(|| format!("{} requires a bound table", control.name))?;
+            let table = table
+                .as_ref()
+                .ok_or_else(|| format!("{} requires a bound table", control.name))?;
+            let alias = &binding.as_ref().expect("a table has a binding").alias;
             let (source_alias, field) = source
                 .split_once('.')
                 .ok_or_else(|| format!("unsupported ControlSource for {}", control.name))?;
@@ -239,7 +323,7 @@ impl<'a, 'table> Session<'a, 'table> {
             }
             bindings.push((index, field_index));
         }
-        let table = input.map(|(_, table)| table);
+
         let clicks = controls
             .iter()
             .enumerate()
@@ -247,23 +331,39 @@ impl<'a, 'table> Session<'a, 'table> {
                 if !object.base_class.eq_ignore_ascii_case("commandbutton") {
                     return None;
                 }
-                navigation(object, "Click")
+                let navigation = navigation(object, "Click").ok().flatten();
+                if navigation
+                    .as_ref()
+                    .is_some_and(|program| table.is_some() || !moves_record(program))
+                {
+                    return navigation
+                        .map(|program| (index, ClickMethod::Navigation(program.into())));
+                }
+                let program = scalar_method(object, "Click")
                     .ok()
                     .flatten()
-                    .map(|program| (index, program))
+                    .map(|program| ClickMethod::Scalar(Rc::new(program)))
+                    .or_else(|| navigation.map(|program| ClickMethod::Navigation(program.into())));
+                program.map(|program| (index, program))
             })
             .collect();
+        let record_count = table.as_ref().map(|table| table.record_count);
+        let alias = binding.as_ref().map(|binding| binding.alias.clone());
         Ok(Self {
+            form,
             controls,
             names,
-            table,
+            binding,
+            record_count,
             bindings,
-            position: table.filter(|table| table.record_count > 0).map(|_| 0),
+            position: record_count.filter(|count| *count > 0).map(|_| 0),
             lists: Lists::new(),
-            alias: input.map(|(alias, _)| alias.to_owned()),
+            alias,
             clicks,
             bof: false,
             closed: false,
+            execution,
+            output: String::new(),
         })
     }
 
@@ -275,7 +375,8 @@ impl<'a, 'table> Session<'a, 'table> {
     }
 
     fn refresh(&mut self) -> Result<(), String> {
-        if let Some(table) = self.table {
+        if let Some(binding) = &self.binding {
+            let table = binding.table().map_err(|error| error.to_string())?;
             let record = self
                 .position
                 .and_then(|position| table.records().nth(position));
@@ -316,10 +417,12 @@ impl<'a, 'table> Session<'a, 'table> {
     }
 
     fn navigate(&mut self, direction: Move) -> Result<(), String> {
-        let table = self.table.ok_or("navigation requires a bound table")?;
+        let count = self
+            .record_count
+            .ok_or("navigation requires a bound table")?;
         let original = self.position;
         if let Some(position) = self.position {
-            let last = table.record_count - 1;
+            let last = count - 1;
             self.position = Some(match direction {
                 Move::First => 0,
                 Move::Previous => position.saturating_sub(1),
@@ -372,25 +475,27 @@ impl<'a, 'table> Session<'a, 'table> {
 
     fn dispatch(&mut self, control: usize, event: &str) -> Result<(), String> {
         let object = &self.controls[control];
-        if !object.base_class.eq_ignore_ascii_case("combobox") {
+        if is_disabled(object) && event.eq_ignore_ascii_case("InteractiveChange") {
+            return Err(format!("control {} is disabled or hidden", object.name));
+        }
+        let instructions =
+            method_sources(object).find_map(|source| handler(source, event).transpose());
+        let instructions = match instructions {
+            Some(Ok(instructions)) => instructions,
+            Some(Err(error)) => {
+                if let Ok(Some(program)) = scalar_method(object, event) {
+                    return self.execute_scalar(Some(control), event, &program);
+                }
+                return Err(format!("{}.{event}: {error}", object.name));
+            }
+            None => return Err(format!("{}.{event} has no stored handler", object.name)),
+        };
+        if !object.base_class.eq_ignore_ascii_case("combobox") && !instructions.is_empty() {
             return Err(format!(
                 "event source {} is outside the ComboBox profile",
                 object.name
             ));
         }
-        if is_disabled(object) && event.eq_ignore_ascii_case("InteractiveChange") {
-            return Err(format!("control {} is disabled or hidden", object.name));
-        }
-        let mut instructions = None;
-        for source in method_sources(object) {
-            instructions = handler(source, event)
-                .map_err(|error| format!("{}.{}: {error}", object.name, event))?;
-            if instructions.is_some() {
-                break;
-            }
-        }
-        let instructions = instructions
-            .ok_or_else(|| format!("{}.{} has no stored handler", object.name, event))?;
         for instruction in instructions {
             match instruction {
                 Instruction::AddItem(value) => {
@@ -439,6 +544,104 @@ impl<'a, 'table> Session<'a, 'table> {
         Ok(())
     }
 
+    fn execute_scalar(
+        &mut self,
+        index: Option<usize>,
+        event: &str,
+        program: &FormMethod,
+    ) -> Result<(), String> {
+        let object = index.map_or(&self.form, |index| &self.controls[index]);
+        let object_name = object.name.clone();
+        let handler = stored_method(object, "Error")
+            .map_err(|error| format!("{object_name}.Error: {error}"))?;
+        let mut captions = FormCaptions::new(index.is_none());
+        let result = self.execution.borrow_mut().run_method(
+            program,
+            event,
+            None,
+            handler.is_some(),
+            &mut captions,
+        );
+        if let Err(error) = result {
+            let (Some(code), Some(handler)) = (error.code(), handler) else {
+                return Err(format!(
+                    "{object_name}.{event}: {}",
+                    runtime_diagnostic(&error)
+                ));
+            };
+            let (target, handler) =
+                self.resolve_error_method(index, handler)
+                    .map_err(|failure| {
+                        format!("{object_name}.Error could not handle VFP error {code}: {failure}")
+                    })?;
+            let args = FormErrorEvent {
+                code,
+                method: event,
+                line: error.line(),
+            };
+            if target == index {
+                self.execution
+                    .borrow_mut()
+                    .run_method(&handler, "Error", Some(args), true, &mut captions)
+                    .map_err(|failure| {
+                        format!(
+                            "{object_name}.Error failed while handling VFP error {code}: {}",
+                            runtime_diagnostic(&failure)
+                        )
+                    })?;
+            } else {
+                let mut forwarded = FormCaptions::new(target.is_none());
+                self.execution
+                    .borrow_mut()
+                    .run_method(&handler, "Error", Some(args), true, &mut forwarded)
+                    .map_err(|failure| {
+                        format!(
+                            "{object_name}.Error failed while forwarding VFP error {code}: {}",
+                            runtime_diagnostic(&failure)
+                        )
+                    })?;
+                self.apply_captions(index, captions);
+                self.apply_captions(target, forwarded);
+                return Ok(());
+            }
+        }
+        self.apply_captions(index, captions);
+        Ok(())
+    }
+
+    fn resolve_error_method<'method>(
+        &'method self,
+        mut index: Option<usize>,
+        mut handler: Method<'method>,
+    ) -> Result<(Option<usize>, FormMethod), String> {
+        for _ in 0..32 {
+            if !forwards_parent_error(&handler) {
+                return Ok((index, compile_scalar(handler)?));
+            }
+            let member = index.ok_or("the root form has no parent Error handler")?;
+            let parent = &self.controls[member].parent;
+            index = if parent.eq_ignore_ascii_case(&self.form.name) {
+                None
+            } else {
+                Some(self.index(parent)?)
+            };
+            let object = index.map_or(&self.form, |index| &self.controls[index]);
+            handler = stored_method(object, "Error")?
+                .ok_or_else(|| format!("{} has no stored Error handler", object.name))?;
+        }
+        Err("parent Error forwarding limit exceeded".into())
+    }
+
+    fn apply_captions(&mut self, index: Option<usize>, captions: FormCaptions) {
+        if let Some(value) = captions.control {
+            let target = index.map_or(&mut self.form, |index| &mut self.controls[index]);
+            target.properties.insert("caption".into(), quote(&value));
+        }
+        if let Some(value) = captions.form {
+            self.form.properties.insert("caption".into(), quote(&value));
+        }
+    }
+
     fn snapshot(&self, action: &str, output: &mut Vec<u8>) -> Result<(), String> {
         let recno = self.position.map_or(0, |position| position + 1);
         if self.closed {
@@ -476,9 +679,85 @@ impl<'a, 'table> Session<'a, 'table> {
     }
 }
 
+fn runtime_diagnostic(error: &heritage_foxpro::prg::Error) -> String {
+    error.code().map_or_else(
+        || error.to_string(),
+        |code| format!("VFP error {code} · {error}"),
+    )
+}
+
 fn method_sources(object: &Object) -> impl Iterator<Item = &str> {
     std::iter::once(object.methods.as_str())
         .chain(object.inherited_methods.iter().map(String::as_str))
+}
+
+fn stored_method<'a>(object: &'a Object, event: &str) -> Result<Option<Method<'a>>, String> {
+    for source in method_sources(object) {
+        if let Some(method) = method(source, event)?
+            && (!event.eq_ignore_ascii_case("Error") || !method.lines.is_empty())
+        {
+            return Ok(Some(method));
+        }
+    }
+    Ok(None)
+}
+
+fn forwards_parent_error(handler: &Method<'_>) -> bool {
+    let [(_, declaration), (_, call)] = handler.lines.as_slice() else {
+        return false;
+    };
+    let comment = |line: &str| line.find("&&").unwrap_or(line.len());
+    let declaration = &declaration[..comment(declaration)];
+    let Some((keyword, parameters)) = declaration.split_once(char::is_whitespace) else {
+        return false;
+    };
+    if !keyword.eq_ignore_ascii_case("LPARAMETERS") && !keyword.eq_ignore_ascii_case("PARAMETERS") {
+        return false;
+    }
+    let parameters: Vec<_> = parameters.split(',').map(str::trim_ascii).collect();
+    if parameters.len() != 3
+        || parameters.iter().any(|parameter| {
+            parameter.is_empty()
+                || !parameter
+                    .bytes()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == b'_')
+        })
+    {
+        return false;
+    }
+    let call: String = call[..comment(call)]
+        .chars()
+        .filter(|ch| !ch.is_ascii_whitespace())
+        .collect();
+    call.eq_ignore_ascii_case(&format!("THIS.Parent.Error({})", parameters.join(",")))
+}
+
+fn scalar_method(object: &Object, event: &str) -> Result<Option<FormMethod>, String> {
+    stored_method(object, event)?
+        .map(compile_scalar)
+        .transpose()
+}
+
+fn compile_scalar(method: Method<'_>) -> Result<FormMethod, String> {
+    let mut script = String::new();
+    let mut line = method.declaration + 1;
+    for (number, text) in method.lines {
+        if script
+            .len()
+            .saturating_add(number - line)
+            .saturating_add(text.len())
+            >= 64 * 1024
+        {
+            return Err("scalar form method source limit exceeded".into());
+        }
+        for _ in line..number {
+            script.push('\n');
+        }
+        script.push_str(text);
+        script.push('\n');
+        line = number + 1;
+    }
+    FormMethod::compile(script).map_err(|error| error.to_string())
 }
 
 fn navigation(object: &Object, method: &str) -> Result<Option<Vec<Statement>>, String> {
@@ -493,7 +772,7 @@ fn navigation(object: &Object, method: &str) -> Result<Option<Vec<Statement>>, S
     Ok(None)
 }
 
-impl Session<'_, '_> {
+impl Session {
     fn parent(&self, object: usize) -> Result<usize, String> {
         self.index(&self.controls[object].parent)
     }
@@ -502,7 +781,7 @@ impl Session<'_, '_> {
         let mut parents: Vec<_> = self
             .clicks
             .iter()
-            .filter(|(_, program)| moves_record(program))
+            .filter(|(_, program)| program.moves_record())
             .filter_map(|(&index, _)| self.parent(index).ok())
             .collect();
         parents.sort_unstable();
@@ -520,6 +799,12 @@ impl Session<'_, '_> {
             .get(&index)
             .ok_or_else(|| format!("{} has no supported Click handler", object.name))?
             .clone();
+        let program = match program {
+            ClickMethod::Navigation(program) => program,
+            ClickMethod::Scalar(program) => {
+                return self.execute_scalar(Some(index), "Click", &program);
+            }
+        };
         let original = (self.position, self.bof, self.closed);
         let old_properties: Vec<_> = self
             .controls
@@ -676,9 +961,8 @@ impl Session<'_, '_> {
         locals: &HashMap<String, usize>,
     ) -> Result<(), String> {
         let count = self
-            .table
-            .ok_or("navigation requires a bound table")?
-            .record_count;
+            .record_count
+            .ok_or("navigation requires a bound table")?;
         let prior_bof = self.bof;
         self.bof = count == 0;
         self.position = match statement {
@@ -722,7 +1006,7 @@ impl Session<'_, '_> {
     ) -> Result<bool, String> {
         Ok(match condition {
             Condition::Eof => {
-                self.table.ok_or("EOF requires a bound table")?;
+                self.record_count.ok_or("EOF requires a bound table")?;
                 self.position.is_none()
             }
             Condition::Bof => self.bof,

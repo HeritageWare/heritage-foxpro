@@ -6,8 +6,10 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; base-uri 'none'; object-src 'none'; form-action 'none'">
   <title>Visual FoxPro Project Manager · HeritageWare</title>
   <link rel="stylesheet" href="/ide.css">
+  <script src="/workspace-windows.js" defer></script>
   <script src="/designer.js" defer></script>
   <script src="/ide.js" defer></script>
+  <script src="/coverage.js" defer></script>
   <script src="/menus.js" defer></script>
 </head>
 <body>
@@ -21,10 +23,43 @@
   </div>
   <nav id="workspace-menus" aria-label="Application menu" role="menubar"></nav>
   <header class="app-header">
-    <div class="brand">
-      <div>
-        <span class="brand-name">HeritageWare</span>
-        <h1>Project Manager</h1>
+    <div id="toolbar-dock-top" class="toolbar-dock">
+      <div id="standard-tools" class="workspace-toolbar" role="group" aria-label="Standard" data-workspace-window data-dock-home="toolbar-dock-top">
+        <span class="toolbar-handle" data-window-handle><span>Standard</span></span>
+        <div class="toolbar-content">
+          <div class="toolbar-group" role="group" aria-label="File tools">
+            <button type="button" data-toolbar-action="new" disabled>New</button>
+            <button type="button" data-toolbar-action="open" disabled>Open…</button>
+            <button type="button" data-toolbar-action="save" disabled>Save</button>
+          </div>
+          <div class="toolbar-group" role="group" aria-label="Workspace tools">
+            <button id="show-command" type="button" data-toolbar-action="command">Command Window</button>
+          </div>
+        </div>
+        <button class="dock-toggle" type="button" data-dock-toggle>Float</button>
+      </div>
+      <div id="form-designer-tools" class="workspace-toolbar" role="group" aria-label="Form Designer toolbar" data-workspace-window data-dock-home="toolbar-dock-top" hidden>
+        <span class="toolbar-handle" data-window-handle><span>Form Designer</span></span>
+        <div class="toolbar-group toolbar-content">
+          <button type="button" data-toolbar-action="run-form" disabled>Run Form</button>
+          <button type="button" data-toolbar-action="properties" disabled>Properties</button>
+          <button type="button" disabled title="Data Environment Designer is pending">Data Environment</button>
+        </div>
+        <button class="dock-toggle" type="button" data-dock-toggle>Float</button>
+      </div>
+      <div id="form-controls" class="workspace-toolbar" role="group" aria-label="Form Controls" data-workspace-window data-dock-home="toolbar-dock-top" hidden>
+        <span class="toolbar-handle" data-window-handle><span>Form Controls</span></span>
+        <div class="toolbar-group toolbar-content">
+          <span class="designer-pointer">Select Objects</span>
+          <button type="button" disabled title="Insert Label is pending">Label</button>
+          <button type="button" disabled title="Insert Text Box is pending">Text Box</button>
+          <button type="button" disabled title="Insert Edit Box is pending">Edit Box</button>
+          <button type="button" disabled title="Insert Command Button is pending">Command Button</button>
+          <button type="button" disabled title="Insert Check Box is pending">Check Box</button>
+          <button type="button" disabled title="Insert Combo Box is pending">Combo Box</button>
+          <button type="button" disabled title="Insert List Box is pending">List Box</button>
+        </div>
+        <button class="dock-toggle" type="button" data-dock-toggle>Float</button>
       </div>
     </div>
     <div class="project-controls">
@@ -33,16 +68,16 @@
         <option value="">Loading projects…</option>
       </select>
       <button id="run-project" type="button" hidden>Run Project</button>
-      <button class="toolbar-shortcut" id="show-command" type="button">Command Window</button>
-      <button class="toolbar-shortcut" id="open-project" type="button" hidden>Open…</button>
     </div>
   </header>
 
+  <div class="workspace-row">
+    <div id="toolbar-dock-left" class="toolbar-dock toolbar-dock-side"></div>
   <main class="workspace">
     <aside class="navigator panel" aria-labelledby="navigator-title">
       <header class="navigator-header">
         <div class="section-heading">
-          <h2 id="navigator-title">Project Members</h2>
+          <h1 id="navigator-title">Project Manager</h1>
           <span id="member-count" class="member-count" hidden></span>
         </div>
         <p id="project-path" class="project-path" hidden></p>
@@ -57,7 +92,18 @@
         <label class="sr-only" for="member-search">Search project members</label>
         <input id="member-search" type="search" placeholder="Search members" autocomplete="off" disabled>
       </header>
-      <nav id="member-list" class="member-list" aria-label="Project members"></nav>
+      <div class="project-body">
+        <nav id="member-list" class="member-list" aria-label="Project members"></nav>
+        <div id="project-actions" class="project-actions" role="group" aria-label="Project actions" hidden>
+          <button type="button" disabled title="New File is pending">New</button>
+          <button type="button" data-toolbar-action="project-add" disabled>Add</button>
+          <button id="modify-member" type="button" disabled>Modify</button>
+          <button id="browse-member" type="button" hidden>Browse</button>
+          <button id="run-member" type="button" disabled>Run</button>
+          <button type="button" data-toolbar-action="project-remove" disabled>Remove</button>
+          <button type="button" data-toolbar-action="project-plan" disabled>Build…</button>
+        </div>
+      </div>
       <p id="project-status" class="navigator-status" role="status">Loading projects…</p>
     </aside>
 
@@ -66,10 +112,6 @@
         <div class="member-heading">
           <p id="member-kind" class="member-kind" hidden></p>
           <h2 id="member-title">Member Details</h2>
-        </div>
-        <div class="member-actions">
-          <button id="modify-member" type="button" hidden>Modify</button>
-          <button id="run-member" type="button" hidden>Run</button>
         </div>
       </header>
       <ul id="member-flags" class="member-flags" aria-label="Member details" hidden></ul>
@@ -88,14 +130,49 @@
         <h2 id="output-title">Output</h2>
         <p id="output-status" class="output-status" role="status">No run output yet.</p>
       </header>
+      <div id="output-diagnostic" aria-live="polite"></div>
       <pre id="output-text" class="output-text" tabindex="0" aria-labelledby="output-title" hidden></pre>
+      <button id="clear-events" type="button" hidden>Clear Events</button>
+      <div id="other-active-forms"></div>
       <a id="output-link" class="output-link" target="_blank" rel="noopener noreferrer" hidden>Open interactive form in a new tab</a>
     </section>
   </main>
+    <div id="toolbar-dock-right" class="toolbar-dock toolbar-dock-side"></div>
+  </div>
+  <div id="toolbar-dock-bottom" class="toolbar-dock"></div>
   <footer class="window-status">
     <span id="workspace-status" role="status">Ready</span>
     <span id="workspace-location"></span>
   </footer>
+  <dialog id="new-file" class="workspace-dialog compact-dialog" aria-labelledby="new-file-title">
+    <header class="designer-toolbar"><h2 id="new-file-title">New</h2><button data-dialog-close type="button">Cancel</button></header>
+    <div class="do-picker"><label><input type="radio" checked name="new-file-type"> Project</label></div>
+    <div class="dialog-actions"><button id="new-project-file" type="button">New File</button></div>
+  </dialog>
+  <dialog id="project-member-edit" class="workspace-dialog compact-dialog" aria-labelledby="project-member-edit-title">
+    <header class="designer-toolbar"><h2 id="project-member-edit-title">Project member</h2><button data-dialog-close type="button">Cancel</button></header>
+    <form id="project-member-form">
+      <label id="project-member-path-label" class="do-picker">Relative file path <input id="project-member-file" maxlength="512" autocomplete="off"></label>
+      <p id="project-member-edit-status" class="coverage-scope" role="status"></p>
+      <div class="dialog-actions"><button type="submit">Confirm</button></div>
+    </form>
+  </dialog>
+  <dialog id="project-build-plan" class="workspace-dialog" aria-labelledby="project-build-plan-title">
+    <header class="designer-toolbar"><h2 id="project-build-plan-title">Build Plan</h2><button data-dialog-close type="button">Close</button></header>
+    <p id="project-build-plan-status" class="coverage-scope" role="status"></p>
+    <div id="project-build-plan-output" class="coverage-results coverage-scope"></div>
+  </dialog>
+  <dialog id="create-project" class="workspace-dialog compact-dialog" aria-labelledby="create-project-title">
+    <header class="designer-toolbar"><h2 id="create-project-title">Create</h2><button data-dialog-close type="button">Cancel</button></header>
+    <form id="create-project-form">
+      <label class="do-picker">File name <input id="new-project-name" required maxlength="120" autocomplete="off"></label>
+      <p id="create-project-status" class="coverage-scope" role="status">The project is saved in the open workspace directory.</p>
+      <div class="dialog-actions">
+        <button id="choose-project-directory" type="button" hidden>Choose directory…</button>
+        <button type="submit">Save</button>
+      </div>
+    </form>
+  </dialog>
   <dialog id="browse-window" class="workspace-dialog" aria-labelledby="browse-title">
     <header class="designer-toolbar">
       <h2 id="browse-title">Browse</h2>
@@ -113,52 +190,95 @@
     <label class="do-picker">File <select id="do-member"></select></label>
     <div class="dialog-actions"><button id="do-run" type="button">Do</button></div>
   </dialog>
-  <dialog id="menu-coverage" class="workspace-dialog" aria-labelledby="coverage-title">
-    <header class="designer-toolbar"><h2 id="coverage-title">Menu Coverage</h2><button data-dialog-close type="button">Close</button></header>
+  <dialog id="coverage" class="workspace-dialog" aria-labelledby="coverage-title">
+    <header class="designer-toolbar"><h2 id="coverage-title">Coverage</h2><button data-dialog-close type="button">Close</button></header>
     <div class="coverage-filters">
-      <label>Search <input id="coverage-search" type="search"></label>
+      <label>Inventory <select id="coverage-inventory">
+        <option value="topics">Help topics</option>
+        <option value="work">Roadmap</option>
+        <option value="cases">Conformance cases</option>
+        <option value="menus">Menus</option>
+        <option value="errors">Errors</option>
+      </select></label>
+      <label>Search <input id="coverage-search" type="search" maxlength="160"></label>
+      <label>Area <select id="coverage-area"><option value="">All</option></select></label>
       <label>Status <select id="coverage-filter">
         <option value="">All</option><option value="implemented">Implemented</option>
-        <option value="partial">Partial</option><option value="pending">Pending</option>
+        <option value="partial">Partial</option><option value="pending">Pending</option><option value="unreviewed">Unreviewed</option>
       </select></label>
-      <span id="coverage-count" role="status"></span>
     </div>
+    <div id="coverage-summary" class="coverage-scope"></div>
     <div class="coverage-results" id="coverage-results" tabindex="0"></div>
+    <div class="coverage-pages">
+      <button id="coverage-previous" type="button" disabled>Previous</button>
+      <span id="coverage-count" role="status"></span>
+      <button id="coverage-next" type="button" disabled>Next</button>
+    </div>
   </dialog>
   <dialog id="about-workspace" class="workspace-dialog compact-dialog" aria-labelledby="about-title">
     <header class="designer-toolbar"><h2 id="about-title">About Heritage FoxPro</h2><button data-dialog-close type="button">Close</button></header>
     <p class="about-description">An independent implementation targeting Visual FoxPro 9.0 SP2.</p>
   </dialog>
 
-  <dialog id="form-designer" aria-labelledby="designer-title">
+  <dialog id="toolbar-settings" class="workspace-dialog compact-dialog" aria-labelledby="toolbar-settings-title">
     <header class="designer-toolbar">
-      <h2 id="designer-title">Form Designer</h2>
+      <h2 id="toolbar-settings-title">Toolbars</h2>
+      <button data-dialog-close type="button">Close</button>
+    </header>
+    <fieldset class="toolbar-choices">
+      <legend>Available toolbars</legend>
+      <label><input type="checkbox" data-toolbar-id="standard-tools" checked> Standard</label>
+      <label><input type="checkbox" data-toolbar-id="form-designer-tools" data-designer-toolbar checked> Form Designer</label>
+      <label><input type="checkbox" data-toolbar-id="form-controls" data-designer-toolbar checked> Form Controls</label>
+    </fieldset>
+    <div class="dialog-actions toolbar-settings-actions">
+      <button type="button" id="reset-toolbars">Reset</button>
+      <button type="button" disabled title="Custom toolbars are pending">New…</button>
+      <button type="button" disabled title="Editing toolbar commands is pending">Customize…</button>
+    </div>
+  </dialog>
+
+  <dialog id="form-designer" aria-labelledby="designer-title" data-workspace-window>
+    <header class="designer-toolbar">
+      <h2 id="designer-title" data-window-handle>Form Designer</h2>
       <div>
         <button id="designer-save" type="button" disabled>Save</button>
         <button id="designer-discard" type="button" hidden>Discard Changes</button>
         <button id="designer-close" type="button">Close</button>
       </div>
     </header>
-    <div class="designer-body">
+    <div id="designer-body" class="designer-body">
       <div id="designer-surface" class="designer-surface"></div>
-      <aside class="designer-properties" aria-labelledby="properties-title">
-        <h3 id="properties-title">Properties</h3>
+      <aside id="designer-properties" class="designer-properties" aria-labelledby="properties-title" data-workspace-window data-dock-home="designer-body">
+        <header class="properties-titlebar">
+          <h3 id="properties-title" data-window-handle>Properties</h3>
+          <button class="dock-toggle" type="button" data-dock-toggle>Float</button>
+          <button type="button" id="close-properties" aria-label="Close Properties">×</button>
+        </header>
         <label for="designer-object">Object</label>
         <select id="designer-object"></select>
+        <div class="properties-tabs" role="group" aria-label="Property categories">
+          <button type="button" data-property-view="all" aria-pressed="true">All</button>
+          <button type="button" disabled title="Data properties are pending">Data</button>
+          <button type="button" disabled title="Methods and events editing is pending">Methods</button>
+          <button type="button" data-property-view="layout" aria-pressed="false">Layout</button>
+          <button type="button" disabled title="Miscellaneous properties are pending">Other</button>
+          <button type="button" disabled title="Favorites are pending">Favorites</button>
+        </div>
         <div id="designer-fields">
+          <label>Caption <input name="caption" type="text" maxlength="1024"></label>
+          <label>Height <input name="height" type="number" min="1" step="1"></label>
           <label>Left <input name="left" type="number" step="1"></label>
           <label>Top <input name="top" type="number" step="1"></label>
           <label>Width <input name="width" type="number" min="1" step="1"></label>
-          <label>Height <input name="height" type="number" min="1" step="1"></label>
-          <label>Caption <input name="caption" type="text" maxlength="1024"></label>
         </div>
       </aside>
     </div>
     <p id="designer-status" role="status"></p>
   </dialog>
-  <section id="command-window" class="command-window" aria-labelledby="command-title" hidden>
+  <section id="command-window" class="command-window" aria-labelledby="command-title" data-workspace-window hidden>
     <header>
-      <h2 id="command-title">Command Window</h2>
+      <h2 id="command-title" data-window-handle>Command Window</h2>
       <button id="hide-command" type="button" aria-label="Close Command Window">Close</button>
     </header>
     <div id="command-history" role="log" aria-label="Command history" tabindex="0"></div>

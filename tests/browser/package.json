@@ -1,0 +1,7 @@
+{
+  "name": "heritage-foxpro-browser-tests",
+  "private": true,
+  "devDependencies": {
+    "@playwright/test": "1.65.1"
+  }
+}

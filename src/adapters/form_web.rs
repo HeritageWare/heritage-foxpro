@@ -1,101 +1,268 @@
-//! Loopback HTTP transport for a single explicitly opened form session.
+//! Loopback HTTP transport for interactive form groups.
 
+use std::cell::RefCell;
+use std::collections::{BTreeMap, VecDeque};
 use std::error::Error;
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, SocketAddrV4};
+use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use heritage_foxpro::forms::Object;
+use heritage_foxpro::prg::ProceduralState;
 use tiny_http::{Header, Method, Request, Response, Server};
 
 use super::form_output::{Live, html_closed, html_live};
+use crate::application::{
+    forms::{self, FormSource},
+    program::{FormExecution, MAX_ACTIVE_FORMS},
+};
 use crate::form_engine::runtime::{Action, Move, Session};
 
 const MAX_ACTION_BYTES: usize = 256;
 const BROWSER_JS: &str = include_str!("../../ui/web/form_browser.js");
 
 pub(crate) fn serve_form(
-    source: crate::application::forms::FormSource,
+    source: FormSource,
+    execution: FormExecution,
     port: u16,
     output: &mut impl Write,
     stop: Option<&AtomicBool>,
 ) -> Result<(), Box<dyn Error>> {
-    let mut prepared = crate::application::forms::load(source, true)?;
-    let table = prepared
-        .binding
-        .as_ref()
-        .map(|binding| binding.table())
-        .transpose()?;
-    let input = prepared
-        .binding
-        .as_ref()
-        .zip(table.as_ref())
-        .map(|(binding, table)| (binding.alias.as_str(), table));
-    let session = Session::open(&mut prepared.controls, input, &prepared.initializers)?;
-    serve(port, &prepared.form, session, output, stop)
+    let mut group = FormGroup::new(port)?;
+    let mut writer = Some(output);
+    group
+        .pump(
+            vec![source],
+            execution,
+            LoopControl { stop, clear: None },
+            &mut |_| Err("This form has no project loader.".into()),
+            &mut |urls| {
+                if let Some(output) = writer.take() {
+                    writeln!(
+                        output,
+                        "{}",
+                        urls.first().ok_or_else(|| io::Error::other(
+                            "The form closed during initialization."
+                        ))?
+                    )?;
+                    output.flush()?;
+                }
+                Ok(())
+            },
+        )
+        .map(drop)
 }
 
-fn serve(
-    port: u16,
-    form: &Object,
-    mut session: Session<'_, '_>,
-    output: &mut impl Write,
-    stop: Option<&AtomicBool>,
-) -> Result<(), Box<dyn Error>> {
-    let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
-    let server = Server::http(address).map_err(io::Error::other)?;
-    let authority = server
-        .server_addr()
-        .to_ip()
-        .ok_or("expected a loopback address")?
-        .to_string();
-    let origin = format!("http://{authority}");
-    writeln!(output, "{origin}/")?;
-    output.flush()?;
-    let mut revision = 0_u64;
-    while !stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
-        let Some(mut request) = server.recv_timeout(Duration::from_millis(200))? else {
-            continue;
-        };
-        let response = if header(&request, "Host") != Some(&authority) {
-            Reply::error(403, "Expected the local form host.")
-        } else {
-            match (request.method(), request.url()) {
-                (&Method::Get, "/") => page(form, &session, revision)?,
-                (&Method::Get, "/events.js") => Reply::new(200, "text/javascript", BROWSER_JS),
-                (&Method::Post, "/event") => match read_action(&mut request, &origin) {
-                    Ok(action) => match session.apply(&action) {
-                        Ok(_) => {
-                            revision = revision.saturating_add(1);
-                            page(form, &session, revision)?
-                        }
-                        Err(error) => Reply::error(422, &error),
-                    },
-                    Err(reply) => reply,
-                },
-                _ => Reply::error(404, "Unknown form route."),
+pub(crate) struct LoopControl<'a> {
+    pub stop: Option<&'a AtomicBool>,
+    pub clear: Option<&'a AtomicBool>,
+}
+
+struct ActiveForm {
+    session: Session,
+    revision: u64,
+}
+
+pub(crate) struct FormGroup {
+    server: Server,
+    origin: String,
+    authority: String,
+    forms: BTreeMap<usize, ActiveForm>,
+    next_id: usize,
+    execution: Rc<RefCell<FormExecution>>,
+}
+
+impl FormGroup {
+    pub(crate) fn new(port: u16) -> Result<Self, Box<dyn Error>> {
+        let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+        let server = Server::http(address).map_err(io::Error::other)?;
+        let authority = server
+            .server_addr()
+            .to_ip()
+            .ok_or("expected a loopback address")?
+            .to_string();
+        let origin = format!("http://{authority}");
+        Ok(Self {
+            server,
+            origin,
+            authority,
+            forms: BTreeMap::new(),
+            next_id: 0,
+            execution: Rc::new(RefCell::new(FormExecution::default())),
+        })
+    }
+
+    pub(crate) fn urls(&self) -> Vec<String> {
+        self.forms
+            .keys()
+            .map(|&index| {
+                if index == 0 {
+                    format!("{}/", self.origin)
+                } else {
+                    format!("{}/forms/{}/", self.origin, index + 1)
+                }
+            })
+            .collect()
+    }
+
+    fn open_pending(
+        &mut self,
+        sources: Vec<FormSource>,
+        resolve: &mut impl FnMut(PathBuf) -> Result<FormSource, Box<dyn Error>>,
+    ) -> Result<(), Box<dyn Error>> {
+        let mut pending = VecDeque::from(sources);
+        let mut attempts = 0;
+        while let Some(source) = pending.pop_front() {
+            attempts += 1;
+            let reserved = self.forms.len() + pending.len();
+            if reserved >= MAX_ACTIVE_FORMS || attempts > MAX_ACTIVE_FORMS {
+                return Err("Form group limit exceeded.".into());
             }
-        };
-        // A closed browser connection does not close the form session.
-        let _ = request.respond(response.into_http());
+            self.execution
+                .borrow_mut()
+                .set_available_forms(MAX_ACTIVE_FORMS - reserved - 1);
+            let session = Session::open(forms::load(source, true)?, Rc::clone(&self.execution));
+            let requests = self.execution.borrow_mut().take_forms();
+            let session = session?;
+            if !session.closed() {
+                let id = self.next_id;
+                self.next_id = self
+                    .next_id
+                    .checked_add(1)
+                    .ok_or("Form identifier limit exceeded.")?;
+                self.forms.insert(
+                    id,
+                    ActiveForm {
+                        session,
+                        revision: 0,
+                    },
+                );
+            }
+            for path in requests {
+                pending.push_back(resolve(path)?);
+            }
+        }
+        Ok(())
     }
-    Ok(())
+
+    pub(crate) fn pump(
+        &mut self,
+        sources: Vec<FormSource>,
+        execution: FormExecution,
+        control: LoopControl<'_>,
+        resolve: &mut impl FnMut(PathBuf) -> Result<FormSource, Box<dyn Error>>,
+        publish: &mut impl FnMut(Vec<String>) -> io::Result<()>,
+    ) -> Result<ProceduralState, Box<dyn Error>> {
+        *self.execution.borrow_mut() = execution;
+        self.open_pending(sources, resolve)?;
+        publish(self.urls())?;
+        loop {
+            if control
+                .stop
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+            {
+                if control.clear.is_some() {
+                    return Err("Project event processing was cancelled.".into());
+                }
+                break;
+            }
+            if control
+                .clear
+                .is_some_and(|flag| flag.swap(false, Ordering::AcqRel))
+                || control.clear.is_none() && self.forms.is_empty()
+            {
+                break;
+            }
+            let Some(mut request) = self.server.recv_timeout(Duration::from_millis(100))? else {
+                continue;
+            };
+            let routes = (self.forms.len(), self.next_id);
+            let response = self.route(&mut request, resolve);
+            if (self.forms.len(), self.next_id) != routes {
+                publish(self.urls())?;
+            }
+            let response = response.unwrap_or_else(|error| Reply::error(422, &error.to_string()));
+            let _ = request.respond(response.into_http());
+        }
+        Ok(std::mem::take(&mut *self.execution.borrow_mut()).into_procedural())
+    }
+
+    fn route(
+        &mut self,
+        request: &mut Request,
+        resolve: &mut impl FnMut(PathBuf) -> Result<FormSource, Box<dyn Error>>,
+    ) -> Result<Reply, Box<dyn Error>> {
+        if header(request, "Host") != Some(&self.authority) {
+            return Ok(Reply::error(403, "Expected the local form host."));
+        }
+        if request.method() == &Method::Get && request.url() == "/events.js" {
+            return Ok(Reply::new(200, "text/javascript", BROWSER_JS));
+        }
+        let Some((id, path)) = form_route(request.url()) else {
+            return Ok(Reply::error(404, "Unknown form route."));
+        };
+        let slots = MAX_ACTIVE_FORMS - self.forms.len();
+        let Some(form) = self.forms.get_mut(&id) else {
+            return Ok(Reply::error(404, "Unknown form."));
+        };
+        match (request.method(), path) {
+            (&Method::Get, "") => Ok(page(&form.session, form.revision)?),
+            (&Method::Post, "event") => {
+                let action = match read_action(request, &self.origin) {
+                    Ok(action) => action,
+                    Err(reply) => return Ok(reply),
+                };
+                self.execution.borrow_mut().set_available_forms(slots);
+                let result = form.session.apply(&action);
+                let requests = self.execution.borrow_mut().take_forms();
+                result?;
+                form.revision = form.revision.saturating_add(1);
+                let response = page(&form.session, form.revision)?;
+                if form.session.closed() {
+                    self.forms.remove(&id);
+                }
+                let sources = requests
+                    .into_iter()
+                    .map(&mut *resolve)
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.open_pending(sources, resolve)?;
+                Ok(response)
+            }
+            _ => Ok(Reply::error(404, "Unknown form route.")),
+        }
+    }
 }
 
-fn page(form: &Object, session: &Session<'_, '_>, revision: u64) -> io::Result<Reply> {
-    let mut body = Vec::new();
-    if session.closed() {
-        html_closed(revision, &mut body)?;
-        return Ok(Reply {
-            status: 200,
-            kind: "text/html",
-            body,
-        });
+fn form_route(path: &str) -> Option<(usize, &str)> {
+    let path = path.strip_prefix('/')?;
+    if let Some(nested) = path.strip_prefix("forms/") {
+        let (number, suffix) = nested.split_once('/')?;
+        Some((number.parse::<usize>().ok()?.checked_sub(1)?, suffix))
+    } else {
+        Some((0, path))
     }
+}
+
+fn closed_page(revision: u64) -> io::Result<Reply> {
+    let mut body = Vec::new();
+    html_closed(revision, &mut body)?;
+    Ok(Reply {
+        status: 200,
+        kind: "text/html",
+        body,
+    })
+}
+
+fn page(session: &Session, revision: u64) -> io::Result<Reply> {
+    if session.closed() {
+        return closed_page(revision);
+    }
+    let mut body = Vec::new();
     let controls: Vec<_> = session.controls().iter().collect();
     html_live(
-        form,
+        session.form(),
         &controls,
         session.lists(),
         Live {
@@ -103,6 +270,7 @@ fn page(form: &Object, session: &Session<'_, '_>, revision: u64) -> io::Result<R
             revision,
             click_targets: session.click_targets(),
             has_record_buttons: session.has_record_buttons(),
+            program_output: session.output(),
         },
         &mut body,
     )?;
@@ -155,6 +323,9 @@ fn read_action(request: &mut Request, origin: &str) -> Result<Action, Reply> {
 }
 
 fn parse_action(text: &str) -> Option<Action> {
+    if text == "close" {
+        return Some(Action::Close);
+    }
     if let Some(direction) = text.strip_prefix("move:") {
         return Move::parse(direction).map(Action::Move);
     }

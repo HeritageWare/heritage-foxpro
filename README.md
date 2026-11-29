@@ -8,7 +8,7 @@ Visual FoxPro 9.0 SP2 is the Foundation's flagship. Scope includes original PRG 
 
 ## Project Manager
 
-On macOS, build the local app and open it in Finder. The build uses Swift and the pinned Rust toolchain.
+On macOS, build the local app and open it in Finder. The build uses Swift and the pinned Rust toolchain. It packages the original Heritage FoxPro fox artwork as a multi-resolution macOS application icon.
 
 ```sh
 mkdir -p "$HOME/Applications"
@@ -22,7 +22,7 @@ Use **Window → Command Window** to enter supported FoxPro statements and **Fil
 cargo run --locked -- ide --root /path/to/projects --open /path/to/projects/example.pjx
 ```
 
-The CLI prints an IPv4 loopback URL. Open it in a browser and stop the process when finished. See [Project workspace](projects.md) for the supported formats, path rules, and runtime limits. The menu inventory is available through **Help → Menu Coverage** or in the [coverage catalog](menus.md).
+The CLI prints an IPv4 loopback URL. Open it in a browser and stop the process when finished. Pass a fixed port such as `--port 8120` to keep the same browser layout across server restarts. See [Project workspace](projects.md) for the supported formats, path rules, and runtime limits. Open **Help → Coverage** for the Visual FoxPro Help inventory, implementation roadmap, conformance cases, menu coverage and [numeric error coverage](coverage/errors.md). [Coverage and roadmap](coverage/README.md)
 
 ## Quick start
 
@@ -33,6 +33,8 @@ cargo run --locked -- run examples/scalars.prg
 cargo run --locked -- dbf inspect /path/to/table.dbf
 cargo run --locked -- dbf rows /path/to/table.dbf --deleted on
 cargo run --locked -- run examples/table-count.prg --table /path/to/table.dbf
+cargo run --locked -- run /path/to/program.prg --data-dir /path/to/tables
+cargo run --locked -- run /path/to/program.prg --file-dir /path/to/files
 cargo run --locked -- sql query /path/to/query.qpr --data-dir /path/to/tables
 cargo run --locked -- sql query /path/to/query.qpr --data-dir /path/to/tables --format html > result.html
 cargo run --locked -- form render /path/to/form.scx > form.html

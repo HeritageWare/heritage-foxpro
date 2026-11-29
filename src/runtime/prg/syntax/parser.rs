@@ -1,34 +1,158 @@
 //! Parse a complete PRG before the interpreter executes it.
 
-use std::rc::Rc;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use super::super::Error;
 use super::lexer::{Line, Token, lex};
-use super::{Command, Expr, ExprKind, Function, Located, Op, Statement, Value};
+use super::{
+    AreaSelector, Argument, Catch, Command, Expr, ExprKind, ForLoop, Function, Located, Op,
+    Program, Routine, Statement, Value,
+};
 
 pub(in crate::runtime::prg) const MAX_NESTING: usize = 64;
+const MAX_PARAMETERS: usize = 26;
+const MAX_AREA_NUMBER: u16 = 32_767;
 
-pub(in crate::runtime::prg) fn parse(source: &str) -> Result<Vec<Statement>, Error> {
+pub(in crate::runtime::prg) fn parse(source: &str) -> Result<Program, Error> {
     let lines = lex(source)?;
-    Parser {
+    let routine_names = lines
+        .iter()
+        .filter_map(|line| match line.as_slice() {
+            [verb, name, ..] => match (&verb.value, &name.value) {
+                (Token::Word(verb), Token::Word(name))
+                    if matches!(verb.as_str(), "PROCEDURE" | "FUNCTION") =>
+                {
+                    Some(name.clone())
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    let mut parser = Parser {
         lines: &lines,
         next: 0,
+        routine_names: &routine_names,
+        in_try: false,
+    };
+    let (parameters, parameters_local) = parser.parameter_declaration()?;
+    let main = parser.block(0, false)?;
+    let mut routines = HashMap::new();
+    while parser.next < lines.len() {
+        let (name, routine, line) = parser.routine()?;
+        if routines.insert(name.clone(), Arc::new(routine)).is_some() {
+            return Err(Error::new(line, format!("duplicate routine {name}")));
+        }
     }
-    .block(0, false)
+    Ok(Program {
+        main,
+        parameters,
+        parameters_local,
+        routines,
+    })
 }
 
 struct Parser<'a> {
     lines: &'a [Line<'a>],
     next: usize,
+    routine_names: &'a HashSet<String>,
+    in_try: bool,
 }
 
 impl Parser<'_> {
+    fn parameter_declaration(&mut self) -> Result<(Vec<String>, bool), Error> {
+        let local = self.at_word("LPARAMETERS");
+        if !local && !self.at_word("PARAMETERS") && !self.at_word("PARAMETER") {
+            return Ok((Vec::new(), true));
+        }
+        let mut cursor = Cursor::new(&self.lines[self.next], self.routine_names);
+        cursor.next += 1;
+        let parameters = cursor.parameters()?;
+        cursor.finish()?;
+        self.next += 1;
+        Ok((parameters, local))
+    }
+
+    fn routine(&mut self) -> Result<(String, Routine, usize), Error> {
+        let mut cursor = Cursor::new(&self.lines[self.next], self.routine_names);
+        let line = cursor.line();
+        let terminator = if cursor.take_word("PROCEDURE") {
+            "ENDPROC"
+        } else if cursor.take_word("FUNCTION") {
+            "ENDFUNC"
+        } else {
+            return Err(cursor.error("expected PROCEDURE or FUNCTION after routine body"));
+        };
+        let name = cursor.variable(false)?;
+        let signature = matches!(cursor.peek(), Some(Token::LeftParen));
+        let mut parameters = Vec::new();
+        if signature {
+            cursor.next += 1;
+            if !matches!(cursor.peek(), Some(Token::RightParen)) {
+                parameters = cursor.parameters()?;
+            }
+            cursor.close_paren()?;
+        }
+        cursor.finish()?;
+        self.next += 1;
+        if self.at_word("LPARAMETERS") {
+            let mut declaration = Cursor::new(&self.lines[self.next], self.routine_names);
+            if signature {
+                return Err(declaration.error("LPARAMETERS duplicates the routine signature"));
+            }
+            declaration.next += 1;
+            parameters = declaration.parameters()?;
+            declaration.finish()?;
+            self.next += 1;
+        }
+        let body = self.block(0, false)?;
+        if self.at_word("ENDPROC") || self.at_word("ENDFUNC") {
+            self.end_block(terminator, line)?;
+        }
+        Ok((
+            name,
+            Routine {
+                line,
+                parameters,
+                body,
+            },
+            line,
+        ))
+    }
+
     fn block(&mut self, depth: usize, in_loop: bool) -> Result<Vec<Statement>, Error> {
         let mut block = Vec::new();
         while let Some(tokens) = self.lines.get(self.next) {
-            let mut cursor = Cursor::new(tokens);
+            let mut cursor = Cursor::new(tokens, self.routine_names);
             let keyword = cursor.word();
-            if matches!(keyword, Some("ELSE" | "ENDIF" | "ENDDO")) {
+            if matches!(
+                keyword,
+                Some("PROCEDURE" | "FUNCTION" | "ENDPROC" | "ENDFUNC")
+            ) && !cursor.starts_assignment()
+            {
+                if depth != 0 {
+                    return Err(cursor.error("routine declarations must be outside control blocks"));
+                }
+                break;
+            }
+            if matches!(
+                keyword,
+                Some(
+                    "ELSE"
+                        | "ENDIF"
+                        | "ENDDO"
+                        | "ENDFOR"
+                        | "NEXT"
+                        | "CASE"
+                        | "OTHERWISE"
+                        | "ENDCASE"
+                        | "CATCH"
+                        | "FINALLY"
+                        | "ENDTRY"
+                )
+            ) && !cursor.starts_assignment()
+            {
                 if depth == 0 {
                     return Err(cursor.error("unexpected block terminator"));
                 }
@@ -36,37 +160,29 @@ impl Parser<'_> {
             }
             let line = cursor.line();
             self.next += 1;
+            let do_kind = match tokens.get(1).map(|token| &token.value) {
+                Some(Token::Word(word)) if keyword == Some("DO") => Some(word.as_str()),
+                _ => None,
+            };
             let command = match keyword {
-                Some("DO")
-                    if !matches!(tokens.get(1).map(|token| &token.value),
-                    Some(Token::Word(word)) if word == "WHILE") =>
-                {
-                    cursor.next += 1;
-                    let form = cursor.take_word("FORM");
-                    let path = match cursor.peek() {
-                        Some(Token::Path(path) | Token::Text(path)) => {
-                            let value = Value::Character(Rc::from(*path));
-                            cursor.next += 1;
-                            Expr {
-                                line,
-                                kind: ExprKind::Literal(value),
-                            }
-                        }
-                        Some(Token::LeftParen) => cursor.expression(0)?,
-                        _ => return Err(cursor.error(
-                            "expected a project file name or a parenthesized character expression",
-                        )),
-                    };
-                    Command::Launch { form, path }
+                Some("DO") if do_kind == Some("CASE") => {
+                    self.case_block(&mut cursor, depth, in_loop)?
                 }
+                Some("DO") if do_kind != Some("WHILE") => cursor.do_command()?,
+                Some("FOR") if !cursor.starts_assignment() => self.for_loop(&mut cursor, depth)?,
                 Some("READ") if !cursor.starts_assignment() => {
                     cursor.next += 1;
-                    if !cursor.take_word("EVENTS") || depth != 0 || self.next != self.lines.len() {
-                        return Err(
-                            cursor.error("only terminal, top-level READ EVENTS is supported")
-                        );
+                    if !cursor.take_word("EVENTS") {
+                        return Err(cursor.error("expected READ EVENTS"));
                     }
                     Command::ReadEvents
+                }
+                Some("CLEAR") if !cursor.starts_assignment() => {
+                    cursor.next += 1;
+                    if !cursor.take_word("EVENTS") {
+                        return Err(cursor.error("expected CLEAR EVENTS"));
+                    }
+                    Command::ClearEvents
                 }
                 Some("IF" | "DO") => {
                     if depth == MAX_NESTING {
@@ -109,9 +225,12 @@ impl Parser<'_> {
                     }
                     Command::Store(cursor.names(true)?, expr)
                 }
+                Some("TRY") if !cursor.starts_assignment() => self.try_block(&mut cursor, depth)?,
                 Some("LOOP" | "EXIT") => {
-                    if !in_loop {
-                        return Err(cursor.error("LOOP and EXIT require an enclosing DO WHILE"));
+                    if !(in_loop || self.in_try && keyword == Some("EXIT")) {
+                        return Err(
+                            cursor.error("LOOP and EXIT require an enclosing DO WHILE or FOR")
+                        );
                     }
                     cursor.next += 1;
                     if keyword == Some("LOOP") {
@@ -120,8 +239,40 @@ impl Parser<'_> {
                         Command::Exit
                     }
                 }
+                Some("ERROR") if !cursor.starts_assignment() => {
+                    cursor.next += 1;
+                    let value = cursor.expression(0)?;
+                    let detail = if cursor.comma() {
+                        Some(cursor.expression(0)?)
+                    } else {
+                        None
+                    };
+                    Command::Raise(value, detail)
+                }
+                Some("ON") if !cursor.starts_assignment() => cursor.on_error()?,
+                Some("RETRY") if !cursor.starts_assignment() => {
+                    cursor.next += 1;
+                    if self.in_try {
+                        return Err(cursor
+                            .error("RETRY is unsupported directly inside TRY, CATCH or FINALLY"));
+                    }
+                    Command::Retry
+                }
+                Some("THROW") if !cursor.starts_assignment() => {
+                    cursor.next += 1;
+                    let value = if cursor.peek().is_some() {
+                        Some(cursor.expression(0)?)
+                    } else {
+                        None
+                    };
+                    Command::Throw(value)
+                }
                 Some("RETURN") => {
                     cursor.next += 1;
+                    if self.in_try {
+                        return Err(cursor
+                            .error("RETURN is unsupported directly inside TRY, CATCH or FINALLY"));
+                    }
                     if cursor.word() == Some("TO") {
                         return Err(cursor.error("RETURN TO is unsupported"));
                     }
@@ -181,6 +332,26 @@ impl Parser<'_> {
                     };
                     Command::Skip(offset)
                 }
+                Some("USE") if !cursor.starts_assignment() => cursor.use_command()?,
+                Some("SELECT") if !cursor.starts_assignment() => {
+                    cursor.next += 1;
+                    Command::SelectArea(cursor.area()?)
+                }
+                Some("THIS" | "THISFORM")
+                    if matches!(
+                        cursor.tokens.get(1).map(|token| &token.value),
+                        Some(Token::Dot)
+                    ) =>
+                {
+                    let form = cursor.take_word("THISFORM");
+                    cursor.next += usize::from(!form) + 1;
+                    if !cursor.take_word("CAPTION") || !cursor.take_symbol(Op::Equal) {
+                        return Err(
+                            cursor.error("expected THIS.Caption or THISFORM.Caption assignment")
+                        );
+                    }
+                    Command::SetCaption(form, cursor.expression(0)?)
+                }
                 _ => match cursor.peek() {
                     Some(Token::Print(newline)) => {
                         let newline = *newline;
@@ -214,17 +385,143 @@ impl Parser<'_> {
         Ok(block)
     }
 
+    fn for_loop(&mut self, cursor: &mut Cursor<'_>, depth: usize) -> Result<Command, Error> {
+        let line = cursor.line();
+        if depth == MAX_NESTING {
+            return Err(cursor.error("block nesting limit exceeded"));
+        }
+        cursor.next += 1;
+        let counter = cursor.variable(true)?;
+        if !cursor.take_symbol(Op::Equal) {
+            return Err(cursor.error("expected = after FOR counter"));
+        }
+        let initial = cursor.expression(0)?;
+        if !cursor.take_word("TO") {
+            return Err(cursor.error("expected TO after FOR initial value"));
+        }
+        let limit = cursor.expression(0)?;
+        let step = cursor
+            .take_word("STEP")
+            .then(|| cursor.expression(0))
+            .transpose()?;
+        cursor.finish()?;
+        let body = self.block(depth + 1, true)?;
+        self.end_block(
+            if self.at_word("NEXT") {
+                "NEXT"
+            } else {
+                "ENDFOR"
+            },
+            line,
+        )?;
+        Ok(Command::For(ForLoop {
+            counter,
+            initial,
+            limit,
+            step,
+            body,
+        }))
+    }
+
+    fn case_block(
+        &mut self,
+        cursor: &mut Cursor<'_>,
+        depth: usize,
+        in_loop: bool,
+    ) -> Result<Command, Error> {
+        let line = cursor.line();
+        if depth == MAX_NESTING {
+            return Err(cursor.error("block nesting limit exceeded"));
+        }
+        cursor.next += 2;
+        cursor.finish()?;
+        let mut cases = Vec::new();
+        while self.at_word("CASE") {
+            let mut branch = Cursor::new(&self.lines[self.next], self.routine_names);
+            branch.next += 1;
+            let condition = branch.expression(0)?;
+            branch.finish()?;
+            self.next += 1;
+            let body = self.block(depth + 1, in_loop)?;
+            cases.push((condition, body));
+        }
+        if cases.is_empty() {
+            let next_line = self
+                .lines
+                .get(self.next)
+                .map_or(line, |tokens| tokens[0].line);
+            return Err(Error::new(next_line, "expected CASE after DO CASE"));
+        }
+        let otherwise = if self.at_word("OTHERWISE") {
+            self.end_block("OTHERWISE", line)?;
+            self.block(depth + 1, in_loop)?
+        } else {
+            Vec::new()
+        };
+        self.end_block("ENDCASE", line)?;
+        Ok(Command::Case(cases, otherwise))
+    }
+
+    fn try_block(&mut self, cursor: &mut Cursor<'_>, depth: usize) -> Result<Command, Error> {
+        let line = cursor.line();
+        if depth == MAX_NESTING {
+            return Err(cursor.error("block nesting limit exceeded"));
+        }
+        cursor.next += 1;
+        cursor.finish()?;
+        let inherited = std::mem::replace(&mut self.in_try, true);
+        let body = self.block(depth + 1, false)?;
+        let mut catches = Vec::new();
+        while self.at_word("CATCH") {
+            let mut branch = Cursor::new(&self.lines[self.next], self.routine_names);
+            branch.next += 1;
+            let binding = if branch.take_word("TO") {
+                Some(branch.variable(false)?)
+            } else {
+                None
+            };
+            let condition = if branch.take_word("WHEN") {
+                Some(branch.expression(0)?)
+            } else {
+                None
+            };
+            branch.finish()?;
+            self.next += 1;
+            catches.push(Catch {
+                binding,
+                condition,
+                body: self.block(depth + 1, false)?,
+            });
+        }
+        let finally = if self.at_word("FINALLY") {
+            self.end_block("FINALLY", line)?;
+            self.block(depth + 1, false)?
+        } else {
+            Vec::new()
+        };
+        self.end_block("ENDTRY", line)?;
+        self.in_try = inherited;
+        Ok(Command::Try {
+            body,
+            catches,
+            finally,
+        })
+    }
+
     fn at_word(&self, word: &str) -> bool {
-        self.lines
-            .get(self.next)
-            .is_some_and(|line| Cursor::new(line).word() == Some(word))
+        self.lines.get(self.next).is_some_and(|line| {
+            let cursor = Cursor::new(line, self.routine_names);
+            cursor.word() == Some(word) && !cursor.starts_assignment()
+        })
     }
 
     fn end_block(&mut self, word: &str, opening_line: usize) -> Result<(), Error> {
-        let mut cursor =
-            Cursor::new(self.lines.get(self.next).ok_or_else(|| {
+        let mut cursor = Cursor::new(
+            self.lines.get(self.next).ok_or_else(|| {
                 Error::new(opening_line, format!("missing {word} for this block"))
-            })?);
+            })?,
+            self.routine_names,
+        );
         if !cursor.take_word(word) {
             return Err(cursor.error(format!(
                 "expected {word} to close block from line {opening_line}"
@@ -238,12 +535,17 @@ impl Parser<'_> {
 
 struct Cursor<'a> {
     tokens: &'a [Located<Token<'a>>],
+    routines: &'a HashSet<String>,
     next: usize,
 }
 
 impl<'a> Cursor<'a> {
-    fn new(tokens: &'a Line<'a>) -> Self {
-        Self { tokens, next: 0 }
+    fn new(tokens: &'a Line<'a>, routines: &'a HashSet<String>) -> Self {
+        Self {
+            tokens,
+            routines,
+            next: 0,
+        }
     }
 
     fn peek(&self) -> Option<&'a Token<'a>> {
@@ -318,6 +620,160 @@ impl<'a> Cursor<'a> {
         Ok(names)
     }
 
+    fn parameters(&mut self) -> Result<Vec<String>, Error> {
+        let names = self.names(false)?;
+        if names.len() > MAX_PARAMETERS {
+            return Err(self.error("routine parameter limit exceeded"));
+        }
+        let unique: HashSet<_> = names.iter().collect();
+        if unique.len() != names.len() {
+            return Err(self.error("duplicate routine parameter"));
+        }
+        Ok(names)
+    }
+
+    fn routine_arguments(&mut self) -> Result<Vec<Argument>, Error> {
+        let mut arguments = Vec::new();
+        loop {
+            let parenthesized = matches!(self.peek(), Some(Token::LeftParen));
+            let expression = self.expression(0)?;
+            arguments.push(match expression.kind {
+                ExprKind::Variable(name) if !parenthesized => {
+                    Argument::Reference(name, expression.line)
+                }
+                _ => Argument::Value(expression),
+            });
+            if !self.comma() {
+                break;
+            }
+        }
+        if arguments.len() > MAX_PARAMETERS {
+            return Err(self.error("routine argument limit exceeded"));
+        }
+        Ok(arguments)
+    }
+
+    fn on_error(&mut self) -> Result<Command, Error> {
+        self.next += 1;
+        if !self.take_word("ERROR") {
+            return Err(self.error("expected ON ERROR"));
+        }
+        let line = self.line();
+        let action = match self.peek() {
+            None => return Ok(Command::OnError(None)),
+            Some(Token::Print(newline)) => {
+                let newline = *newline;
+                self.next += 1;
+                Command::Print(newline, self.expressions()?)
+            }
+            _ if self.word() == Some("DO") => self.do_command()?,
+            _ if self.take_word("RETRY") => Command::Retry,
+            _ if self.starts_assignment() => {
+                let name = self.variable(true)?;
+                self.take_symbol(Op::Equal);
+                Command::Store(vec![name], self.expression(0)?)
+            }
+            _ => return Err(self.error("ON ERROR supports DO, output, assignment or RETRY")),
+        };
+        Ok(Command::OnError(Some(Arc::new(Located {
+            line,
+            value: action,
+        }))))
+    }
+
+    fn do_command(&mut self) -> Result<Command, Error> {
+        let line = self.line();
+        self.next += 1;
+        let form = self.take_word("FORM");
+        if !form && let Some(Token::Path(path)) = self.peek() {
+            let name = path.to_ascii_uppercase();
+            if self.routines.contains(&name) {
+                self.next += 1;
+                let arguments = if self.take_word("WITH") {
+                    self.routine_arguments()?
+                } else {
+                    Vec::new()
+                };
+                return Ok(Command::CallRoutine(name, arguments));
+            }
+        }
+        let path = match self.peek() {
+            Some(Token::Path(path) | Token::Text(path)) => {
+                let value = Value::Character(Arc::from(*path));
+                self.next += 1;
+                Expr {
+                    line,
+                    kind: ExprKind::Literal(value),
+                }
+            }
+            Some(Token::LeftParen) => self.expression(0)?,
+            _ => {
+                return Err(self.error(
+                    "expected a project file name or a parenthesized character expression",
+                ));
+            }
+        };
+        let arguments = if !form && self.take_word("WITH") {
+            self.routine_arguments()?
+        } else {
+            Vec::new()
+        };
+        Ok(Command::Launch {
+            form,
+            path,
+            arguments,
+        })
+    }
+
+    fn area(&mut self) -> Result<AreaSelector, Error> {
+        if let Some(Token::Value(Value::Number(number))) = self.peek() {
+            if number.fract() != 0.0 || !(0.0..=f64::from(MAX_AREA_NUMBER)).contains(number) {
+                return Err(self.error("work area number must be an integer from 0 to 32767"));
+            }
+            self.next += 1;
+            Ok(AreaSelector::Number(*number as u16))
+        } else {
+            Ok(AreaSelector::Alias(self.variable(false)?))
+        }
+    }
+
+    fn use_command(&mut self) -> Result<Command, Error> {
+        let line = self.line();
+        self.next += 1;
+        let path = match self.peek() {
+            Some(Token::Path(path) | Token::Text(path)) => {
+                self.next += 1;
+                Some(Expr {
+                    line,
+                    kind: ExprKind::Literal(Value::Character(Arc::from(*path))),
+                })
+            }
+            Some(Token::LeftParen) => Some(self.expression(0)?),
+            _ => None,
+        };
+        let mut area = None;
+        let mut alias = None;
+        let mut noupdate = false;
+        while self.peek().is_some() {
+            match self.word() {
+                Some("IN") if area.is_none() => {
+                    self.next += 1;
+                    area = Some(self.area()?);
+                }
+                Some("ALIAS") if path.is_some() && alias.is_none() => {
+                    self.next += 1;
+                    alias = Some(self.variable(false)?);
+                }
+                Some("NOUPDATE") if path.is_some() && !noupdate => {
+                    self.next += 1;
+                    noupdate = true;
+                }
+                _ => return Err(self.error("expected a supported IN, ALIAS or NOUPDATE clause")),
+            }
+        }
+        Ok(Command::Use { path, area, alias })
+    }
+
     fn expressions(&mut self) -> Result<Vec<Expr>, Error> {
         let mut items = vec![self.expression(0)?];
         while self.comma() {
@@ -335,7 +791,7 @@ impl<'a> Cursor<'a> {
             }
             Some(Token::Text(text)) => {
                 self.next += 1;
-                ExprKind::Literal(Value::Character(Rc::from(*text)))
+                ExprKind::Literal(Value::Character(Arc::from(*text)))
             }
             Some(Token::LeftParen) => {
                 self.next += 1;
@@ -360,21 +816,33 @@ impl<'a> Cursor<'a> {
                 let name = self.variable(true)?;
                 if !qualified && matches!(self.peek(), Some(Token::LeftParen)) {
                     self.next += 1;
-                    let (function, arity) = Function::named(&name)
-                        .ok_or_else(|| Error::new(line, format!("unsupported function {name}")))?;
                     let args = if matches!(self.peek(), Some(Token::RightParen)) {
                         Vec::new()
                     } else {
                         self.expressions()?
                     };
                     self.close_paren()?;
-                    if args.len() != arity {
-                        return Err(Error::new(
-                            line,
-                            format!("{name} requires {arity} argument(s)"),
-                        ));
+                    if let Some((function, arity)) = Function::named(&name) {
+                        if !arity.contains(&args.len()) {
+                            let expected = if arity.start() == arity.end() {
+                                arity.start().to_string()
+                            } else {
+                                format!("{} or {}", arity.start(), arity.end())
+                            };
+                            return Err(Error::new(
+                                line,
+                                format!("{name} requires {expected} argument(s)"),
+                            ));
+                        }
+                        ExprKind::Call(function, args)
+                    } else if self.routines.contains(&name) {
+                        if args.len() > MAX_PARAMETERS {
+                            return Err(Error::new(line, "routine argument limit exceeded"));
+                        }
+                        ExprKind::RoutineCall(name, args)
+                    } else {
+                        return Err(Error::new(line, format!("unsupported function {name}")));
                     }
-                    ExprKind::Call(function, args)
                 } else {
                     ExprKind::Variable(name)
                 }
@@ -382,6 +850,14 @@ impl<'a> Cursor<'a> {
             _ => return Err(self.error("expected expression")),
         };
         let mut left = Expr { line, kind };
+        while matches!(self.peek(), Some(Token::Dot)) {
+            self.next += 1;
+            let property = self.variable(false)?;
+            left = Expr {
+                line,
+                kind: ExprKind::Property(Box::new(left), property),
+            };
+        }
         while let Some(op) = self.binary_op() {
             let precedence = op.precedence().expect("binary operator has precedence");
             if precedence < minimum {

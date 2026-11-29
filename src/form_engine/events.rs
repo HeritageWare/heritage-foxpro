@@ -33,6 +33,15 @@ pub fn handler(source: &str, event: &str) -> Result<Option<Vec<Instruction>>, St
 }
 
 pub fn body<'a>(source: &'a str, event: &str) -> Result<Option<Vec<(usize, &'a str)>>, String> {
+    Ok(method(source, event)?.map(|method| method.lines))
+}
+
+pub struct Method<'a> {
+    pub declaration: usize,
+    pub lines: Vec<(usize, &'a str)>,
+}
+
+pub fn method<'a>(source: &'a str, event: &str) -> Result<Option<Method<'a>>, String> {
     if source.len() > MAX_SOURCE_BYTES {
         return Err(format!("METHODS exceeds the {MAX_SOURCE_BYTES}-byte limit"));
     }
@@ -77,9 +86,9 @@ pub fn body<'a>(source: &'a str, event: &str) -> Result<Option<Vec<(usize, &'a s
             active = Some((line_number, selected.then(Vec::new)));
         } else if first.eq_ignore_ascii_case("ENDPROC") {
             match active.take() {
-                Some((_, body)) if rest.is_empty() => {
-                    if body.is_some() {
-                        instructions = body;
+                Some((declaration, body)) if rest.is_empty() => {
+                    if let Some(lines) = body {
+                        instructions = Some(Method { declaration, lines });
                     }
                 }
                 _ => return Err(error("expected a standalone ENDPROC inside a procedure")),

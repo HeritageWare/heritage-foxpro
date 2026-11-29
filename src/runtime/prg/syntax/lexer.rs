@@ -19,6 +19,7 @@ pub(super) enum Token<'a> {
     LeftParen,
     RightParen,
     Comma,
+    Dot,
     MemoryPrefix,
 }
 
@@ -98,10 +99,17 @@ fn command_path<'a>(tokens: &[Located<Token<'_>>], rest: &'a str) -> Option<&'a 
         .split(|c: char| c.is_ascii_whitespace() || c == ';' || c == '&')
         .next()?;
     let keyword = |token: &Located<Token<'_>>, expected: &str| matches!(&token.value, Token::Word(word) if word == expected);
+    let tokens = match tokens {
+        [on, error, tail @ ..] if keyword(on, "ON") && keyword(error, "ERROR") => tail,
+        _ => tokens,
+    };
     let expecting_path = match tokens {
-        [verb] if keyword(verb, "DO") => {
-            !operand.eq_ignore_ascii_case("FORM") && !operand.eq_ignore_ascii_case("WHILE")
-        }
+        [verb] if keyword(verb, "DO") => !["CASE", "FORM", "WHILE"]
+            .iter()
+            .any(|word| operand.eq_ignore_ascii_case(word)),
+        [verb] if keyword(verb, "USE") => !["IN", "ALIAS", "NOUPDATE"]
+            .iter()
+            .any(|word| operand.eq_ignore_ascii_case(word)),
         [verb, form] => keyword(verb, "DO") && keyword(form, "FORM"),
         _ => false,
     };
@@ -186,6 +194,7 @@ fn lex_token(rest: &str, line: usize) -> Result<(Token<'_>, usize), Error> {
         b'(' => Token::LeftParen,
         b')' => Token::RightParen,
         b',' => Token::Comma,
+        b'.' => Token::Dot,
         b'+' => Token::Symbol(Op::Add),
         b'-' => Token::Symbol(Op::Subtract),
         b'*' => Token::Symbol(Op::Multiply),

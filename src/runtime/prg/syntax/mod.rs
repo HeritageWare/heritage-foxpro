@@ -1,6 +1,8 @@
 //! PRG syntax and the operands shared with the interpreter.
 
-use std::rc::Rc;
+use std::collections::HashMap;
+use std::ops::RangeInclusive;
+use std::sync::Arc;
 
 mod lexer;
 mod parser;
@@ -14,7 +16,8 @@ pub(super) use parser::parse;
 
 #[derive(Clone, Debug)]
 pub(super) enum Value {
-    Character(Rc<str>),
+    Character(Arc<str>),
+    Exception(Arc<super::Error>),
     Number(f64),
     Logical(bool),
     Null,
@@ -79,11 +82,16 @@ pub(super) enum ExprKind {
     Unary(Op, Box<Expr>),
     Binary(Op, Box<Expr>, Box<Expr>),
     Call(Function, Vec<Expr>),
+    RoutineCall(String, Vec<Expr>),
+    Property(Box<Expr>, String),
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum Function {
     Len,
+    Asc,
+    Chr,
+    Cpconvert,
     Upper,
     Lower,
     Alltrim,
@@ -95,6 +103,14 @@ pub(super) enum Function {
     Iif,
     Abs,
     Int,
+    Alias,
+    Used,
+    SelectedArea,
+    ErrorNumber,
+    Message,
+    LineNumber,
+    ProgramName,
+    File(FileFunction),
     Table(TableFunction),
 }
 
@@ -109,10 +125,25 @@ pub(super) enum TableFunction {
     Bof,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum FileFunction {
+    Open,
+    Create,
+    Read,
+    Write,
+    Seek,
+    Close,
+    Error,
+}
+
 impl Function {
-    fn named(name: &str) -> Option<(Self, usize)> {
-        Some(match name {
+    fn named(name: &str) -> Option<(Self, RangeInclusive<usize>)> {
+        use FileFunction as File;
+        let (function, minimum) = match name {
             "LEN" => (Self::Len, 1),
+            "ASC" => (Self::Asc, 1),
+            "CHR" => (Self::Chr, 1),
+            "CPCONVERT" => (Self::Cpconvert, 3),
             "UPPER" => (Self::Upper, 1),
             "LOWER" => (Self::Lower, 1),
             "ALLTRIM" => (Self::Alltrim, 1),
@@ -124,6 +155,13 @@ impl Function {
             "IIF" => (Self::Iif, 3),
             "ABS" => (Self::Abs, 1),
             "INT" => (Self::Int, 1),
+            "ALIAS" => (Self::Alias, 0),
+            "USED" => (Self::Used, 0),
+            "SELECT" => (Self::SelectedArea, 0),
+            "ERROR" => (Self::ErrorNumber, 0),
+            "MESSAGE" => return Some((Self::Message, 0..=1)),
+            "LINENO" => return Some((Self::LineNumber, 0..=1)),
+            "PROGRAM" => (Self::ProgramName, 0),
             "RECCOUNT" => (Self::Table(TableFunction::Reccount), 0),
             "FCOUNT" => (Self::Table(TableFunction::Fcount), 0),
             "CPDBF" => (Self::Table(TableFunction::Cpdbf), 0),
@@ -131,28 +169,101 @@ impl Function {
             "DELETED" => (Self::Table(TableFunction::Deleted), 0),
             "EOF" => (Self::Table(TableFunction::Eof), 0),
             "BOF" => (Self::Table(TableFunction::Bof), 0),
+            "FOPEN" => (Self::File(File::Open), 1),
+            "FCREATE" => (Self::File(File::Create), 1),
+            "FREAD" => (Self::File(File::Read), 2),
+            "FWRITE" => (Self::File(File::Write), 2),
+            "FSEEK" => (Self::File(File::Seek), 2),
+            "FCLOSE" => (Self::File(File::Close), 1),
+            "FERROR" => (Self::File(File::Error), 0),
             _ => return None,
-        })
+        };
+        let optional = matches!(
+            function,
+            Self::File(File::Open | File::Create | File::Write | File::Seek)
+        );
+        Some((function, minimum..=minimum + usize::from(optional)))
     }
 }
 
 pub(super) type Statement = Located<Command>;
 
+pub(super) struct Program {
+    pub(super) main: Vec<Statement>,
+    pub(super) parameters: Vec<String>,
+    pub(super) parameters_local: bool,
+    pub(super) routines: HashMap<String, Arc<Routine>>,
+}
+
+pub(super) struct Routine {
+    pub(super) line: usize,
+    pub(super) parameters: Vec<String>,
+    pub(super) body: Vec<Statement>,
+}
+
+pub(super) enum Argument {
+    Value(Expr),
+    Reference(String, usize),
+}
+
+pub(super) enum AreaSelector {
+    Number(u16),
+    Alias(String),
+}
+
+pub(super) struct ForLoop {
+    pub(super) counter: String,
+    pub(super) initial: Expr,
+    pub(super) limit: Expr,
+    pub(super) step: Option<Expr>,
+    pub(super) body: Vec<Statement>,
+}
+
 pub(super) enum Command {
     Local(Vec<String>),
     Store(Vec<String>, Expr),
+    SetCaption(bool, Expr),
     Print(bool, Vec<Expr>),
     If(Expr, Vec<Statement>, Vec<Statement>),
     While(Expr, Vec<Statement>),
+    For(ForLoop),
+    Case(Vec<(Expr, Vec<Statement>)>, Vec<Statement>),
     Loop,
     Exit,
     Return(Option<Expr>),
+    Raise(Expr, Option<Expr>),
+    OnError(Option<Arc<Statement>>),
+    Retry,
+    Try {
+        body: Vec<Statement>,
+        catches: Vec<Catch>,
+        finally: Vec<Statement>,
+    },
+    Throw(Option<Expr>),
     Exact(bool),
     Deleted(bool),
     Count(String),
     GoTop,
     GoBottom,
     Skip(Option<Expr>),
-    Launch { form: bool, path: Expr },
+    Use {
+        path: Option<Expr>,
+        area: Option<AreaSelector>,
+        alias: Option<String>,
+    },
+    SelectArea(AreaSelector),
+    CallRoutine(String, Vec<Argument>),
+    Launch {
+        form: bool,
+        path: Expr,
+        arguments: Vec<Argument>,
+    },
     ReadEvents,
+    ClearEvents,
+}
+
+pub(super) struct Catch {
+    pub(super) binding: Option<String>,
+    pub(super) condition: Option<Expr>,
+    pub(super) body: Vec<Statement>,
 }

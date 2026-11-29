@@ -10,6 +10,32 @@ cargo test --workspace --locked
 
 The CI matrix configures Linux x86-64 and ARM64, macOS ARM64, and Windows x86-64. Native runner availability and results depend on executed jobs.
 
+## Form Designer browser workflow
+
+Run this test from the repository root with Node.js 22 and npm. Install the pinned JavaScript dependencies and headless Chromium once before running the scenario.
+
+```sh
+npm --prefix tests/browser ci
+npm --prefix tests/browser exec -- playwright install chromium --only-shell
+cargo test --locked --test cli ide_designer_browser_round_trip -- --ignored
+```
+
+On Linux, add `--with-deps` to the browser install command if the system libraries are missing. The browser test is opt-in. The default Cargo test run requires only Rust.
+
+The test starts the real Rust IDE server on loopback with a temporary, independently authored Apache-2.0 project and form. It selects the form under **Documents**, opens **Project → Modify File**, drags a label, edits its caption in **Properties**, and uses **File → Save**. It then closes the designer, reloads the workspace, and verifies the reopened form in both the Properties pane and canvas. The Rust test also reads the saved SCX/SCT pair to check the persisted values.
+
+The same scenario opens a third form from a form event, clears two successive event loops, and verifies that the active forms retain their URLs and captions between cycles. The loopback test also verifies private state sharing, independent form release and resumption through an external call frame.
+
+The browser test also exercises the Coverage views and **File → New → Project**, including cancellation, case-insensitive collisions, disk inspection and reopening the generated pair. Original-runtime acceptance of the created pair is pending.
+
+The same scenario floats the Standard toolbar, docks it on all four edges, checks toolbar visibility and reset, moves the Command Window and designer with the keyboard, and edits through floating Properties. It closes and reopens Properties before saving to verify that the draft survives those window actions. After reloading, it checks the restored toolbar edge, toolbar visibility, and floating Properties position.
+
+The target is Visual FoxPro 9.0 SP2. This is a documentation-derived workflow test against synthetic inputs in the shared browser workspace. Original-runtime interoperability and the native macOS host require separate evidence. [Select, Move, and Resize Form Controls](https://www.vfphelp.com/vfp9/_5wn12p3y3.htm) · [Save Forms](https://www.vfphelp.com/vfp9/_5wn12p47a.htm)
+
+## PRG diagnostics
+
+Synthetic tests cover mapped error numbers, explicit numeric and custom `ERROR` statements, `ERROR()` outside an active handler, nested program propagation, procedural handler context and retry across external PRGs, structured exception precedence, cleanup, output retention, and local or inherited form Error dispatch through the CLI and loopback form server. The project-to-form integration test also covers startup handler transfer, precedence, retry, replacement, clearing and reopening. The browser scenario searches **Coverage → Errors** and verifies the numeric diagnostics and Help links in the Command Window. [Error contract and milestones](coverage/errors.md)
+
 ## Case provenance
 
 The inline fixtures, CLI test inputs, and example PRGs are independently authored for HeritageWare under Apache-2.0. The tests cover specification-derived operations and implementation boundaries. They provide no full-product or SP2 validation claim. Follow the [Foundation conformance and CI plan](https://github.com/heritageware/foundation/blob/main/CONFORMANCE.md) for adding independently sourced expected results and expanding evidence.
@@ -22,7 +48,15 @@ The read-only checks cover deleted-row visibility, physical positions, null flag
 
 `dbf rows --deleted on` hides deleted rows while preserving physical record numbers. The default includes all records.
 
-A PRG run with `--table` gets one preopened read-only work area. It supports `RECCOUNT()`, `FCOUNT()`, `CPDBF()`, `SET DELETED ON/OFF`, `COUNT TO`, `GO TOP`, `GO BOTTOM`, `SKIP`, `RECNO()`, `BOF()`, `EOF()`, and `DELETED()`. `SKIP` accepts numeric expressions that truncate toward zero to a signed 32-bit offset. Zero preserves the cursor and its boundary flags. The runtime bounds cumulative record scanning for `SKIP` with deleted records hidden. Table acquisition from inside a PRG is pending. The navigation regressions cover both traversal boundaries, visibility, and tables with zero visible rows.
+A PRG run with `--table` gets one preopened read-only work area. It supports `RECCOUNT()`, `FCOUNT()`, `CPDBF()`, `SET DELETED ON/OFF`, `COUNT TO`, `GO TOP`, `GO BOTTOM`, `SKIP`, `RECNO()`, `BOF()`, `EOF()`, and `DELETED()`. `SKIP` accepts numeric expressions that truncate toward zero to a signed 32-bit offset. Zero preserves the cursor and its boundary flags. The runtime bounds cumulative record scanning for `SKIP` with deleted records hidden. The navigation regressions cover both traversal boundaries, visibility, and tables with zero visible rows.
+
+A project PRG or `run --data-dir <directory>` can open scoped, read-only tables with `USE`, allocate a separate work area with `IN 0`, select by number or alias, and close the selected table with bare `USE`. Each area maintains its record pointer. Field binding, locking and full data-session persistence remain pending.
+
+Same-source `FUNCTION` and `PROCEDURE` calls support bounded nesting, scalar arguments and local frames. `DO ... WITH` can pass bare memory variables by reference. Explicit `PRIVATE` and `PUBLIC` declarations and external procedure lookup remain pending.
+
+`run --file-dir <directory>` explicitly enables `FOPEN`, `FCREATE`, `FREAD`, `FWRITE`, `FSEEK`, `FCLOSE`, and `FERROR` for that directory. The tests exercise exact byte transfers, scope enforcement, and handle lifecycle. The profile uses bounded regular files, CP1252 byte mapping and portable error results. Legacy file attributes, sharing and the full error-number mapping remain pending.
+
+The strict `text::CodePage` API validates CP437, CP850 and Windows-1252 conversions. Existing readers keep their current encoding profiles. `CPCONVERT()` and VFP collation remain pending.
 
 The CLI reads regular files up to 1 MiB for PRG scripts and 128 MiB for DBFs. Usage errors exit with status 2. Execution and input errors exit with status 1.
 

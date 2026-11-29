@@ -44,6 +44,7 @@ body { margin: 8px; color: #161616; }
 .record-navigation { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; padding: 6px; border-top: 1px solid #b8b8b8; }
 .record-navigation output { margin-left: auto; }
 #event-error { margin: 6px 0; }
+.event-output { padding: 5px 6px; margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 9rem; overflow: auto; }
 </style>
 <title>"#;
 
@@ -65,6 +66,7 @@ pub struct Live<'a> {
     pub revision: u64,
     pub click_targets: Vec<&'a str>,
     pub has_record_buttons: bool,
+    pub program_output: &'a str,
 }
 
 pub fn html_closed(revision: u64, output: &mut impl Write) -> io::Result<()> {
@@ -217,6 +219,14 @@ fn render(
                 output,
                 "<output data-recno=\"{position}\" aria-live=\"polite\">{position} / {total}</output></nav>"
             )?;
+        }
+        if !live.program_output.is_empty() {
+            write!(
+                output,
+                "<pre class=\"event-output\" role=\"status\" aria-label=\"Program output\">"
+            )?;
+            escape(live.program_output, output)?;
+            write!(output, "</pre>")?;
         }
         write!(output, "<p id=\"event-error\" role=\"alert\" hidden></p>")?;
     }

@@ -12,7 +12,7 @@
     error.hidden = true;
 
     try {
-      const response = await fetch("/event", {
+      const response = await fetch("event", {
         method: "POST",
         headers: { "X-HeritageWare-Event": "1" },
         body: action,

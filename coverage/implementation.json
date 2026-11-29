@@ -1,0 +1,852 @@
+{
+  "reviews": [
+    {
+      "status": "partial",
+      "evidence": "Synthetic",
+      "note": "Bounded scalar PRG profile. Optional arguments, full VFP types, encoding and error behavior require additional cases.",
+      "topics": [
+        "_5wn12pp7k",
+        "_5wn12ppfd",
+        "_5wn12pr19",
+        "_5wn12prd7",
+        "_5wn12prgs",
+        "_5wn12prh3",
+        "_5wn12prpt",
+        "_5wn12ptlx",
+        "_5wn12pr3z",
+        "_5wn12pr88",
+        "_5wn12ps5i",
+        "_5wn12ptjf",
+        "_5wn12ptml"
+      ]
+    },
+    {
+      "status": "partial",
+      "evidence": "Synthetic",
+      "note": "One supplied, read-only work area with physical navigation and deleted-row visibility. Aliases, optional work-area arguments and additional modes remain open.",
+      "topics": [
+        "_5wn12pdp7",
+        "_5wn12pfrb",
+        "_5wn12pf1r",
+        "_5wn12ppsg",
+        "_5wn12pqfy",
+        "_5wn12ps0g",
+        "_5wn12ps0s",
+        "_5wn12pqap",
+        "_5wn12ppzi",
+        "_5wn12pqip",
+        "_5wn12pd0h"
+      ]
+    },
+    {
+      "status": "partial",
+      "evidence": "Synthetic",
+      "note": "Bounded memory variables and control flow. Alphabetic operators and character comparisons use the current scalar interpreter profile.",
+      "topics": [
+        "_5wn12pdv0",
+        "_5wn12pfrw",
+        "_5wn12pekn",
+        "_5wn12pdj3",
+        "_5wn12pf4n",
+        "_5wn12pdqy",
+        "_5wn12pdmb",
+        "_5wn12pdvl",
+        "_5wn12pckk"
+      ]
+    },
+    {
+      "status": "partial",
+      "evidence": "Synthetic",
+      "note": "Read-only SELECT over DBFs with a limited projection, join, grouping and ordering profile.",
+      "topics": [
+        "_5wn12penw",
+        "_5wn12pepw",
+        "_5wn12peqj",
+        "_5wn12peri",
+        "_5wn12pep5"
+      ]
+    },
+    {
+      "status": "partial",
+      "evidence": "Synthetic",
+      "note": "Reader support varies by asset type. SCX/SCT property updates support a bounded write profile.",
+      "topics": [
+        "_5wn12pc0n",
+        "_5wn12pc0x"
+      ]
+    },
+    {
+      "status": "partial",
+      "evidence": "Synthetic browser workflow",
+      "note": "Opens existing PJX/PJT projects. Reads membership, main and exclusion flags. Listed forms can open in the designer. Project mutation and build remain pending.",
+      "topics": [
+        "_5wn12q0q4"
+      ]
+    },
+    {
+      "status": "partial",
+      "evidence": "Synthetic browser workflow",
+      "note": "Open and save supported properties of an existing SCX/SCT pair, and run selected form events. Broader designer and runtime behavior remain pending.",
+      "topics": [
+        "_5wn12py3r",
+        "_5wn12p47a",
+        "_5wn12p43v",
+        "_5wn12pdit"
+      ]
+    },
+    {
+      "status": "pending",
+      "evidence": "Code audit",
+      "note": "No project creation or project membership writer.",
+      "topics": [
+        "_5wn12pd3t"
+      ]
+    },
+    {
+      "status": "pending",
+      "evidence": "Code audit",
+      "note": "No VFP compiler or build pipeline, linker, package writer, or application distribution workflow.",
+      "topics": [
+        "_5wn12pctr",
+        "_5wn12pcu2",
+        "_5wn12pcuc",
+        "_5wn12pcuo",
+        "_5wn12pcuy",
+        "_5wn12pcx6",
+        "_5wn12p8i9",
+        "_5wn12p8jz"
+      ]
+    },
+    {
+      "status": "pending",
+      "evidence": "Code audit",
+      "note": "Index formats and navigation, cursor creation and SQL writes remain pending.",
+      "topics": [
+        "_5wn12pdrt",
+        "_5wn12penl",
+        "_5wn12pd29",
+        "_5wn12pdr9",
+        "_5wn12pdbu",
+        "_5wn12pfub"
+      ]
+    },
+    {
+      "status": "partial",
+      "evidence": "Synthetic",
+      "note": "Project execution supports scoped DO targets and suspends its active call frames at READ EVENTS, then resumes on CLEAR EVENTS. Successive loops retain their modeless forms, and supported event methods can queue additional forms.",
+      "topics": [
+        "_5wn12pdii",
+        "_5wn12pecc"
+      ]
+    },
+    {
+      "status": "partial",
+      "evidence": "Synthetic browser workflow",
+      "note": "Creates an empty PJX/PJT pair in a chosen workspace and opens it in Heritage. Create options and original-runtime exchange remain pending.",
+      "topics": [
+        "_5wn12p3l4"
+      ]
+    },
+    {
+      "status": "partial",
+      "evidence": "Synthetic",
+      "note": "Named, read-only table work areas support opening, switching and closing in scoped PRG runs. Broader USE options and data-session semantics remain pending.",
+      "topics": [
+        "_5wn12pfut",
+        "_5wn12pesg"
+      ]
+    },
+    {
+      "status": "partial",
+      "evidence": "Synthetic",
+      "note": "WHERE compares supported scalar operands with AND, OR, NOT and NULL conditions after joins. Richer scalar expressions and comparison options remain pending.",
+      "topics": [
+        "_5wn12peq9"
+      ]
+    },
+    {
+      "status": "partial",
+      "evidence": "Synthetic",
+      "note": "Explicitly scoped file functions support bounded operations and byte-preserving transfers. Windows share/attribute semantics require validation.",
+      "topics": [
+        "_5wn12pqie",
+        "_5wn12pqj0",
+        "_5wn12pqjw",
+        "_5wn12pqob",
+        "_5wn12pqqa",
+        "_5wn12pqqm",
+        "_5wn12pqs8"
+      ]
+    },
+    {
+      "status": "partial",
+      "evidence": "Synthetic",
+      "note": "Same-source procedures support LPARAMETERS with bounded scalar argument binding. Typed parameters and broader procedure environments are pending.",
+      "topics": [
+        "_5wn12pdvw"
+      ]
+    },
+    {
+      "status": "partial",
+      "evidence": "Synthetic browser workflow",
+      "note": "Supported member paths, Main and build inclusion flags are saved. The build view validates explicit members and Main without compiling.",
+      "topics": [
+        "_5wn12p3lp",
+        "_5wn12p3p0",
+        "_5wn12p8hy",
+        "_5wn12pycu"
+      ]
+    },
+    {
+      "status": "partial",
+      "evidence": "Synthetic",
+      "note": "FOR handles numeric bounds, NEXT/ENDFOR, LOOP and EXIT; DO CASE evaluates clauses in order.",
+      "topics": [
+        "_5wn12pdnr",
+        "_5wn12pdi8"
+      ]
+    },
+    {
+      "status": "partial",
+      "evidence": "Synthetic",
+      "note": "ASC and CHR expose projected byte values; CPCONVERT covers exact conversions between three code pages.",
+      "topics": [
+        "_5wn12pph7",
+        "_5wn12ppum",
+        "_5wn12ppyw"
+      ]
+    },
+    {
+      "status": "partial",
+      "evidence": "Synthetic",
+      "note": "HAVING evaluates the supported grouped fields, aliases and SUM predicates after grouping.",
+      "topics": [
+        "_5wn12per7"
+      ]
+    }
+  ],
+  "work": [
+    {
+      "id": "PJX-01",
+      "area": "Projects and build",
+      "title": "Create and reopen a project",
+      "status": "partial",
+      "topics": [
+        "_5wn12p3l4",
+        "_5wn12pd3t",
+        "_5wn12q0q4",
+        "_5wn12pdzy"
+      ],
+      "depends": [],
+      "acceptance": "File > New > Project creates a consistent PJX/PJT pair or leaves the directory unchanged on cancellation. Reopen the generated pair in Heritage and VFP. Verify extension defaults and test NOWAIT, SAVE, NOSHOW and NOPROJECTHOOK independently.",
+      "baseline": "File > New creates an empty PJX/PJT pair in an explicitly opened workspace. Heritage can reopen the pair; original-runtime exchange is pending."
+    },
+    {
+      "id": "PJX-02",
+      "area": "Projects and build",
+      "title": "Edit and save project membership",
+      "status": "partial",
+      "topics": [
+        "_5wn12p3lp",
+        "_5wn12p8hy",
+        "_5wn12pgog",
+        "_5wn12pg7y",
+        "_5wn12p3p0"
+      ],
+      "depends": [
+        "PJX-01"
+      ],
+      "acceptance": "Add, remove, set Main and toggle exclusion. Reopen the pair in both runtimes and compare member identity, flags, order and file retention.",
+      "baseline": "The Project Manager adds supported files by relative path, removes membership while retaining source files, sets Main and changes inclusion flags. The updated pair reopens in Heritage. Original interop is tracked separately."
+    },
+    {
+      "id": "PJX-03",
+      "area": "Projects and build",
+      "title": "Project hierarchy, collections and hooks",
+      "status": "pending",
+      "topics": [
+        "_5wn12pgog",
+        "_5wn12pgpu",
+        "_5wn12pgp4"
+      ],
+      "depends": [
+        "PJX-02",
+        "OBJ-01"
+      ],
+      "acceptance": "Enumerate, mutate and reopen membership using Projects, Project and File objects. Verify hook ordering and cancellation."
+    },
+    {
+      "id": "PRG-01",
+      "area": "Language",
+      "title": "Scalar expressions and intrinsic functions",
+      "status": "partial",
+      "topics": [
+        "_5wn12ppfd",
+        "_5wn12pr19",
+        "_5wn12prd7",
+        "_5wn12prpt"
+      ],
+      "depends": [],
+      "acceptance": "Run table-driven cases for numeric precision, strings, code pages, NULL and evaluation order. Record each supported signature separately.",
+      "baseline": "Bounded scalar evaluation now includes FOR/ENDFOR, NEXT, DO CASE and byte-oriented ASC and CHR."
+    },
+    {
+      "id": "PRG-02",
+      "area": "Language",
+      "title": "Procedures, arguments, arrays and scope",
+      "status": "partial",
+      "topics": [
+        "_5wn12pdii",
+        "_5wn12pekn",
+        "_5wn12pdv0",
+        "_5wn12pffw",
+        "_5wn12pdj3"
+      ],
+      "depends": [],
+      "acceptance": "Validate nested calls, pass-by-reference, arrays and local/private/public visibility with original-output cases.",
+      "baseline": "Same-source PROCEDURE and FUNCTION calls, scalar call frames, LPARAMETERS and DO WITH bare-variable reference arguments are available."
+    },
+    {
+      "id": "PRG-03",
+      "area": "Language",
+      "title": "Errors and structured control flow",
+      "status": "partial",
+      "topics": [
+        "_5wn12p8fd",
+        "_5wn12p8ew",
+        "_5wn12pdm1",
+        "_5wn12pqg9",
+        "_5wn12q0uf",
+        "_5wn12pe3e",
+        "_5wn12pfte",
+        "_5wn12ppbn",
+        "_5wn12pop9",
+        "_5wn12p8f3"
+      ],
+      "depends": [
+        "PRG-02"
+      ],
+      "acceptance": "Validate TRY/CATCH/FINALLY, handler precedence, error numbers, propagation and failed-call cleanup.",
+      "baseline": "Typed diagnostics, a numeric error inventory, ON ERROR and bounded RETRY across project PRGs, structured exceptions, and scalar form Error dispatch with inheritance and explicit parent forwarding are available. A project handler remains active in interactive scalar form methods. READ EVENTS suspends active call frames and runs a group of modeless forms until CLEAR EVENTS. Dynamic modeless forms and successive event loops retain form state. Modal activation and original-runtime gates remain pending."
+    },
+    {
+      "id": "DATA-01",
+      "area": "Data engine",
+      "title": "Multiple work areas and data sessions",
+      "status": "partial",
+      "topics": [
+        "_5wn12pfut",
+        "_5wn12pesg",
+        "_5wn12p7kk",
+        "_5wn12p6bj"
+      ],
+      "depends": [],
+      "acceptance": "Open two tables, select by alias, navigate independently, close an area and verify the active selection and boundary flags.",
+      "baseline": "Project PRGs and CLI runs scoped to a data directory can open read-only DBFs, switch work areas and preserve separate record positions."
+    },
+    {
+      "id": "DATA-02",
+      "area": "Data engine",
+      "title": "DBF/FPT writes and memo round trips",
+      "status": "pending",
+      "topics": [
+        "_5wn12pc0x",
+        "_5wn12pc0n",
+        "_5wn12pco4",
+        "_5wn12pei1",
+        "_5wn12pemz",
+        "_5wn12pdom"
+      ],
+      "depends": [
+        "DATA-01"
+      ],
+      "acceptance": "Append, replace, mark and restore rows with memo fields. Reopen the files in both implementations and exercise retry and interrupted publication."
+    },
+    {
+      "id": "DATA-03",
+      "area": "Data engine",
+      "title": "CDX/IDX traversal and indexed access",
+      "status": "pending",
+      "topics": [
+        "_5wn12pdrt",
+        "_5wn12penl",
+        "_5wn12pfe3"
+      ],
+      "depends": [
+        "DATA-01"
+      ],
+      "acceptance": "Read tags and seek across duplicates, deleted rows, ascending and descending orders, and boundaries against the original."
+    },
+    {
+      "id": "DATA-04",
+      "area": "Data engine",
+      "title": "DBC metadata, locks and transactions",
+      "status": "pending",
+      "topics": [
+        "_5wn12pe7g",
+        "_5wn12pdlg",
+        "_5wn12peky"
+      ],
+      "depends": [
+        "DATA-02"
+      ],
+      "acceptance": "Verify database metadata, shared versus exclusive access, commit/rollback and visible results from a second connection."
+    },
+    {
+      "id": "SQL-01",
+      "area": "SQL",
+      "title": "Read-only SELECT expressions and clauses",
+      "status": "partial",
+      "topics": [
+        "_5wn12penw",
+        "_5wn12peq9",
+        "_5wn12per7",
+        "_5wn12peqw"
+      ],
+      "depends": [],
+      "acceptance": "Verify predicates, NULL and comparisons, aggregate metadata, HAVING and UNION. Compare ordered rows or multisets with documented test conditions.",
+      "baseline": "Read-only SELECT supports WHERE and HAVING, including grouped fields, SUM and explicit aliases; broader operands and SQL clauses are pending."
+    },
+    {
+      "id": "SQL-02",
+      "area": "SQL",
+      "title": "Result cursors and SQL mutation",
+      "status": "pending",
+      "topics": [
+        "_5wn12pd29",
+        "_5wn12peru",
+        "_5wn12pdr9",
+        "_5wn12pfub",
+        "_5wn12pdbu"
+      ],
+      "depends": [
+        "DATA-01",
+        "DATA-02",
+        "SQL-01"
+      ],
+      "acceptance": "Create a named cursor, select into it, update/delete data, and verify row counts, nullability and transaction behavior."
+    },
+    {
+      "id": "OBJ-01",
+      "area": "Object model",
+      "title": "Object identity, properties and inheritance",
+      "status": "partial",
+      "topics": [
+        "_5wn12pd8k",
+        "_5wn12pq04",
+        "_5wn12pdit"
+      ],
+      "depends": [
+        "PRG-02"
+      ],
+      "acceptance": "Instantiate PRG/VCX classes, resolve inheritance and member overrides, and check object identity and lifecycle.",
+      "baseline": "The form loader resolves supported VCX inheritance and selected handlers."
+    },
+    {
+      "id": "IDE-01",
+      "area": "Designers and IDE",
+      "title": "Create and modify a form in the designer",
+      "status": "partial",
+      "topics": [
+        "_5wn12py3r",
+        "_5wn12p47a",
+        "_5wn12p3yz"
+      ],
+      "depends": [
+        "OBJ-01"
+      ],
+      "acceptance": "Create a form, add controls, edit properties and tab order, save SCX/SCT, and open the output in VFP.",
+      "baseline": "Existing SCX/SCT pairs open and supported geometry and captions can be edited and saved."
+    },
+    {
+      "id": "IDE-02",
+      "area": "Designers and IDE",
+      "title": "Class designer and inherited method editor",
+      "status": "pending",
+      "topics": [
+        "_5wn12py2i",
+        "_5wn12pd8k"
+      ],
+      "depends": [
+        "OBJ-01",
+        "IDE-01"
+      ],
+      "acceptance": "Create VCX/VCT, implement an event, inherit and override it in SCX, then verify both behavior and round-trip persistence."
+    },
+    {
+      "id": "IDE-03",
+      "area": "Designers and IDE",
+      "title": "Browse and edit data in the workspace",
+      "status": "partial",
+      "topics": [
+        "_5wn12pctf",
+        "_5wn12q0mo"
+      ],
+      "depends": [
+        "DATA-01",
+        "DATA-02"
+      ],
+      "acceptance": "Open a table, browse then edit or append, confirm validation and inspect saved records after reopening.",
+      "baseline": "A read-only, paged Browse view displays members that resolve to DBF files."
+    },
+    {
+      "id": "IDE-04",
+      "area": "Designers and IDE",
+      "title": "Report designer, print preview and output",
+      "status": "pending",
+      "topics": [
+        "_5wn12py7g",
+        "_5wn12peim"
+      ],
+      "depends": [
+        "DATA-01"
+      ],
+      "acceptance": "Open FRX/FRT, render grouped records, compare page breaks and totals, then add editable report layout and output."
+    },
+    {
+      "id": "IDE-05",
+      "area": "Designers and IDE",
+      "title": "Debugger and trace lifecycle",
+      "status": "pending",
+      "topics": [
+        "_5wn12p8di",
+        "_5wn12p8fd"
+      ],
+      "depends": [
+        "PRG-02",
+        "PRG-03"
+      ],
+      "acceptance": "Set breakpoints, step into and over calls, inspect locals and resume after a handled error."
+    },
+    {
+      "id": "API-01",
+      "area": "External APIs",
+      "title": "OLE DB and remote-data interfaces",
+      "status": "pending",
+      "topics": [
+        "_5wn12pwf0",
+        "_5wn12pg3y"
+      ],
+      "depends": [
+        "SQL-02",
+        "OBJ-01"
+      ],
+      "acceptance": "Use a local test provider to verify connection lifecycle, parameter binding, metadata and error propagation."
+    },
+    {
+      "id": "API-02",
+      "area": "External APIs",
+      "title": "FLL and native-library interoperability",
+      "status": "pending",
+      "topics": [
+        "_5wn12puhn",
+        "_5wn12pf91",
+        "_5wn12pd7o"
+      ],
+      "depends": [
+        "PRG-02"
+      ],
+      "acceptance": "Inventory signatures and data layouts, then verify argument, return and resource ownership against synthetic libraries on supported hosts."
+    },
+    {
+      "id": "BUILD-01",
+      "area": "Projects and build",
+      "title": "Build Options and dependency planning",
+      "status": "partial",
+      "topics": [
+        "_5wn12pycu",
+        "_5wn12pcuy",
+        "_5wn12p8i9",
+        "_5wn12pmws",
+        "_5wn12p8ed",
+        "_5wn12pnyf",
+        "_5wn12pntf"
+      ],
+      "depends": [
+        "PJX-02"
+      ],
+      "acceptance": "Generate a deterministic dependency plan with Main, explicit exclusions, unresolved references and diagnostics. Drive it from the IDE and command entry. Test incremental versus full rebuild, build events, failure return and .ERR diagnostics. Cover source versus object timestamps and .ERR creation, persistence on interruption and cleanup on success.",
+      "baseline": "Project > Build opens a plan of explicit PJX members in record order, with included, excluded and missing states and Main diagnostics. Dependencies, freshness checks and compilation remain pending."
+    },
+    {
+      "id": "BUILD-02",
+      "area": "Projects and build",
+      "title": "COMPILE front end and portable intermediate representation",
+      "status": "pending",
+      "topics": [
+        "_5wn12pcx6"
+      ],
+      "depends": [
+        "PRG-02",
+        "PRG-03"
+      ],
+      "acceptance": "Compile supported sources with stable source locations and diagnostics, then compare compiler and interpreter results for the same source. Define the Heritage artifact format explicitly."
+    },
+    {
+      "id": "BUILD-03",
+      "area": "Projects and build",
+      "title": "Build and run a Heritage application bundle",
+      "status": "pending",
+      "topics": [
+        "_5wn12pctr",
+        "_5wn12p8i9"
+      ],
+      "depends": [
+        "BUILD-01",
+        "BUILD-02"
+      ],
+      "acceptance": "Package resources and compiled modules with stable ordering, run from a clean directory and verify Main, errors, assets and retained external data."
+    },
+    {
+      "id": "BUILD-04",
+      "area": "Projects and build",
+      "title": "Read and load original compiled artifacts",
+      "status": "partial",
+      "topics": [
+        "_5wn12pctr",
+        "_5wn12pcuc",
+        "_5wn12pcx6"
+      ],
+      "depends": [],
+      "acceptance": "Document and verify FXP and APP headers, versions, resource lookup, module loading and error handling against reference artifacts. Inventory EXE host/runtime requirements.",
+      "baseline": "The documented compile/build/load behavior and candidate header checks are recorded. Compiled formats and versions remain unverified, and no loader is enabled."
+    },
+    {
+      "id": "BUILD-05",
+      "area": "Projects and build",
+      "title": "Distribute and launch Heritage applications",
+      "status": "pending",
+      "topics": [
+        "_5wn12pcuc",
+        "_5wn12p8jz",
+        "_5wn12p8kv",
+        "_5wn12p8k9",
+        "_5wn12p8ij"
+      ],
+      "depends": [
+        "BUILD-03"
+      ],
+      "acceptance": "Verify install, launch, external assets, runtime requirements and failure behavior on supported hosts. Publish an explicit artifact profile."
+    },
+    {
+      "id": "BUILD-06",
+      "area": "Projects and build",
+      "title": "Compile source embedded in VFP designer assets",
+      "status": "pending",
+      "topics": [
+        "_5wn12pcx6",
+        "_5wn12p47a",
+        "_5wn12pc0n"
+      ],
+      "depends": [
+        "BUILD-02"
+      ],
+      "acceptance": "Inventory PRG and query input versus class, form, database, label and report source in memo files. Check per-file diagnostics, debug and encoding options, and unchanged unrelated memo blocks."
+    },
+    {
+      "id": "BUILD-07",
+      "area": "Projects and build",
+      "title": "Write VFP-compatible FXP and APP artifacts",
+      "status": "pending",
+      "topics": [
+        "_5wn12pcx6",
+        "_5wn12pctr",
+        "_5wn12pcuc"
+      ],
+      "depends": [
+        "BUILD-04",
+        "BUILD-06"
+      ],
+      "acceptance": "The original can load a produced FXP and run a produced APP. Verify build flags, resource packaging and failures before expanding to compatible EXE output."
+    },
+    {
+      "id": "BUILD-08",
+      "area": "Projects and build",
+      "title": "Windows Automation and multithreaded server builds",
+      "status": "pending",
+      "topics": [
+        "_5wn12pcu2",
+        "_5wn12pcuo",
+        "_5wn12p80r"
+      ],
+      "depends": [
+        "BUILD-07",
+        "API-03"
+      ],
+      "acceptance": "Build and invoke an Automation server from a separate client. Verify registration, public members and single-thread versus multithreaded host behavior. Verify required .VBR and .TLB output for OLEPUBLIC builds."
+    },
+    {
+      "id": "IDE-06",
+      "area": "Designers and IDE",
+      "title": "Query and View Designers",
+      "status": "pending",
+      "topics": [
+        "_5wn12py4m",
+        "_5wn12py5j",
+        "_5wn12py6t",
+        "_5wn12q00e"
+      ],
+      "depends": [
+        "SQL-01",
+        "DATA-04"
+      ],
+      "acceptance": "Save and reopen a QPR or view. Verify joins, criteria, parameters, update flags and query results."
+    },
+    {
+      "id": "IDE-07",
+      "area": "Designers and IDE",
+      "title": "Table and Database Designers",
+      "status": "pending",
+      "topics": [
+        "_5wn12py7r",
+        "_5wn12py8f",
+        "_5wn12py3f"
+      ],
+      "depends": [
+        "DATA-02",
+        "DATA-03",
+        "DATA-04"
+      ],
+      "acceptance": "Create fields, indices and persistent relationships. Reopen the files in both environments and verify metadata and layout."
+    },
+    {
+      "id": "IDE-08",
+      "area": "Designers and IDE",
+      "title": "User-authored menus",
+      "status": "pending",
+      "topics": [
+        "_5wn12p4kn",
+        "_5wn12p4qq",
+        "_5wn12pdze",
+        "_5wn12pdan",
+        "_5wn12pe60"
+      ],
+      "depends": [
+        "OBJ-01"
+      ],
+      "acceptance": "Create and generate a menu from MNX/MNT, dispatch an authored action, and restore the system menu."
+    },
+    {
+      "id": "IDE-09",
+      "area": "Designers and IDE",
+      "title": "Source editor and IntelliSense",
+      "status": "pending",
+      "topics": [
+        "_5wn12p9ip",
+        "_5wn12p9je",
+        "_5wn12p9me",
+        "_5wn12pdx1"
+      ],
+      "depends": [
+        "PRG-02"
+      ],
+      "acceptance": "Offer contextual completions for commands, fields and variables, and preserve source bytes outside edited spans."
+    },
+    {
+      "id": "IDE-10",
+      "area": "Designers and IDE",
+      "title": "Application wizards and builders",
+      "status": "pending",
+      "topics": [
+        "_5wn12q04t",
+        "_5wn12pxkw",
+        "_5wn12p3s4"
+      ],
+      "depends": [
+        "PJX-02",
+        "IDE-01"
+      ],
+      "acceptance": "Generate the selected scaffold and verify references and event wiring. Cancel leaves the output directory unchanged."
+    },
+    {
+      "id": "IDE-11",
+      "area": "Designers and IDE",
+      "title": "Coverage profiler, class and data browsers",
+      "status": "pending",
+      "topics": [
+        "_5wn12q0kj",
+        "_5wn12q0r4",
+        "_5wn12q0rf"
+      ],
+      "depends": [
+        "IDE-05"
+      ],
+      "acceptance": "Record executed source lines and correlate them to profiler output. Verify that workspace metadata is discoverable through the corresponding windows."
+    },
+    {
+      "id": "API-03",
+      "area": "External APIs",
+      "title": "Automation clients and ActiveX",
+      "status": "pending",
+      "topics": [
+        "_5wn12p4hg",
+        "_5wn12p8ag",
+        "_5wn12p81x",
+        "_5wn12pq0f"
+      ],
+      "depends": [
+        "OBJ-01"
+      ],
+      "acceptance": "Invoke methods, properties and events with scalar and array values against a deterministic Windows test server or control."
+    },
+    {
+      "id": "API-04",
+      "area": "External APIs",
+      "title": "XML and cursor interchange",
+      "status": "pending",
+      "topics": [
+        "_5wn12pq2w",
+        "_5wn12ptto",
+        "_5wn12p7x2"
+      ],
+      "depends": [
+        "DATA-02"
+      ],
+      "acceptance": "Round-trip XML and cursors with nulls, encodings and schema metadata. Specify service interoperability as a separate acceptance profile."
+    },
+    {
+      "id": "I18N-01",
+      "area": "Language",
+      "title": "Code pages, collation and character semantics",
+      "status": "partial",
+      "topics": [
+        "_5wn12p5rj",
+        "_5wn12p5ts",
+        "_5wn12pewr",
+        "_5wn12ppyw"
+      ],
+      "depends": [],
+      "acceptance": "Verify byte and character round trips and ordering across accents, multiple code pages, indexes and searches.",
+      "baseline": "Strict CP437, CP850 and Windows-1252 codecs and a scoped PRG CPCONVERT profile preserve destination bytes. Legacy substitution and collation are not yet characterized."
+    },
+    {
+      "id": "IO-01",
+      "area": "Language",
+      "title": "Local file handles and text merge",
+      "status": "partial",
+      "topics": [
+        "_5wn12pqob",
+        "_5wn12ppae",
+        "_5wn12ptih",
+        "_5wn12pfmz"
+      ],
+      "depends": [],
+      "acceptance": "Exercise file handle lifecycle, paths, text merge, missing-file behavior and exact output bytes.",
+      "baseline": "Explicitly scoped CLI PRGs support seven low-level file functions with bounded handles and byte-preserving transfers."
+    },
+    {
+      "id": "MAP-01",
+      "area": "Documentation audit",
+      "title": "Split aggregate Help topics into individually testable contracts",
+      "status": "partial",
+      "topics": [
+        "_5wn12pc9j",
+        "_5wn12puhn",
+        "_5wn12q0q4"
+      ],
+      "depends": [],
+      "acceptance": "Record canonical symbol and context, signature, options, workflow variants, evidence links and ownership. Preserve many-to-many links to Help topics.",
+      "baseline": "The first-batch case inventory records stable case IDs, expected behavior, evidence and linked Help topics."
+    }
+  ]
+}

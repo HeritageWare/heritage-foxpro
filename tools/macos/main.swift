@@ -1,19 +1,22 @@
 import AppKit
-import UniformTypeIdentifiers
 import WebKit
 
-private let projectType = UTType(importedAs: "dev.heritageware.foxpro.project", conformingTo: .data)
+private let workspaceLayoutKey = "HeritageFoxPro.WorkspaceLayout"
 
 private struct Workspace {
     let root: URL
     let project: URL?
+
+    static func hasProjectExtension(_ url: URL) -> Bool {
+        url.pathExtension.caseInsensitiveCompare("pjx") == .orderedSame
+    }
 
     init?(root: String? = nil, project: String? = nil) {
         let projectURL = project.map { URL(fileURLWithPath: $0).standardizedFileURL }
         if let projectURL {
             var isDirectory: ObjCBool = false
             guard project?.hasPrefix("/") == true,
-                  projectURL.pathExtension.lowercased() == "pjx",
+                  Self.hasProjectExtension(projectURL),
                   FileManager.default.fileExists(atPath: projectURL.path, isDirectory: &isDirectory),
                   !isDirectory.boolValue else { return nil }
         }
@@ -74,7 +77,7 @@ private final class TitleDragView: NSView {
 
 @MainActor
 private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
-    WKUIDelegate, WKScriptMessageHandler, NSWindowDelegate
+    WKUIDelegate, WKScriptMessageHandler, NSWindowDelegate, NSOpenSavePanelDelegate
 {
     private let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1080, height: 740),
                                   styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
@@ -85,9 +88,13 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
     private var process: Process?
     private var port: Int?
     private var panel: NSOpenPanel?
-    private var formWindow: NSWindow?
-    private var formBrowser: WKWebView?
-    private var formPort: Int?
+    private struct ActiveForm {
+        let address: URL
+        let window: NSWindow
+        let browser: WKWebView
+    }
+
+    private var forms: [URL: ActiveForm] = [:]
     private var pendingWorkspace: Workspace?
     private var launched = false
     private var workspaceRoot: URL?
@@ -172,9 +179,26 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if sender !== window { return true }
         guard mayDiscardDesign() else { return false }
         designerDirty = false
         return true
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let closing = notification.object as? NSWindow,
+              let form = forms.values.first(where: { $0.window === closing }) else { return }
+        removeForm(form.address, closeWindow: false)
+        notifyFormClosed(form.address)
+        guard let endpoint = URL(string: "event", relativeTo: form.address)?.absoluteURL,
+              let origin = loopbackOrigin(form.address), let port = origin.port else { return }
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.setValue("http://127.0.0.1:\(port)", forHTTPHeaderField: "Origin")
+        request.setValue("text/plain", forHTTPHeaderField: "Content-Type")
+        request.setValue("1", forHTTPHeaderField: "X-HeritageWare-Event")
+        request.httpBody = Data("close".utf8)
+        URLSession.shared.dataTask(with: request).resume()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -217,15 +241,15 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
         NSApp.mainMenu = mainMenu
     }
 
-    @objc private func openProject() {
+    private func openProject(newProjectName: String? = nil) {
         guard panel == nil else { return }
         let picker = NSOpenPanel()
-        picker.title = "Open FoxPro Project or Directory"
-        picker.prompt = "Open"
+        picker.title = newProjectName == nil ? "Open FoxPro Project or Directory" : "Choose Project Directory"
+        picker.prompt = newProjectName == nil ? "Open" : "Choose"
         picker.directoryURL = workspaceRoot
-        picker.canChooseFiles = true
+        picker.canChooseFiles = newProjectName == nil
         picker.canChooseDirectories = true
-        picker.allowedContentTypes = [projectType, UTType(filenameExtension: "pjx") ?? projectType]
+        picker.delegate = self
         panel = picker
         picker.beginSheetModal(for: window) { [weak self] response in
             guard let self else { return }
@@ -235,11 +259,18 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
                 self.showError("The selected directory or project could not be opened.")
                 return
             }
-            if self.mayDiscardDesign() { self.start(workspace) }
+            if self.mayDiscardDesign() { self.start(workspace, newProjectName: newProjectName) }
         }
     }
 
-    private func start(_ workspace: Workspace?) {
+    func panel(_ sender: Any, shouldEnable url: URL) -> Bool {
+        guard url.isFileURL else { return false }
+        // Finder may report a generic type for a historical file. Select by extension.
+        if panel?.canChooseFiles == true && Workspace.hasProjectExtension(url) { return true }
+        return (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true
+    }
+
+    private func start(_ workspace: Workspace?, newProjectName: String? = nil) {
         stop()
         guard let executable = Bundle.main.url(forAuxiliaryExecutable: "heritage-foxpro") else {
             showError("The app bundle is missing the Heritage FoxPro executable.")
@@ -282,7 +313,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
                     return
                 }
                 self.port = port
-                self.showIDE(address)
+                self.showIDE(address, newProjectName: newProjectName)
             }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
@@ -300,11 +331,13 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
         if let webView {
             webView.stopLoading()
             webView.configuration.userContentController.removeScriptMessageHandler(forName: "openProject")
+            webView.configuration.userContentController.removeScriptMessageHandler(forName: "chooseProjectFolder")
             webView.configuration.userContentController.removeScriptMessageHandler(forName: "openForm")
             webView.configuration.userContentController.removeScriptMessageHandler(forName: "projectState")
             webView.configuration.userContentController.removeScriptMessageHandler(forName: "windowControl")
             webView.configuration.userContentController.removeScriptMessageHandler(forName: "editCommand")
             webView.configuration.userContentController.removeScriptMessageHandler(forName: "openDocumentation")
+            webView.configuration.userContentController.removeScriptMessageHandler(forName: "workspaceLayout")
             browserContainer.subviews.filter { $0 is TitleDragView }.forEach { $0.removeFromSuperview() }
             webView.removeFromSuperview()
             self.webView = nil
@@ -332,15 +365,30 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
         alert.beginSheetModal(for: window)
     }
 
-    private func showIDE(_ address: URL) {
+    private func showIDE(_ address: URL, newProjectName: String?) {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         config.userContentController.add(self, name: "openProject")
+        config.userContentController.add(self, name: "chooseProjectFolder")
         config.userContentController.add(self, name: "openForm")
         config.userContentController.add(self, name: "projectState")
         config.userContentController.add(self, name: "windowControl")
         config.userContentController.add(self, name: "editCommand")
         config.userContentController.add(self, name: "openDocumentation")
+        config.userContentController.add(self, name: "workspaceLayout")
+        if let newProjectName, let literal = try? JSONEncoder().encode(newProjectName) {
+            config.userContentController.addUserScript(WKUserScript(
+                source: "window.heritageNewProjectName = " + String(decoding: literal, as: UTF8.self) + ";",
+                injectionTime: .atDocumentStart, forMainFrameOnly: true
+            ))
+        }
+        if let saved = UserDefaults.standard.string(forKey: workspaceLayoutKey),
+           let literal = try? JSONEncoder().encode(saved) {
+            config.userContentController.addUserScript(WKUserScript(
+                source: "window.heritageWorkspaceLayout = " + String(decoding: literal, as: UTF8.self) + ";",
+                injectionTime: .atDocumentStart, forMainFrameOnly: true
+            ))
+        }
         let browser = WKWebView(frame: .zero, configuration: config)
         browser.navigationDelegate = self
         browser.uiDelegate = self
@@ -371,25 +419,45 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
         return (parts.port ?? 80) == port
     }
 
-    private func allowsForm(_ url: URL?) -> Bool {
-        guard let url, let parts = loopbackOrigin(url), let formPort else { return false }
-        return parts.port == formPort
+    private func activeForm(for browser: WKWebView?) -> ActiveForm? {
+        forms.values.first { $0.browser === browser }
+    }
+
+    private func allowsForm(_ url: URL?, in browser: WKWebView?) -> Bool {
+        guard let url, let form = activeForm(for: browser),
+              let parts = loopbackOrigin(url), let expected = loopbackOrigin(form.address) else { return false }
+        return parts.port == expected.port && parts.path == expected.path
+            && parts.query == nil && parts.fragment == nil
+    }
+
+    private func removeForm(_ address: URL, closeWindow: Bool = true) {
+        guard let form = forms.removeValue(forKey: address) else { return }
+        form.browser.configuration.userContentController.removeScriptMessageHandler(forName: "formClosed")
+        form.browser.stopLoading()
+        if closeWindow { form.window.close() }
     }
 
     private func closeForm() {
-        formBrowser?.configuration.userContentController.removeScriptMessageHandler(forName: "formClosed")
-        formBrowser?.stopLoading()
-        formWindow?.close()
-        formWindow = nil
-        formBrowser = nil
-        formPort = nil
+        for address in Array(forms.keys) {
+            removeForm(address)
+        }
+    }
+
+    private func notifyFormClosed(_ address: URL) {
+        guard let data = try? JSONEncoder().encode(address.absoluteString),
+              let encoded = String(data: data, encoding: .utf8) else { return }
+        webView?.evaluateJavaScript("window.projectFormClosed?.(\(encoded))")
     }
 
     private func showForm(_ url: URL) {
         guard let parts = loopbackOrigin(url), let port = parts.port, port != self.port,
-              parts.path == "/", parts.query == nil, parts.fragment == nil else { return }
-        closeForm()
-        formPort = port
+              parts.query == nil, parts.fragment == nil,
+              parts.path == "/" || parts.path.range(of: #"^/forms/[1-9][0-9]*/$"#,
+                                                    options: .regularExpression) != nil else { return }
+        if let form = forms[url] {
+            form.window.makeKeyAndOrderFront(nil)
+            return
+        }
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         config.userContentController.add(self, name: "formClosed")
@@ -400,10 +468,15 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
                               backing: .buffered, defer: false)
         window.title = "FoxPro Form"
         window.isReleasedWhenClosed = false
+        window.delegate = self
         window.contentView = browser
-        formBrowser = browser
-        formWindow = window
+        forms[url] = ActiveForm(address: url, window: window, browser: browser)
         window.center()
+        if forms.count > 1 {
+            let offset = CGFloat(forms.count - 1) * 22
+            window.setFrameOrigin(NSPoint(x: window.frame.origin.x + offset,
+                                          y: window.frame.origin.y - offset))
+        }
         window.makeKeyAndOrderFront(nil)
         browser.load(URLRequest(url: url))
     }
@@ -412,15 +485,14 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         let allowed = (webView === self.webView && allows(action.request.url)
             && (action.targetFrame != nil || action.sourceFrame.isMainFrame))
-            || (webView === formBrowser && action.targetFrame?.isMainFrame == true
-                && allowsForm(action.request.url))
+            || (action.targetFrame?.isMainFrame == true && allowsForm(action.request.url, in: webView))
         decisionHandler(allowed ? .allow : .cancel)
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
                  decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
         let allowed = (webView === self.webView && allows(response.response.url))
-            || (webView === formBrowser && allowsForm(response.response.url))
+            || allowsForm(response.response.url, in: webView)
         decisionHandler(allowed ? .allow : .cancel)
     }
 
@@ -452,13 +524,14 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
                                didReceive message: WKScriptMessage) {
         let origin = message.frameInfo.securityOrigin
         if message.name == "formClosed" {
-            guard message.webView === formBrowser, message.frameInfo.isMainFrame,
-                  allowsForm(message.frameInfo.request.url), origin.protocol == "http",
-                  origin.host == "127.0.0.1", origin.port == formPort,
+            guard let form = activeForm(for: message.webView), message.frameInfo.isMainFrame,
+                  allowsForm(message.frameInfo.request.url, in: message.webView),
+                  origin.protocol == "http", origin.host == "127.0.0.1",
+                  origin.port == loopbackOrigin(form.address)?.port,
                   message.body as? String == "closed" else { return }
-            closeForm()
-            window.makeKeyAndOrderFront(nil)
-            webView?.evaluateJavaScript("window.projectFormClosed?.()")
+            removeForm(form.address)
+            notifyFormClosed(form.address)
+            if forms.isEmpty { window.makeKeyAndOrderFront(nil) }
             return
         }
         guard let webView, message.webView === webView,
@@ -467,11 +540,19 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
               (origin.port == 0 ? 80 : origin.port) == port else { return }
         if message.name == "openProject" {
             openProject()
+        } else if message.name == "chooseProjectFolder", let name = message.body as? String,
+                  name.utf8.count <= 480 {
+            openProject(newProjectName: name)
         } else if message.name == "openForm", let address = message.body as? String,
                   let url = URL(string: address) {
             showForm(url)
         } else if message.name == "projectState", let state = message.body as? [String: Bool] {
             designerDirty = state["dirty"] == true
+        } else if message.name == "workspaceLayout", let payload = message.body as? String,
+                  payload.utf8.count <= 8192,
+                  let layout = (try? JSONSerialization.jsonObject(with: Data(payload.utf8))) as? [String: Any],
+                  layout["version"] as? Int == 1 {
+            UserDefaults.standard.set(payload, forKey: workspaceLayoutKey)
         } else if message.name == "editCommand", let action = message.body as? String {
             let selectors = [
                 "undo": "undo:", "redo": "redo:", "cut": "cut:", "copy": "copy:",

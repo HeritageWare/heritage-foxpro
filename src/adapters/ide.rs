@@ -1,5 +1,6 @@
 //! Project workspace and loopback transport for the desktop shell.
 
+use std::cell::RefCell;
 use std::error::Error;
 use std::ffi::OsString;
 use std::fmt::Write as _;
@@ -7,8 +8,9 @@ use std::fs;
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
@@ -20,55 +22,59 @@ use tiny_http::{Header, Method, Request, Response, Server};
 
 use super::{dbf_output, form_output, form_web};
 use crate::application::{
+    build_plan::{self, BuildIssue, MemberState},
     designer::Designer,
     forms::{self as form_app, FormSource},
     paths::{
         MAX_DBF_BYTES, has_extension, project_relative, read_input, resolve, scoped_path, sidecar,
     },
     program::{self, MAX_PRG_BYTES},
+    projects,
     query::{self, QuerySource},
 };
 
 const MAX_PROJECT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_PROJECTS: usize = 512;
 const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 
 pub struct Args {
     root: Option<PathBuf>,
     open: Option<PathBuf>,
+    port: u16,
 }
 
 impl Args {
     pub fn parse(options: &[OsString]) -> Option<Self> {
-        if options.is_empty() {
-            return Some(Self {
-                root: None,
-                open: None,
-            });
-        }
         let (pairs, remainder) = options.as_chunks::<2>();
         if !remainder.is_empty() {
             return None;
         }
         let mut root = None;
         let mut open = None;
+        let mut port = None;
         for [option, value] in pairs {
             match option.to_str()? {
                 "--root" if root.is_none() => root = Some(PathBuf::from(value)),
                 "--open" if open.is_none() => open = Some(PathBuf::from(value)),
+                "--port" if port.is_none() => port = Some(value.to_str()?.parse().ok()?),
                 _ => return None,
             }
         }
+        if open.is_some() && root.is_none() {
+            return None;
+        }
         Some(Self {
-            root: Some(root?),
+            root,
             open,
+            port: port.unwrap_or(0),
         })
     }
 }
 
 pub fn serve(args: Args, output: &mut impl Write) -> Result<(), Box<dyn Error>> {
+    let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, args.port);
     let mut workspace = Workspace::open(args)?;
-    let server =
-        Server::http(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).map_err(io::Error::other)?;
+    let server = Server::http(address).map_err(io::Error::other)?;
     let authority = server
         .server_addr()
         .to_ip()
@@ -90,6 +96,7 @@ pub fn serve(args: Args, output: &mut impl Write) -> Result<(), Box<dyn Error>> 
 
 struct Workspace {
     root: PathBuf,
+    creation_enabled: bool,
     projects: Vec<PathBuf>,
     selected: Option<usize>,
     loaded: Option<(usize, LoadedProject)>,
@@ -149,6 +156,7 @@ impl Workspace {
             .or_else(|| (projects.len() == 1).then_some(0));
         Ok(Self {
             root,
+            creation_enabled: browse,
             projects,
             selected,
             loaded: None,
@@ -169,6 +177,12 @@ impl Workspace {
             (&Method::Get, "/designer.js") => {
                 return Reply::new("text/javascript", include_str!("../../ui/web/designer.js"));
             }
+            (&Method::Get, "/workspace-windows.js") => {
+                return Reply::new(
+                    "text/javascript",
+                    include_str!("../../ui/web/workspace-windows.js"),
+                );
+            }
             (&Method::Get, "/menus.js") => {
                 return Reply::new("text/javascript", include_str!("../../ui/web/menus.js"));
             }
@@ -176,6 +190,30 @@ impl Workspace {
                 return Reply::new(
                     "application/json",
                     include_str!("../../ui/web/menu-catalog.json"),
+                );
+            }
+            (&Method::Get, "/coverage.js") => {
+                return Reply::new("text/javascript", include_str!("../../ui/web/coverage.js"));
+            }
+            (&Method::Get, "/vfp-help.json") => {
+                return Reply::new(
+                    "application/json",
+                    include_str!("../../coverage/vfp-help.json"),
+                );
+            }
+            (&Method::Get, "/implementation-coverage.json") => {
+                return Reply::new(
+                    "application/json",
+                    include_str!("../../coverage/implementation.json"),
+                );
+            }
+            (&Method::Get, "/vfp-errors.json") => {
+                return Reply::new("application/json", describe_error_catalog());
+            }
+            (&Method::Get, "/coverage-cases.json") => {
+                return Reply::new(
+                    "application/json",
+                    include_str!("../../coverage/cases.json"),
                 );
             }
             (&Method::Get, "/ide.css") => {
@@ -204,12 +242,44 @@ impl Workspace {
                 };
                 self.inspect_asset(route, ids)
             }
+            (&Method::Get, "/api/project/build-plan") => {
+                let Some((id, None)) = request_ids(query, false) else {
+                    return Reply::error(400, "Invalid project ID.");
+                };
+                self.describe_build_plan(id)
+            }
             (&Method::Post, "/api/designer/open") => match run_ids(request, origin) {
                 Ok((project, asset)) => self.open_designer(project, asset),
                 Err(reply) => return reply,
             },
             (&Method::Post, "/api/designer/save") => match action_body(request, origin, 65536) {
                 Ok(body) => self.save_designer(&body),
+                Err(reply) => return reply,
+            },
+            (&Method::Get, "/api/run/status") => {
+                let body = self.session.as_ref().map_or_else(
+                    || r#"{"kind":"idle"}"#.to_owned(),
+                    |session| {
+                        session
+                            .update
+                            .lock()
+                            .unwrap()
+                            .clone()
+                            .unwrap_or_else(|| r#"{"kind":"active"}"#.to_owned())
+                    },
+                );
+                return Reply::new("application/json", body);
+            }
+            (&Method::Post, "/api/run/clear-events") => match action_body(request, origin, 1) {
+                Ok(body) if body == "1" => {
+                    if let Some(session) = &self.session
+                        && session.waiting.load(Ordering::Acquire)
+                    {
+                        session.clear.store(true, Ordering::Release);
+                    }
+                    return Reply::new("application/json", "{}");
+                }
+                Ok(_) => return Reply::error(400, "Invalid clear events action."),
                 Err(reply) => return reply,
             },
             (&Method::Post, "/api/form/close") => match action_body(request, origin, 1) {
@@ -229,6 +299,14 @@ impl Workspace {
                     Ok(id) => self.run_main(id),
                     Err(_) => return Reply::error(400, "Invalid project ID."),
                 },
+                Err(reply) => return reply,
+            },
+            (&Method::Post, "/api/project/create") => match action_body(request, origin, 256) {
+                Ok(name) => self.create_project(&name),
+                Err(reply) => return reply,
+            },
+            (&Method::Post, "/api/project/edit") => match action_body(request, origin, 2048) {
+                Ok(body) => self.edit_project(&body),
                 Err(reply) => return reply,
             },
             (&Method::Post, "/api/run") => match run_ids(request, origin) {
@@ -306,19 +384,18 @@ impl Workspace {
         }
         self.command_count += 1;
         let mut output = BoundedOutput::default();
-        let diagnostic = self
-            .command
-            .execute(source, &mut output)
-            .err()
-            .map(|error| error.to_string());
-        let text = output.string()?;
-        let diagnostic = diagnostic
-            .as_deref()
-            .map_or_else(|| "null".to_owned(), json);
-        Ok(Reply::new(
-            "application/json",
-            format!(r#"{{"output":{},"error":{diagnostic}}}"#, json(&text)),
-        ))
+        let diagnostic = self.command.execute(source, &mut output).err();
+        let text = json(&output.string()?);
+        let body = if let Some(error) = diagnostic {
+            format!(
+                r#"{{"output":{text},"error":{},"diagnostic":{}}}"#,
+                json(&error.to_string()),
+                describe_diagnostic(&error)
+            )
+        } else {
+            format!(r#"{{"output":{text},"error":null}}"#)
+        };
+        Ok(Reply::new("application/json", body))
     }
 
     fn catalog(&self) -> String {
@@ -343,8 +420,149 @@ impl Workspace {
         let selected = self
             .selected
             .map_or_else(|| "null".into(), |id| id.to_string());
-        write!(response, r#"],"selected":{selected}}}"#).unwrap();
+        write!(
+            response,
+            r#"],"selected":{selected},"canCreate":{}}}"#,
+            self.creation_enabled
+        )
+        .unwrap();
         response
+    }
+
+    fn create_project(&mut self, name: &str) -> Result<Reply, Box<dyn Error>> {
+        if !self.creation_enabled {
+            return Err("Open a project directory before creating a project.".into());
+        }
+        if self.projects.len() >= MAX_PROJECTS {
+            return Err("The workspace project limit has been reached.".into());
+        }
+        let root = scoped_path(&self.root, Some(&self.root))?;
+        let path = projects::create(&root, name)?;
+        self.selected = Some(self.projects.len());
+        self.projects.push(path);
+        Ok(Reply::new("application/json", self.catalog()))
+    }
+
+    fn read_project(&self, id: usize) -> Result<project::Project, Box<dyn Error>> {
+        let path = self.projects.get(id).ok_or("Unknown project ID.")?;
+        let memo = sidecar(&self.root, path, "pjt").ok_or("Missing project memo file (.pjt).")?;
+        let table = read_input(&scoped_path(path, Some(&self.root))?, MAX_PROJECT_BYTES)?;
+        let memo = read_input(&memo, MAX_PROJECT_BYTES)?;
+        Ok(project::parse(&table, &memo)?)
+    }
+
+    fn edit_project(&mut self, body: &str) -> Result<Reply, Box<dyn Error>> {
+        let mut parts = body.splitn(4, '\n');
+        let id = parts
+            .next()
+            .ok_or("Missing project ID.")?
+            .parse::<usize>()?;
+        let action = parts.next().ok_or("Missing project action.")?;
+        let argument = parts.next().ok_or("Missing project member.")?;
+        let path = self.projects.get(id).ok_or("Unknown project ID.")?;
+        let (edit, expected) = if action == "add" {
+            if parts.next().is_some() {
+                return Err("Expected a single relative file path.".into());
+            }
+            let kind = match Path::new(argument)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+            {
+                Some("prg") => b'P',
+                Some("scx") => b'K',
+                Some("qpr") => b'Q',
+                Some("vcx") => b'V',
+                Some("dbf") => b'D',
+                Some("dbc") => b'd',
+                Some("mnx") => b'M',
+                Some("frx") => b'R',
+                Some("lbx") => b'B',
+                Some("txt") => b'T',
+                _ => return Err("Unsupported project member type.".into()),
+            };
+            (
+                project::Edit::Add {
+                    name: argument,
+                    kind,
+                },
+                None,
+            )
+        } else {
+            let index = argument.parse::<usize>()?;
+            let expected_name = parts.next().ok_or("Missing project member name.")?;
+            let snapshot = self.read_project(id)?;
+            let expected = snapshot
+                .entries
+                .into_iter()
+                .nth(index)
+                .ok_or("Project member changed. Reopen the project.")?;
+            if expected.name != expected_name {
+                return Err("Project member changed. Reopen the project.".into());
+            }
+            let edit = match action {
+                "remove" => project::Edit::Remove(index),
+                "main" => project::Edit::SetMain(index),
+                "exclude" | "include" => project::Edit::SetExcluded {
+                    index,
+                    excluded: action == "exclude",
+                },
+                _ => return Err("Unknown project action.".into()),
+            };
+            (edit, Some(expected))
+        };
+        projects::edit(&self.root, path, edit, expected.as_ref())?;
+        self.loaded = None;
+        Ok(Reply::new("application/json", "{}"))
+    }
+
+    fn describe_build_plan(&self, id: usize) -> Result<Reply, Box<dyn Error>> {
+        let project = self.read_project(id)?;
+        let path = self
+            .projects
+            .get(id)
+            .and_then(|path| path.parent())
+            .ok_or("Missing project folder.")?;
+        let plan = build_plan::plan(&project, &self.root, path);
+        let mut response = String::from(r#"{"members":["#);
+        for member in plan.members {
+            if member.index > 0 {
+                response.push(',');
+            }
+            let state = match member.state {
+                MemberState::Included => "Included",
+                MemberState::Excluded => "Excluded",
+                MemberState::Missing => "Missing",
+            };
+            write!(
+                response,
+                r#"{{"name":{},"state":{},"main":{}}}"#,
+                json(&member.entry.name),
+                json(state),
+                plan.main == Some(member.index)
+            )
+            .unwrap();
+        }
+        response.push_str(r#"],"issues":["#);
+        for (index, issue) in plan.issues.iter().enumerate() {
+            if index > 0 {
+                response.push(',');
+            }
+            let diagnostic = match issue {
+                BuildIssue::MissingMember(id) => {
+                    format!("Missing member: {}", project.entries[*id].name)
+                }
+                BuildIssue::NoMain => "No Main program or form is set.".to_owned(),
+                BuildIssue::MultipleMain => "More than one member is marked Main.".to_owned(),
+                BuildIssue::InvalidMain(id) => {
+                    format!("Invalid Main: {}", project.entries[*id].name)
+                }
+            };
+            response.push_str(&json(&diagnostic));
+        }
+        response.push_str("]}");
+        Ok(Reply::new("application/json", response))
     }
 
     fn load(&mut self, id: usize) -> Result<(), Box<dyn Error>> {
@@ -355,11 +573,8 @@ impl Workspace {
         {
             return Ok(());
         }
+        let project = self.read_project(id)?;
         let path = self.projects.get(id).ok_or("Unknown project ID.")?;
-        let memo = sidecar(&self.root, path, "pjt").ok_or("Missing project memo file (.pjt).")?;
-        let table = read_input(&scoped_path(path, Some(&self.root))?, MAX_PROJECT_BYTES)?;
-        let memo = read_input(&memo, MAX_PROJECT_BYTES)?;
-        let project = project::parse(&table, &memo)?;
         let directory = path.parent().ok_or("Missing project folder.")?.to_owned();
         let members = project
             .entries
@@ -472,36 +687,87 @@ impl Workspace {
         self.load(id)?;
         let loaded = &self.loaded.as_ref().ok_or("No open project.")?.1;
         let path = loaded.member(asset)?.path(&self.root)?;
-        let mut output = BoundedOutput::default();
-        let form = if has_extension(&path, "scx") {
-            Some(path)
+        let target = if has_extension(&path, "scx") {
+            FormRun::Direct(loaded.form_source(&self.root, &path, true)?)
         } else if has_extension(&path, "prg") {
-            program::run(&self.root, &loaded.directory, path, &mut output)?
+            FormRun::Project {
+                root: self.root.clone(),
+                directory: loaded.directory.clone(),
+                members: loaded
+                    .members
+                    .iter()
+                    .filter_map(|member| member.file.clone())
+                    .collect(),
+                path,
+            }
         } else if has_extension(&path, "qpr") {
+            let mut output = BoundedOutput::default();
             let result = query::execute(loaded.query_source(path), Some(&self.root))?;
             super::sql_output::tsv(&result, &mut output)?;
-            None
+            return Ok(Reply::new(
+                "application/json",
+                finished_run(&output.string()?, None),
+            ));
         } else {
             return Err("No runtime entry point for this member type.".into());
         };
-        let text = output.string()?;
-        let (kind, result, program_output) = if let Some(path) = form {
-            let args = loaded.form_source(&self.root, &path, true)?;
-            let (session, address) = FormSession::start(args)?;
+        let (session, report) = FormSession::start(target)?;
+        if report.has_forms {
             self.session = Some(session);
-            ("url", address, text)
-        } else {
-            ("text", text, String::new())
-        };
-        Ok(Reply::new(
-            "application/json",
-            format!(
-                r#"{{"kind":"{kind}","output":{},"programOutput":{}}}"#,
-                json(&result),
-                json(&program_output)
-            ),
-        ))
+        }
+        if report.failed_to_start {
+            return Ok(Reply::error(422, report.body));
+        }
+        Ok(Reply::new("application/json", report.body))
     }
+}
+
+fn describe_diagnostic(error: &prg::Error) -> String {
+    let reference = error.code().and_then(prg::error_reference);
+    let kind = match error.kind() {
+        prg::ErrorKind::VisualFoxPro(_) => "vfp",
+        prg::ErrorKind::Host => "host",
+        _ => "heritage",
+    };
+    format!(
+        r#"{{"line":{},"message":{},"program":{},"code":{},"reference":{},"kind":"{kind}"}}"#,
+        error.line(),
+        json(error.message()),
+        error.program().map_or_else(|| "null".into(), json),
+        error
+            .code()
+            .map_or_else(|| "null".into(), |code| code.to_string()),
+        reference.map_or_else(
+            || "null".into(),
+            |entry| format!(
+                r#"{{"title":{},"url":{}}}"#,
+                json(entry.title),
+                json(&entry.url())
+            )
+        )
+    )
+}
+
+fn describe_error_catalog() -> String {
+    let mut out = format!(r#"{{"source":{},"errors":["#, json(prg::ERROR_INDEX_URL));
+    for (index, entry) in prg::error_catalog().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        write!(
+            out,
+            r#"{{"code":{},"title":{},"url":{},"condition":{}}}"#,
+            entry.code,
+            json(entry.title),
+            json(&entry.url()),
+            entry
+                .runtime_condition()
+                .map_or_else(|| "null".into(), json),
+        )
+        .expect("writing to String");
+    }
+    out.push_str("]}");
+    out
 }
 
 fn describe_designer(designer: &Designer) -> Result<String, Box<dyn Error>> {
@@ -673,7 +939,7 @@ fn discover(root: &Path) -> io::Result<Vec<PathBuf>> {
         for entry in fs::read_dir(folder)? {
             let entry = entry?;
             scanned += 1;
-            if scanned > 50_000 || paths.len() >= 512 {
+            if scanned > 50_000 || paths.len() >= MAX_PROJECTS {
                 return Err(io::Error::other(
                     "Project discovery limit exceeded. Choose a smaller folder.",
                 ));
@@ -693,65 +959,278 @@ fn discover(root: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
+enum FormRun {
+    Direct(FormSource),
+    Project {
+        root: PathBuf,
+        directory: PathBuf,
+        members: Vec<PathBuf>,
+        path: PathBuf,
+    },
+}
+
+struct RunReport {
+    has_forms: bool,
+    failed_to_start: bool,
+    body: String,
+}
+
 struct FormSession {
     stop: Arc<AtomicBool>,
+    clear: Arc<AtomicBool>,
+    waiting: Arc<AtomicBool>,
+    update: Arc<Mutex<Option<String>>>,
     thread: Option<JoinHandle<()>>,
 }
 
+#[derive(Clone, Default)]
+struct RunOutput(Arc<Mutex<BoundedOutput>>);
+
+impl RunOutput {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap().0).into_owned()
+    }
+}
+
+impl Write for RunOutput {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+type RunSender = Arc<Mutex<Option<mpsc::SyncSender<RunReport>>>>;
+
+#[derive(Clone)]
+struct RunPublisher {
+    sender: RunSender,
+    waiting: Arc<AtomicBool>,
+    update: Arc<Mutex<Option<String>>>,
+    revision: Rc<std::cell::Cell<u64>>,
+    output: RunOutput,
+}
+
+impl RunPublisher {
+    fn forms_ready(&self, urls: Vec<String>, waiting: bool) -> io::Result<()> {
+        let revision = self.revision.get() + 1;
+        self.revision.set(revision);
+        self.waiting.store(waiting, Ordering::Release);
+        let first = urls.first().map_or("", String::as_str);
+        let forms = urls
+            .iter()
+            .map(|url| json(url))
+            .collect::<Vec<_>>()
+            .join(",");
+        let body = format!(
+            r#"{{"kind":"url","output":{},"programOutput":{},"forms":[{forms}],"waiting":{waiting},"revision":{revision}}}"#,
+            json(first),
+            json(&self.output.text()),
+        );
+        if let Some(sender) = self.sender.lock().unwrap().take() {
+            sender
+                .send(RunReport {
+                    has_forms: true,
+                    failed_to_start: false,
+                    body: body.clone(),
+                })
+                .map_err(io::Error::other)?;
+        }
+        *self.update.lock().unwrap() = Some(body);
+        Ok(())
+    }
+}
+
+fn finished_run(output: &str, error: Option<&(dyn Error + 'static)>) -> String {
+    match error {
+        Some(error) => {
+            if let Some(diagnostic) = error.downcast_ref::<prg::Error>() {
+                format!(
+                    r#"{{"kind":"error","output":{},"diagnostic":{}}}"#,
+                    json(output),
+                    describe_diagnostic(diagnostic)
+                )
+            } else {
+                format!(
+                    r#"{{"kind":"failure","output":{},"message":{}}}"#,
+                    json(output),
+                    json(&error.to_string())
+                )
+            }
+        }
+        None => format!(
+            r#"{{"kind":"text","output":{},"programOutput":""}}"#,
+            json(output)
+        ),
+    }
+}
+
+fn run_forms(
+    target: FormRun,
+    output: &mut RunOutput,
+    publisher: &RunPublisher,
+    stop: Arc<AtomicBool>,
+    clear: Arc<AtomicBool>,
+) -> Result<(), Box<dyn Error>> {
+    let control = form_web::LoopControl {
+        stop: Some(&stop),
+        clear: None,
+    };
+    match target {
+        FormRun::Direct(source) => form_web::FormGroup::new(0)?
+            .pump(
+                vec![source],
+                program::FormExecution::default(),
+                control,
+                &mut |_| Err("This form has no project loader.".into()),
+                &mut |urls| publisher.forms_ready(urls, false),
+            )
+            .map(drop),
+        FormRun::Project {
+            root,
+            directory,
+            members,
+            path,
+        } => {
+            let group = Rc::new(RefCell::new(None));
+            let pump_group: Rc<RefCell<Option<form_web::FormGroup>>> = Rc::clone(&group);
+            let pump_root = root.clone();
+            let pump_members = members.clone();
+            let pump_publisher = publisher.clone();
+            let pump_stop = Arc::clone(&stop);
+            let pump_clear = Arc::clone(&clear);
+            let pump: program::PumpForms = Box::new(move |paths, execution| {
+                let mut group = pump_group.borrow_mut();
+                let result = (|| {
+                    if group.is_none() {
+                        *group = Some(form_web::FormGroup::new(0)?);
+                    }
+                    let forms = group.as_mut().expect("initialized form group");
+                    let sources = project_form_sources(&pump_root, &pump_members, paths)?;
+                    let control = form_web::LoopControl {
+                        stop: Some(&pump_stop),
+                        clear: Some(&pump_clear),
+                    };
+                    let state = forms.pump(
+                        sources,
+                        execution,
+                        control,
+                        &mut |path| project_form_source(&pump_root, &pump_members, &path),
+                        &mut |urls| pump_publisher.forms_ready(urls, true),
+                    )?;
+                    pump_publisher.forms_ready(forms.urls(), false)?;
+                    Ok(state)
+                })();
+                result.map_err(|error: Box<dyn Error>| error.to_string())
+            });
+            let Some(forms) =
+                program::run_with_events(&root, &directory, path, output, Some((pump, clear)))?
+            else {
+                return Ok(());
+            };
+            let sources = project_form_sources(&root, &members, forms.paths)?;
+            let mut group = match group.borrow_mut().take() {
+                Some(group) => group,
+                None => form_web::FormGroup::new(0)?,
+            };
+            group
+                .pump(
+                    sources,
+                    forms.execution,
+                    control,
+                    &mut |path| project_form_source(&root, &members, &path),
+                    &mut |urls| publisher.forms_ready(urls, false),
+                )
+                .map(drop)
+        }
+    }
+}
+
+fn project_form_source(
+    root: &Path,
+    members: &[PathBuf],
+    path: &Path,
+) -> Result<FormSource, Box<dyn Error>> {
+    let members: Vec<_> = members.iter().map(PathBuf::as_path).collect();
+    form_app::project_source(root, path, true, &members)
+}
+
+fn project_form_sources(
+    root: &Path,
+    members: &[PathBuf],
+    paths: Vec<PathBuf>,
+) -> Result<Vec<FormSource>, Box<dyn Error>> {
+    let members: Vec<_> = members.iter().map(PathBuf::as_path).collect();
+    paths
+        .into_iter()
+        .map(|path| form_app::project_source(root, &path, true, &members))
+        .collect()
+}
+
 impl FormSession {
-    fn start(args: FormSource) -> Result<(Self, String), Box<dyn Error>> {
+    fn start(target: FormRun) -> Result<(Self, RunReport), Box<dyn Error>> {
         let stop = Arc::new(AtomicBool::new(false));
+        let clear = Arc::new(AtomicBool::new(false));
+        let update = Arc::new(Mutex::new(None));
+        let waiting = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
+        let thread_clear = Arc::clone(&clear);
+        let thread_waiting = Arc::clone(&waiting);
+        let thread_update = Arc::clone(&update);
         let (sender, receiver) = mpsc::sync_channel(1);
         let thread = thread::Builder::new()
-            .name("foxpro-form".into())
+            .name("foxpro-project".into())
             .spawn(move || {
-                let mut output = SessionAddress {
-                    bytes: Vec::new(),
-                    sender: Some(sender),
+                let sender = Arc::new(Mutex::new(Some(sender)));
+                let mut output = RunOutput::default();
+                let publisher = RunPublisher {
+                    sender: Arc::clone(&sender),
+                    update: Arc::clone(&thread_update),
+                    waiting: Arc::clone(&thread_waiting),
+                    revision: Rc::default(),
+                    output: output.clone(),
                 };
-                let result = form_web::serve_form(args, 0, &mut output, Some(&thread_stop));
-                if let (Err(error), Some(sender)) = (result, output.sender.take()) {
-                    let _ = sender.send(Err(error.to_string()));
+                let result = run_forms(target, &mut output, &publisher, thread_stop, thread_clear);
+                thread_waiting.store(false, Ordering::Release);
+                let startup = sender.lock().unwrap().take();
+                let body = finished_run(
+                    &output.text(),
+                    result.as_ref().err().map(|error| error.as_ref()),
+                );
+                if let Some(sender) = startup {
+                    let failure = result
+                        .as_ref()
+                        .err()
+                        .filter(|error| !error.is::<prg::Error>());
+                    let _ = sender.send(RunReport {
+                        has_forms: false,
+                        failed_to_start: failure.is_some(),
+                        body: failure.map_or(body, |error| error.to_string()),
+                    });
+                } else {
+                    *thread_update.lock().unwrap() = Some(body);
                 }
             })?;
         let session = Self {
             stop,
+            clear,
+            waiting,
+            update,
             thread: Some(thread),
         };
-        let address = receiver.recv_timeout(Duration::from_secs(10))??;
-        Ok((session, address))
+        let report = receiver.recv_timeout(Duration::from_secs(10))?;
+        Ok((session, report))
     }
 }
 
 impl Drop for FormSession {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         if let Some(thread) = self.thread.take().filter(|thread| thread.is_finished()) {
             let _ = thread.join();
         }
-    }
-}
-
-struct SessionAddress {
-    bytes: Vec<u8>,
-    sender: Option<mpsc::SyncSender<Result<String, String>>>,
-}
-
-impl Write for SessionAddress {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.bytes.write(bytes)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        if let Some(sender) = self.sender.take() {
-            let address =
-                String::from_utf8(std::mem::take(&mut self.bytes)).map_err(io::Error::other)?;
-            sender
-                .send(Ok(address.trim_end().to_owned()))
-                .map_err(io::Error::other)?;
-        }
-        Ok(())
     }
 }
 

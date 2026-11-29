@@ -1,14 +1,14 @@
 //! Editor snapshots and publication of original SCX/SCT pairs.
 
 use std::error::Error;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use heritage_foxpro::forms::{self, PropertyEdits};
 
 use super::paths::{read_input, scoped_path, sidecar};
+
+use super::publication::{StagedFile, lock_for_write};
 
 const MAX_FILE: usize = 32 * 1024 * 1024;
 const SAVE_LOCK: &str = ".heritage-foxpro-designer.lock";
@@ -66,7 +66,7 @@ impl Designer {
         }
 
         let directory = self.path.parent().ok_or("Missing form folder.")?;
-        let _lock = lock_for_save(directory)
+        let _lock = lock_for_write(directory, SAVE_LOCK)
             .map_err(|error| format!("Could not lock the form before saving: {error}"))?;
         if read_input(&self.path, MAX_FILE)? != self.scx
             || read_input(&self.memo, MAX_FILE)? != self.sct
@@ -74,8 +74,16 @@ impl Designer {
             return Err("The form changed on disk. Close the designer and reopen the form.".into());
         }
         if scx != self.scx {
-            let staged_table = StagedFile::write(&self.path, &scx)?;
-            let staged_memo = StagedFile::write(&self.memo, &sct)?;
+            let staged_table = StagedFile::write(
+                directory,
+                &scx,
+                Some(fs::metadata(&self.path)?.permissions()),
+            )?;
+            let staged_memo = StagedFile::write(
+                directory,
+                &sct,
+                Some(fs::metadata(&self.memo)?.permissions()),
+            )?;
             // Existing SCX pointers remain valid if this sequence stops after the SCT rename.
             fs::rename(&staged_memo.0, &self.memo)?;
             // Keep the opened snapshot valid even if SCX publication fails and is retried.
@@ -89,27 +97,6 @@ impl Designer {
         }
         Ok(())
     }
-}
-
-fn lock_for_save(directory: &Path) -> io::Result<fs::File> {
-    // The lock stays at a stable path while the SCX and SCT files are replaced.
-    let path = directory.join(SAVE_LOCK);
-    match path.symlink_metadata() {
-        Ok(metadata) if !metadata.is_file() => {
-            return Err(io::Error::other("Expected a regular designer lock file."));
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)?;
-    lock.try_lock()?;
-    Ok(lock)
 }
 
 fn editable_objects(scx: &[u8], sct: &[u8]) -> Result<Vec<(usize, forms::Object)>, Box<dyn Error>> {
@@ -134,35 +121,4 @@ fn editable_objects(scx: &[u8], sct: &[u8]) -> Result<Vec<(usize, forms::Object)
     }
     objects.insert(0, form);
     Ok(objects)
-}
-
-struct StagedFile(PathBuf);
-
-impl StagedFile {
-    fn write(destination: &Path, bytes: &[u8]) -> io::Result<Self> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let parent = destination
-            .parent()
-            .ok_or_else(|| io::Error::other("Missing form folder."))?;
-        let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = parent.join(format!(
-            ".heritage-form-{}-{sequence}.tmp",
-            std::process::id()
-        ));
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)?;
-        let staged = Self(path);
-        file.write_all(bytes)?;
-        file.set_permissions(fs::metadata(destination)?.permissions())?;
-        file.sync_all()?;
-        Ok(staged)
-    }
-}
-
-impl Drop for StagedFile {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
 }

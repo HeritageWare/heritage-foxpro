@@ -257,6 +257,24 @@ fn bound_form_fixture() -> (Fixture, PathBuf, Vec<u8>) {
             "Top = 48\r\nWidth = 100\r\nHeight = 20\r\nControlSource = \"items.name\"",
             "",
         ],
+        [
+            "commandbutton",
+            "",
+            "commandbutton",
+            "Trap",
+            "Demo",
+            "Top = 78\nWidth = 100\nHeight = 20\nCaption = 'Trap'",
+            "PROCEDURE Click\nTRY\nERROR 12\nCATCH TO issue\nIF issue.ErrorNo = 12\nTHIS.Caption = 'Caught locally'\nENDIF\nENDTRY\nENDPROC\nPROCEDURE Error\nTHIS.Caption = 'Unexpected handler'\nENDPROC",
+        ],
+        [
+            "commandbutton",
+            "",
+            "commandbutton",
+            "Broken",
+            "Demo",
+            "Left = 104\nTop = 78\nWidth = 90\nHeight = 20\nCaption = 'Broken'",
+            "PROCEDURE Click\nERROR 12\nENDPROC\nPROCEDURE Error\nTHISFORM.Caption = 'Uncommitted caption'\nERROR 9\nENDPROC",
+        ],
     ]);
     let form = Fixture::new("demo.scx", &table);
     let folder = form.0.parent().unwrap();
@@ -358,7 +376,113 @@ fn form_server_dispatches_same_origin_actions_and_preserves_state_on_error() {
     assert!(second.starts_with("HTTP/1.1 200"));
     assert!(second.contains("data-recno=\"2\""));
     assert!(second.contains("value=\"é  \""));
+    let caught = post(&origin, "click:Trap");
+    assert!(caught.starts_with("HTTP/1.1 200"), "{caught}");
+    assert!(caught.contains("Caught locally"));
+    assert!(!caught.contains("Unexpected handler"));
+    let broken = post(&origin, "click:Broken");
+    assert!(broken.starts_with("HTTP/1.1 422"), "{broken}");
+    assert!(broken.contains("Error failed while handling VFP error 12"));
+    let after = get();
+    assert!(after.contains("data-revision=\"3\""));
+    assert!(!after.contains("Uncommitted caption"));
     assert_eq!(fs::read(file).unwrap(), data);
+}
+
+#[test]
+fn form_error_dispatches_inherited_code_with_method_relative_arguments() {
+    let (table, memo) = object_pair_with_methods(&[
+        [
+            "form",
+            "",
+            "form",
+            "Window",
+            "",
+            "Caption = 'Original form'",
+            "",
+        ],
+        [
+            "action",
+            "classes.vcx",
+            "commandbutton",
+            "Run",
+            "Window",
+            "Caption = 'Original button'\nWidth = 120\nHeight = 26",
+            "PROCEDURE Click\n* Keep the physical line\nON ERROR DO missing.prg\nERROR 12\nENDPROC",
+        ],
+    ]);
+    let (library, class_memo) = object_pair_with_methods(&[[
+        "commandbutton",
+        "",
+        "commandbutton",
+        "action",
+        "",
+        "",
+        "PROCEDURE Error\nLPARAMETERS code, methodName, methodLine\nIF code = 12 AND methodName == 'Click' AND methodLine = 3\nTHIS.Caption = 'Handled <error>'\nTHISFORM.Caption = 'Recovered'\nENDIF\nENDPROC",
+    ]]);
+    let form = Fixture::new("window.scx", &table);
+    let root = form.0.parent().unwrap();
+    fs::write(root.join("window.sct"), &memo).unwrap();
+    let vcx = root.join("classes.vcx");
+    fs::write(&vcx, library).unwrap();
+    fs::write(root.join("classes.vct"), class_memo).unwrap();
+
+    let output = form.invoke(
+        &["form", "run"],
+        &["--library", vcx.to_str().unwrap(), "--click", "Run"],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let html = String::from_utf8(output.stdout).unwrap();
+    assert!(html.contains("Handled &lt;error&gt;"), "{html}");
+    assert!(html.contains("Recovered"));
+    assert!(!html.contains("Wrong handler"));
+    assert_eq!(fs::read(&form.0).unwrap(), table);
+    assert_eq!(fs::read(root.join("window.sct")).unwrap(), memo);
+}
+
+#[test]
+fn form_error_forwards_to_container_only_when_explicitly_requested() {
+    let (table, memo) = object_pair_with_methods(&[
+        [
+            "form",
+            "",
+            "form",
+            "Window",
+            "",
+            "Caption = 'Original form'",
+            "PROCEDURE Init\nERROR 12\nENDPROC\nPROCEDURE Error\nPARAMETERS code, methodName, methodLine\nIF code = 12 AND methodName == 'Init' AND methodLine = 1\nTHIS.Caption = 'Initialized'\nENDIF\nIF code = 52 AND methodName == 'Click' AND methodLine = 1\nTHISFORM.Caption = 'Forwarded'\nTHIS.Caption = 'Parent handled'\nENDIF\nENDPROC",
+        ],
+        [
+            "commandbutton",
+            "",
+            "commandbutton",
+            "Forward",
+            "Window",
+            "Width = 110\nHeight = 24",
+            "PROCEDURE Click\nGO TOP\nENDPROC\nPROCEDURE Error\nPARAMETERS number, description, lineNumber\nTHIS.Parent.Error(number, description, lineNumber)\nENDPROC",
+        ],
+        [
+            "commandbutton",
+            "",
+            "commandbutton",
+            "Unhandled",
+            "Window",
+            "Top = 40\nWidth = 110\nHeight = 24",
+            "PROCEDURE Click\nERROR 9\nENDPROC",
+        ],
+    ]);
+    let form = Fixture::new("window.scx", &table);
+    fs::write(form.0.with_extension("sct"), memo).unwrap();
+
+    let initial = form.invoke(&["form", "run"], &[]);
+    assert!(initial.status.success(), "{initial:?}");
+    assert!(String::from_utf8_lossy(&initial.stdout).contains("<title>Initialized</title>"));
+    let forwarded = form.invoke(&["form", "run"], &["--click", "Forward"]);
+    assert!(forwarded.status.success(), "{forwarded:?}");
+    assert!(String::from_utf8_lossy(&forwarded.stdout).contains("<title>Parent handled</title>"));
+    let unhandled = form.invoke(&["form", "run"], &["--click", "Unhandled"]);
+    assert_eq!(unhandled.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&unhandled.stderr).contains("Unhandled.Click"));
 }
 
 #[test]
@@ -477,12 +601,106 @@ fn ide_command_window_retains_session_state_and_rejects_cross_origin_commands() 
     assert!(submit(origin, "STORE 41 TO answer").contains(r#"{"output":"","error":null}"#));
     assert!(submit("http://example.invalid", "answer = 1").starts_with("HTTP/1.1 403"));
     assert!(submit(origin, "answer =").contains(r#""error":"line 1:"#));
+    let diagnostic = submit(origin, "? answer\n? 1 / 0");
+    assert!(diagnostic.contains(r#""output":"\r\n41\r\n""#));
+    assert!(
+        diagnostic.contains(r#""line":2,"message":"division by zero","program":null,"code":1307"#)
+    );
+    assert!(
+        diagnostic
+            .contains("https://www.vfphelp.com/vfp9/html/81e97770-aec2-45c7-aaa9-357587f4c514.htm")
+    );
+    assert!(submit(origin, "answer =").contains(r#""code":null,"reference":null"#));
     assert!(submit(origin, "? answer + 1").contains(r#"{"output":"\r\n42","error":null}"#));
+}
+
+#[test]
+fn prg_cli_preserves_nested_error_location_and_output() {
+    let entry = Fixture::new("entry.prg", b"? 'started'\nDO child.prg\n? 'unreachable'");
+    let directory = entry.0.parent().unwrap();
+    fs::write(directory.join("child.prg"), b"* comment\n? 1 / 0").unwrap();
+    // The CLI accepts a source path outside the data directory.
+    let runner = Fixture::new("outside.prg", b"DO entry.prg");
+    let result = runner.invoke(&["run"], &["--data-dir", directory.to_str().unwrap()]);
+    assert_eq!(result.status.code(), Some(1));
+    assert_eq!(result.stdout, b"\r\nstarted\r\n");
+    let diagnostic = String::from_utf8(result.stderr).unwrap();
+    assert!(
+        diagnostic.contains("child.prg: line 2: division by zero"),
+        "{diagnostic}"
+    );
+    assert!(diagnostic.contains("VFP error 1307"), "{diagnostic}");
+}
+
+#[test]
+fn prg_cli_catches_structured_error_from_project_member() {
+    let entry = Fixture::new(
+        "entry.prg",
+        b"TRY\nDO child.prg\nCATCH TO trapped\n? trapped.ErrorNo, trapped.UserValue, trapped.LineNo\nFINALLY\n? 'cleaned'\nENDTRY",
+    );
+    let directory = entry.0.parent().unwrap();
+    fs::write(directory.join("child.prg"), b"* child\nTHROW 'sample'").unwrap();
+    let result = entry.invoke(&["run"], &["--data-dir", directory.to_str().unwrap()]);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(result.stdout, b"\r\n2071 sample 2\r\ncleaned");
+}
+
+#[test]
+fn prg_external_calls_share_handler_state_and_resume_in_the_faulting_file() {
+    let entry = Fixture::new(
+        "entry.prg",
+        b"ON ERROR DO LogError WITH ERROR(), PROGRAM(), LINENO(), MESSAGE(1)\nDO child.prg\nDO install.prg\nERROR 'from entry'\nDO reset.prg\nERROR 'after reset'\nRETURN\nPROCEDURE LogError\nLPARAMETERS code, origin, physical, statement\n? code, origin, physical, statement\nENDPROC",
+    );
+    let directory = entry.0.parent().unwrap();
+    fs::write(
+        directory.join("child.prg"),
+        b"* first\nERROR 'from child'\n? 'continued in child'",
+    )
+    .unwrap();
+    fs::write(
+        directory.join("install.prg"),
+        b"ON ERROR DO installed\nRETURN\nPROCEDURE installed\n? 'installed in child', ERROR()\nENDPROC",
+    ).unwrap();
+    fs::write(directory.join("reset.prg"), b"ON ERROR").unwrap();
+    let result = entry.invoke(&["run"], &["--data-dir", directory.to_str().unwrap()]);
+    assert_eq!(result.status.code(), Some(1));
+    assert_eq!(
+        result.stdout,
+        b"\r\n1098 child.prg 2 ERROR 'from child'\r\ncontinued in child\r\ninstalled in child 1098"
+    );
+    assert!(String::from_utf8_lossy(&result.stderr).contains("entry.prg: line 6: after reset"));
+}
+
+#[test]
+fn prg_external_handler_retries_the_child_statement_and_try_keeps_priority() {
+    let entry = Fixture::new(
+        "entry.prg",
+        b"ON ERROR DO handle.prg WITH ERROR(), PROGRAM()\nTRY\nDO throws.prg\nCATCH TO problem\n? problem.ErrorNo\nENDTRY\nDO retry.prg\n? 'done'",
+    );
+    let directory = entry.0.parent().unwrap();
+    fs::write(directory.join("throws.prg"), b"ERROR 12").unwrap();
+    fs::write(
+        directory.join("retry.prg"),
+        b"counter = 0\nnumber = 1 / counter\n? number",
+    )
+    .unwrap();
+    fs::write(
+        directory.join("handle.prg"),
+        b"LPARAMETERS code, origin\n? code, origin\ncounter = 1\nRETRY",
+    )
+    .unwrap();
+    let result = entry.invoke(&["run"], &["--data-dir", directory.to_str().unwrap()]);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(result.stdout, b"\r\n12\r\n1307 retry.prg\r\n1\r\ndone");
 }
 
 const DESIGNER_LOCK: &str = ".heritage-foxpro-designer.lock";
 
 fn designer_project_fixture() -> Fixture {
+    designer_project_with_objects(&[["form", "", "form", "Demo", "", "Caption = \"Before\""]])
+}
+
+fn designer_project_with_objects(objects: &[[&str; 6]]) -> Fixture {
     let fields = [
         ("NAME", b'M', 4),
         ("HOMEDIR", b'M', 4),
@@ -519,7 +737,7 @@ fn designer_project_fixture() -> Fixture {
     let next_block = pjt.len() as u32;
     pjt[..4].copy_from_slice(&next_block.to_be_bytes());
 
-    let (scx, sct) = object_pair(&[["form", "", "form", "Demo", "", "Caption = \"Before\""]]);
+    let (scx, sct) = object_pair(objects);
     let form = Fixture::new("demo.scx", &scx);
     fs::write(form.0.with_extension("sct"), sct).unwrap();
     fs::write(form.0.with_extension("pjx"), pjx).unwrap();
@@ -562,11 +780,495 @@ fn designer_request(origin: &str, action: &str, body: &str) -> String {
     )
 }
 
+#[test]
+fn project_on_error_reaches_live_form_and_respects_handler_lifetimes() {
+    use heritage_foxpro::project::{Edit, edit, empty_project};
+
+    let (scx, sct) = object_pair_with_methods(&[
+        [
+            "form",
+            "",
+            "form",
+            "Window",
+            "",
+            "Caption = 'Before'",
+            "PROCEDURE Init\nERROR 12\nTHIS.Caption = 'Initialized'\nENDPROC",
+        ],
+        [
+            "commandbutton",
+            "",
+            "commandbutton",
+            "Fallback",
+            "Window",
+            "Width = 110\nHeight = 22",
+            "PROCEDURE Init\n? 'Member initialized'\nENDPROC\nPROCEDURE Click\n* Comment counts as the first method line.\nERROR 1307\nENDPROC",
+        ],
+        [
+            "commandbutton",
+            "",
+            "commandbutton",
+            "Object",
+            "Window",
+            "Top = 24\nWidth = 110\nHeight = 22",
+            "PROCEDURE Click\nERROR 12\nENDPROC\nPROCEDURE Error\nTHISFORM.Caption = 'Object handler'\nENDPROC",
+        ],
+        [
+            "commandbutton",
+            "",
+            "commandbutton",
+            "Structured",
+            "Window",
+            "Top = 48\nWidth = 110\nHeight = 22",
+            "PROCEDURE Click\nTRY\nERROR 9\nCATCH\n? 'Structured handler'\nENDTRY\nENDPROC",
+        ],
+        [
+            "commandbutton",
+            "",
+            "commandbutton",
+            "Broken",
+            "Window",
+            "Top = 72\nWidth = 110\nHeight = 22",
+            "PROCEDURE Click\nERROR 12\nENDPROC\nPROCEDURE Error\nERROR 9\nENDPROC",
+        ],
+        [
+            "commandbutton",
+            "",
+            "commandbutton",
+            "Replace",
+            "Window",
+            "Top = 96\nWidth = 110\nHeight = 22",
+            "PROCEDURE Click\nON ERROR ? 'Replacement <handler>', ERROR()\nENDPROC",
+        ],
+        [
+            "commandbutton",
+            "",
+            "commandbutton",
+            "Reset",
+            "Window",
+            "Top = 120\nWidth = 110\nHeight = 22",
+            "PROCEDURE Click\nON ERROR\nENDPROC",
+        ],
+        [
+            "commandbutton",
+            "",
+            "commandbutton",
+            "Retry",
+            "Window",
+            "Top = 144\nWidth = 110\nHeight = 22",
+            "PROCEDURE Click\nnumber = 1 / denominator\n? 'Retried', number\nENDPROC",
+        ],
+        [
+            "commandbutton",
+            "",
+            "commandbutton",
+            "Close",
+            "Window",
+            "Top = 168\nWidth = 110\nHeight = 22",
+            "PROCEDURE Click\nTHISFORM.Release\nENDPROC",
+        ],
+        [
+            "combobox",
+            "",
+            "combobox",
+            "Choice",
+            "Window",
+            "Top = 192\nWidth = 110\nHeight = 22",
+            "PROCEDURE Init\nTHIS.AddItem('First')\nENDPROC\nPROCEDURE InteractiveChange\nERROR 1307\nENDPROC",
+        ],
+    ]);
+    let fixture = Fixture::new("demo.scx", &scx);
+    let root = fixture.0.parent().unwrap();
+    fs::write(root.join("demo.sct"), sct).unwrap();
+    fs::write(
+        root.join("startup.prg"),
+        "logCount = 0\ndenominator = 0\nDO handlers/install.prg\nDO FORM demo.scx\nREAD EVENTS",
+    )
+    .unwrap();
+    fs::create_dir(root.join("handlers")).unwrap();
+    fs::write(
+        root.join("handlers/install.prg"),
+        "ON ERROR DO LogError WITH ERROR(), PROGRAM(), LINENO(), MESSAGE(1), logCount\nRETURN\nPROCEDURE LogError\nLPARAMETERS code, origin, physical, statement, count\nDO report.prg WITH code, origin, physical, statement, count\nENDPROC",
+    ).unwrap();
+    fs::write(
+        root.join("handlers/report.prg"),
+        "LPARAMETERS code, origin, physical, statement, count\ncount = count + 1\n? 'Global', count, code, origin, physical, statement\nIF statement == 'number = 1 / denominator'\ndenominator = 1\nRETRY\nENDIF\nTHISFORM.Caption = 'Global handler'",
+    ).unwrap();
+    let (pjx, pjt) = empty_project("demo.pjx", "").unwrap();
+    let (pjx, pjt) = edit(
+        &pjx,
+        &pjt,
+        Edit::Add {
+            name: "startup.prg",
+            kind: b'P',
+        },
+    )
+    .unwrap();
+    let (pjx, pjt) = edit(
+        &pjx,
+        &pjt,
+        Edit::Add {
+            name: "demo.scx",
+            kind: b'K',
+        },
+    )
+    .unwrap();
+    let (pjx, pjt) = edit(&pjx, &pjt, Edit::SetMain(0)).unwrap();
+    fs::write(root.join("demo.pjx"), pjx).unwrap();
+    fs::write(root.join("demo.pjt"), pjt).unwrap();
+    let (_server, ide_origin) = start_project_ide(root);
+
+    let launch = || {
+        let response = post_local(&ide_origin, "/api/project/run", "0");
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let url = response
+            .split_once(r#""output":""#)
+            .expect(&response)
+            .1
+            .split('"')
+            .next()
+            .unwrap();
+        url.trim_end_matches('/').to_owned()
+    };
+    let form_origin = launch();
+    let fetch = |origin: &str| {
+        let host = origin.strip_prefix("http://").unwrap();
+        http(
+            host,
+            &format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"),
+        )
+    };
+    let initial = fetch(&form_origin);
+    assert!(initial.contains("<title>Initialized</title>"), "{initial}");
+    assert!(initial.contains("Member initialized"));
+    assert!(initial.contains("Global 1 12 Init 1 ERROR 12"));
+    let action = |control: &str| post_local(&form_origin, "/event", &format!("click:{control}"));
+    let caught = action("Fallback");
+    assert!(caught.starts_with("HTTP/1.1 200"), "{caught}");
+    assert!(caught.contains("<title>Global handler</title>"));
+    assert!(caught.contains("Global 2 1307 Click 2 ERROR 1307"));
+    let object = action("Object");
+    assert!(object.contains("<title>Object handler</title>"));
+    assert!(!object.contains("Global "));
+    let structured = action("Structured");
+    assert!(structured.contains("Structured handler"));
+    assert!(!structured.contains("Global "));
+    let broken = action("Broken");
+    assert!(broken.starts_with("HTTP/1.1 422"));
+    assert!(broken.contains("Error failed while handling VFP error 12"));
+    assert!(action("Fallback").contains("Global 3 1307 Click 2 ERROR 1307"));
+    let retried = action("Retry");
+    assert!(retried.contains("Global 4 1307 Click 1 number = 1 / denominator"));
+    assert!(retried.contains("Retried 1"));
+    let changed = post_local(&form_origin, "/event", "select:Choice:1");
+    assert!(
+        changed.contains("Global 5 1307 InteractiveChange 1 ERROR 1307"),
+        "{changed}"
+    );
+    assert!(changed.contains("<option selected>First</option>"));
+    assert!(action("Replace").starts_with("HTTP/1.1 200"));
+    let replacement = action("Fallback");
+    assert!(replacement.contains("Replacement &lt;handler&gt; 1307"));
+    assert!(!replacement.contains("Global 6 1307"));
+    assert!(action("Reset").starts_with("HTTP/1.1 200"));
+    let unhandled = action("Fallback");
+    assert!(unhandled.starts_with("HTTP/1.1 422"));
+    assert!(unhandled.contains("VFP error 1307"));
+
+    assert!(post_local(&ide_origin, "/api/run", "0:1").starts_with("HTTP/1.1 422"));
+    assert!(post_local(&ide_origin, "/api/form/close", "1").starts_with("HTTP/1.1 200"));
+    let reopened = launch();
+    assert!(fetch(&reopened).contains("Global 1 12 Init 1 ERROR 12"));
+    let released = post_local(&reopened, "/event", "click:Close");
+    assert!(released.contains("data-form-closed"));
+    assert!(fetch(&launch()).contains("Global 1 12 Init 1 ERROR 12"));
+    assert_eq!(fs::read(&fixture.0).unwrap(), scx);
+}
+
+#[test]
+fn read_events_holds_the_prg_stack_and_shares_state_across_forms() {
+    use heritage_foxpro::project::{Edit, edit, empty_project};
+
+    let fixture = Fixture::new("startup.prg", b"counter = 0\n? 'Starting'\nDO FORM first.scx\nDO FORM second.scx\nDO wait.prg\n? 'Main resumed', counter\nREAD EVENTS\n? 'Second cycle resumed', counter");
+    let root = fixture.0.parent().unwrap();
+    fs::write(
+        root.join("wait.prg"),
+        b"LOCAL frameValue\nframeValue = 42\nREAD EVENTS\n? 'Worker resumed', frameValue",
+    )
+    .unwrap();
+    for (name, caption, increment, finish) in [
+        ("first", "First form", 1, "THISFORM.Release"),
+        ("second", "Second form", 10, "CLEAR EVENTS"),
+        ("third", "Third form", 100, "THISFORM.Release"),
+    ] {
+        let properties = format!("Caption = '{caption}'");
+        let click = format!(
+            "PROCEDURE Click\nREAD EVENTS\ncounter = counter + {increment}\n? counter\nTHISFORM.Caption = 'Changed {name}'\nENDPROC"
+        );
+        let close = format!("PROCEDURE Click\n{finish}\nENDPROC");
+        let opener = if name == "second" {
+            "PROCEDURE Click\nDO FORM third.scx\nENDPROC"
+        } else {
+            ""
+        };
+        let (table, memo) = object_pair_with_methods(&[
+            ["form", "", "form", "Window", "", &properties, ""],
+            [
+                "commandbutton",
+                "",
+                "commandbutton",
+                "Count",
+                "Window",
+                "Width = 110\nHeight = 22",
+                &click,
+            ],
+            [
+                "commandbutton",
+                "",
+                "commandbutton",
+                "Finish",
+                "Window",
+                "Top = 28\nWidth = 110\nHeight = 22",
+                &close,
+            ],
+            [
+                "commandbutton",
+                "",
+                "commandbutton",
+                "Open",
+                "Window",
+                "Top = 56\nWidth = 110\nHeight = 22",
+                opener,
+            ],
+        ]);
+        fs::write(root.join(format!("{name}.scx")), table).unwrap();
+        fs::write(root.join(format!("{name}.sct")), memo).unwrap();
+    }
+    let (pjx, pjt) = empty_project("demo.pjx", "").unwrap();
+    let (pjx, pjt) = edit(
+        &pjx,
+        &pjt,
+        Edit::Add {
+            name: "startup.prg",
+            kind: b'P',
+        },
+    )
+    .unwrap();
+    let (pjx, pjt) = edit(&pjx, &pjt, Edit::SetMain(0)).unwrap();
+    fs::write(root.join("demo.pjx"), pjx).unwrap();
+    fs::write(root.join("demo.pjt"), pjt).unwrap();
+    let (_server, ide) = start_project_ide(root);
+    let response = post_local(&ide, "/api/project/run", "0");
+    assert!(response.contains(r#""waiting":true"#), "{response}");
+    assert!(response.contains("Starting"));
+    assert!(!response.contains("resumed"));
+    let forms = response
+        .split_once(r#""forms":["#)
+        .unwrap()
+        .1
+        .split(']')
+        .next()
+        .unwrap();
+    let mut forms = forms
+        .split(',')
+        .map(|url| url.trim_matches('"').trim_end_matches('/'));
+    let first = forms.next().unwrap();
+    let second = forms.next().unwrap();
+    assert!(forms.next().is_none());
+    let get = |url: &str, path: &str| {
+        let (host, prefix) = url
+            .strip_prefix("http://")
+            .unwrap()
+            .split_once('/')
+            .unwrap_or_else(|| (url.strip_prefix("http://").unwrap(), ""));
+        let prefix = if prefix.is_empty() {
+            String::new()
+        } else {
+            format!("/{prefix}")
+        };
+        http(
+            host,
+            &format!("GET {prefix}{path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"),
+        )
+    };
+    let action = |url: &str, action: &str| {
+        let host = url
+            .strip_prefix("http://")
+            .unwrap()
+            .split('/')
+            .next()
+            .unwrap();
+        let origin = format!("http://{host}");
+        post_local(
+            &origin,
+            &format!("{}/event", url.strip_prefix(&origin).unwrap()),
+            action,
+        )
+    };
+    assert!(get(first, "/").contains("<title>First form</title>"));
+    assert!(get(second, "/").contains("<title>Second form</title>"));
+    assert!(action(first, "click:Count").contains("<title>Changed first</title>"));
+    assert!(get(second, "/").contains("<title>Second form</title>"));
+    assert!(action(second, "click:Count").contains("\r\n11</pre>"));
+    assert!(action(second, "click:Open").starts_with("HTTP/1.1 200"));
+    let update = get(&ide, "/api/run/status");
+    let third = format!("{}/forms/3", first);
+    assert!(update.contains(&third), "{update}");
+    assert!(get(&third, "/").contains("<title>Third form</title>"));
+    assert!(action(first, "click:Finish").contains("data-form-closed"));
+    assert!(get(&ide, "/api/run/status").contains(r#""waiting":true"#));
+    let cleared = action(second, "click:Finish");
+    assert!(
+        cleared.contains("<title>Changed second</title>"),
+        "{cleared}"
+    );
+    let wait_for = |condition: &dyn Fn(&str) -> bool| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let update = get(&ide, "/api/run/status");
+            if condition(&update) {
+                break update;
+            }
+            assert!(std::time::Instant::now() < deadline, "{update}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let second_cycle =
+        wait_for(&|body| body.contains("Main resumed 11") && body.contains(r#""waiting":true"#));
+    assert!(second_cycle.contains(second));
+    assert!(second_cycle.contains(&third));
+    assert!(second_cycle.contains("Worker resumed 42"));
+    assert!(!second_cycle.contains("Second cycle resumed"));
+    assert!(get(second, "/").contains("<title>Changed second</title>"));
+    assert!(action(&third, "click:Count").contains("\r\n111</pre>"));
+    assert!(post_local(&ide, "/api/run/clear-events", "1").starts_with("HTTP/1.1 200"));
+    assert!(
+        wait_for(&|body| body.contains(r#""kind":"text""#)).contains("Second cycle resumed 111")
+    );
+}
+
+fn post_local(origin: &str, endpoint: &str, body: &str) -> String {
+    let host = origin.strip_prefix("http://").unwrap();
+    http(
+        host,
+        &format!(
+            "POST {endpoint} HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\nContent-Type: text/plain\r\nX-HeritageWare-Event: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len(),
+        ),
+    )
+}
+
 fn form_caption(scx: &[u8], sct: &[u8]) -> String {
     heritage_foxpro::forms::indexed_objects(scx, sct, false).unwrap()[0]
         .1
         .properties["caption"]
         .clone()
+}
+
+#[test]
+fn prg_cli_data_directory_keeps_independent_work_areas() {
+    let script = Fixture::new(
+        "session.prg",
+        b"USE left ALIAS first\nSKIP\nUSE right IN 0 ALIAS second\n? RECNO()\nSELECT second\n? RECNO()\nUSE\nSELECT first\n? RECNO()",
+    );
+    let folder = script.0.parent().unwrap();
+    let bytes = synthetic_table();
+    fs::write(folder.join("left.dbf"), &bytes).unwrap();
+    fs::write(folder.join("right.dbf"), &bytes).unwrap();
+    let result = script.invoke(&["run"], &["--data-dir", folder.to_str().unwrap()]);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(result.stdout, b"\r\n2\r\n1\r\n2");
+    assert_eq!(fs::read(folder.join("left.dbf")).unwrap(), bytes);
+    assert_eq!(fs::read(folder.join("right.dbf")).unwrap(), bytes);
+}
+
+#[test]
+fn prg_cli_file_directory_is_explicit_and_preserves_bytes() {
+    let script = Fixture::new(
+        "handles.prg",
+        b"handle = FOPEN('input.bin')\ncontents = FREAD(handle, 3)\n? FCLOSE(handle)\nhandle = FCREATE('output.bin')\n? FWRITE(handle, contents), FCLOSE(handle)",
+    );
+    let folder = script.0.parent().unwrap();
+    let input = [0x00, 0x81, 0xFF];
+    fs::write(folder.join("input.bin"), input).unwrap();
+    assert!(!script.invoke(&["run"], &[]).status.success());
+    assert!(!folder.join("output.bin").exists());
+    let result = script.invoke(&["run"], &["--file-dir", folder.to_str().unwrap()]);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(result.stdout, b"\r\n.T.\r\n3 .T.");
+    assert_eq!(fs::read(folder.join("output.bin")).unwrap(), input);
+}
+
+#[test]
+#[ignore = "requires Node.js and a Playwright Chromium installation; see TESTING.md"]
+fn ide_designer_browser_round_trip() {
+    let form = designer_project_with_objects(&[
+        [
+            "form",
+            "",
+            "form",
+            "Demo",
+            "",
+            "Caption = \"Demo\"\r\nWidth = 320\r\nHeight = 240",
+        ],
+        [
+            "label",
+            "",
+            "label",
+            "SummaryLabel",
+            "Demo",
+            "Caption = \"Before\"\r\nLeft = 32\r\nTop = 24\r\nWidth = 100\r\nHeight = 20",
+        ],
+    ]);
+    let root = form.0.parent().unwrap();
+    fs::write(root.join("launch.prg"), b"TRY\nERROR 12\nCATCH TO handled WHEN handled.ErrorNo = 12\n? 'Main'\nFINALLY\n?? ' cleaned'\nENDTRY\nERROR 1307").unwrap();
+    let (events, events_memo) = object_pair_with_methods(&[
+        ["form", "", "form", "Events", "", "Caption = 'Events'", ""],
+        [
+            "commandbutton",
+            "",
+            "commandbutton",
+            "OpenAnother",
+            "Events",
+            "Width = 118\nHeight = 24\nCaption = 'Open another'",
+            "PROCEDURE Click\nDO FORM demo.scx\nTHISFORM.Caption = 'Another form opened'\nENDPROC",
+        ],
+    ]);
+    fs::write(root.join("events.scx"), events).unwrap();
+    fs::write(root.join("events.sct"), events_memo).unwrap();
+    fs::write(
+        root.join("events.prg"),
+        b"? 'Before events'\nDO FORM demo.scx\nDO FORM events.scx\nREAD EVENTS\n? 'Between cycles'\nREAD EVENTS\n? 'After events'",
+    ).unwrap();
+    fs::write(root.join("notes.txt"), b"Keep this file").unwrap();
+    let (_server, origin) = start_project_ide(root);
+    let status = Command::new("node")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(["tests/browser/form-designer.mjs", &origin])
+        .status()
+        .expect("start the browser test with Node.js; see TESTING.md");
+    assert!(status.success(), "browser workflow failed: {status}");
+
+    let scx = fs::read(&form.0).unwrap();
+    let sct = fs::read(form.0.with_extension("sct")).unwrap();
+    let objects = heritage_foxpro::forms::indexed_objects(&scx, &sct, false).unwrap();
+    let (_, label) = objects
+        .iter()
+        .find(|(_, object)| object.name == "SummaryLabel")
+        .unwrap();
+    assert_eq!(label.properties["left"], "56");
+    assert_eq!(label.properties["top"], "40");
+    assert_eq!(label.properties["caption"], "\"After\"");
+    let root = form.0.parent().unwrap();
+    assert!(!root.join("cancelled.pjx").exists() && !root.join("cancelled.pjt").exists());
+    let table = fs::read(root.join("new-project.pjx")).unwrap();
+    let memo = fs::read(root.join("new-project.pjt")).unwrap();
+    let new_project = heritage_foxpro::project::parse(&table, &memo).unwrap();
+    assert_eq!(new_project.entries.len(), 2);
+    assert_eq!(new_project.entries[0].name, "launch.prg");
+    assert!(!new_project.entries[0].main);
+    assert_eq!(new_project.entries[1].name, "events.prg");
+    assert!(new_project.entries[1].main);
+    assert_eq!(fs::read(root.join("notes.txt")).unwrap(), b"Keep this file");
 }
 
 #[test]

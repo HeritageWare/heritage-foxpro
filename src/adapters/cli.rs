@@ -11,13 +11,13 @@ use heritage_foxpro::{dbf, prg};
 use super::{dbf_output, form_cli, ide, sql_output};
 use crate::application::{
     paths::{MAX_DBF_BYTES, read_input},
-    program::MAX_PRG_BYTES,
+    program::{self, MAX_PRG_BYTES},
     query::{self, QuerySource},
 };
 
 const HELP: &str = "Usage:
-  heritage-foxpro ide [--root <directory> [--open <file.pjx>]]
-  heritage-foxpro run <file.prg> [--table <file.dbf>]
+  heritage-foxpro ide [--root <directory> [--open <file.pjx>]] [--port <number>]
+  heritage-foxpro run <file.prg> [--table <file.dbf> | --data-dir <directory> | --file-dir <directory>]
   heritage-foxpro form render <file.scx> [--library <file.vcx>]... [--format html|tsv]
   heritage-foxpro form run <file.scx> [--library <file.vcx>]... [--table alias=file.dbf] [--init control]... [--select control:index | --click control | --move first|previous|next|last]... [--format html|trace]
   heritage-foxpro form serve <file.scx> [--library <file.vcx>]... [--table alias=file.dbf] [--init control]... [--port number]
@@ -28,12 +28,19 @@ const HELP: &str = "Usage:
 
 enum Command {
     Help,
-    Run(OsString, Option<OsString>),
+    Run(OsString, RunScope),
     Inspect(OsString),
     Rows(OsString, bool),
     Query(QuerySource, bool),
     Form(form_cli::Args),
     Ide(ide::Args),
+}
+
+enum RunScope {
+    Standalone,
+    Table(OsString),
+    Data(OsString),
+    Files(OsString),
 }
 
 pub(crate) fn main() -> ExitCode {
@@ -48,6 +55,18 @@ pub(crate) fn main() -> ExitCode {
         Err(error) => {
             let _ = output.flush();
             eprintln!("heritage-foxpro: {error}");
+            if let Some(reference) = error
+                .downcast_ref::<prg::Error>()
+                .and_then(prg::Error::code)
+                .and_then(prg::error_reference)
+            {
+                eprintln!(
+                    "VFP error {} · {} · {}",
+                    reference.code,
+                    reference.title,
+                    reference.url()
+                );
+            }
             ExitCode::FAILURE
         }
     }
@@ -67,10 +86,18 @@ fn parse_args(args: &[OsString]) -> Option<Command> {
         }
         [] => Some(Command::Help),
         [_] if matches!(keyword(0), Some("--help" | "-h")) => Some(Command::Help),
-        [_, path] if keyword(0) == Some("run") => Some(Command::Run(path.clone(), None)),
-        [_, path, option, table] if keyword(0) == Some("run") && option == "--table" => {
-            Some(Command::Run(path.clone(), Some(table.clone())))
+        [_, path] if keyword(0) == Some("run") => {
+            Some(Command::Run(path.clone(), RunScope::Standalone))
         }
+        [_, path, option, value] if keyword(0) == Some("run") => Some(Command::Run(
+            path.clone(),
+            match option.to_str()? {
+                "--table" => RunScope::Table(value.clone()),
+                "--data-dir" => RunScope::Data(value.clone()),
+                "--file-dir" => RunScope::Files(value.clone()),
+                _ => return None,
+            },
+        )),
         [_, _, path] if keyword(0) == Some("dbf") => match keyword(1) {
             Some("inspect") => Some(Command::Inspect(path.clone())),
             Some("rows") => Some(Command::Rows(path.clone(), false)),
@@ -136,16 +163,7 @@ fn query_args(path: &OsStr, options: &[OsString]) -> Option<(QuerySource, bool)>
 fn execute(command: Command, output: &mut impl Write) -> Result<(), Box<dyn Error>> {
     match command {
         Command::Help => output.write_all(HELP.as_bytes())?,
-        Command::Run(path, table) => {
-            let source = read_input(Path::new(&path), MAX_PRG_BYTES)?;
-            let source = std::str::from_utf8(&source)?;
-            if let Some(table) = table {
-                let data = read_input(Path::new(&table), MAX_DBF_BYTES)?;
-                prg::run_with_table(source, &dbf::Table::parse(&data)?, output)?;
-            } else {
-                prg::run(source, output)?;
-            }
-        }
+        Command::Run(path, scope) => run(Path::new(&path), scope, output)?,
         Command::Inspect(path) => {
             let data = read_input(Path::new(&path), MAX_DBF_BYTES)?;
             let table = dbf::Table::parse(&data)?;
@@ -166,6 +184,29 @@ fn execute(command: Command, output: &mut impl Write) -> Result<(), Box<dyn Erro
         }
         Command::Form(args) => form_cli::execute(args, output)?,
         Command::Ide(args) => ide::serve(args, output)?,
+    }
+    Ok(())
+}
+
+fn run(path: &Path, scope: RunScope, output: &mut impl Write) -> Result<(), Box<dyn Error>> {
+    if let RunScope::Data(directory) = scope {
+        let root = Path::new(&directory).canonicalize()?;
+        if !root.is_dir() {
+            return Err("expected a data directory".into());
+        }
+        program::run(&root, &root, path.canonicalize()?, output)?;
+        return Ok(());
+    }
+    let input = read_input(path, MAX_PRG_BYTES)?;
+    let source = std::str::from_utf8(&input)?;
+    match scope {
+        RunScope::Standalone => prg::run(source, output)?,
+        RunScope::Table(table) => {
+            let data = read_input(Path::new(&table), MAX_DBF_BYTES)?;
+            prg::run_with_table(source, &dbf::Table::parse(&data)?, output)?;
+        }
+        RunScope::Files(directory) => prg::run_with_files(source, Path::new(&directory), output)?,
+        RunScope::Data(_) => unreachable!(),
     }
     Ok(())
 }

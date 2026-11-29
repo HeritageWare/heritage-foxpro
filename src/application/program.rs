@@ -1,43 +1,203 @@
 //! Execute a PRG with the bounded project host used by the IDE.
 
-use std::io::Write;
+use std::borrow::Cow;
+use std::error::Error;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use heritage_foxpro::{prg, text::decode_windows_1252};
 
-use super::paths::{has_extension, read_input, resolve};
+use super::paths::{MAX_DBF_BYTES, has_extension, read_input, resolve};
 
 pub(crate) const MAX_PRG_BYTES: usize = 1024 * 1024;
+const MAX_INVOCATIONS: usize = 64;
+const MAX_SOURCE_BYTES: usize = 4 * MAX_PRG_BYTES;
+pub(crate) const MAX_ACTIVE_FORMS: usize = 16;
+
+pub(crate) struct LaunchedForms {
+    pub(crate) paths: Vec<PathBuf>,
+    pub(crate) execution: FormExecution,
+}
+
+#[derive(Default)]
+pub(crate) struct FormExecution {
+    procedural: prg::ProceduralState,
+    project: Option<ProjectProgram>,
+    output: EventOutput,
+}
+
+impl FormExecution {
+    pub(crate) fn run_method(
+        &mut self,
+        program: &prg::FormMethod,
+        method: &str,
+        event: Option<prg::FormErrorEvent<'_>>,
+        object_handler: bool,
+        captions: &mut prg::FormCaptions,
+    ) -> Result<(), prg::Error> {
+        program.run_in_session(
+            method,
+            event,
+            object_handler,
+            captions,
+            prg::FormMethodSession {
+                procedural: &mut self.procedural,
+                host: self
+                    .project
+                    .as_mut()
+                    .map(|project| project as &mut dyn prg::ProjectHost),
+                output: &mut self.output,
+            },
+        )
+    }
+
+    pub(crate) fn into_procedural(self) -> prg::ProceduralState {
+        self.procedural
+    }
+
+    pub(crate) fn take_forms(&mut self) -> Vec<PathBuf> {
+        self.project
+            .as_mut()
+            .map_or_else(Vec::new, |project| std::mem::take(&mut project.forms))
+    }
+
+    pub(crate) fn set_available_forms(&mut self, slots: usize) {
+        if let Some(project) = &mut self.project {
+            project.form_slots = slots;
+        }
+    }
+
+    pub(crate) fn begin_action(&mut self) {
+        self.output.bytes.clear();
+        self.output.truncated = false;
+        if let Some(project) = &mut self.project {
+            project.invocations_left = MAX_INVOCATIONS;
+            project.source_bytes_left = MAX_SOURCE_BYTES;
+        }
+    }
+
+    pub(crate) fn output(&self) -> Cow<'_, str> {
+        let text = String::from_utf8_lossy(&self.output.bytes);
+        if self.output.truncated {
+            Cow::Owned(format!("{text}\n[Form output limit reached.]"))
+        } else {
+            text
+        }
+    }
+}
+
+pub(crate) type PumpForms =
+    Box<dyn FnMut(Vec<PathBuf>, FormExecution) -> Result<prg::ProceduralState, String>>;
 
 pub(crate) fn run(
     root: &Path,
     directory: &Path,
     path: PathBuf,
     output: &mut dyn Write,
-) -> Result<Option<PathBuf>, String> {
-    let mut program = ProjectProgram {
-        root,
-        directory,
-        stack: Vec::new(),
-        invocations_left: 64,
-        source_bytes_left: 4 * MAX_PRG_BYTES,
-        form: None,
-    };
-    program.run(path, output)?;
-    Ok(program.form)
+) -> Result<Option<LaunchedForms>, Box<dyn Error>> {
+    run_with_events(root, directory, path, output, None)
 }
 
-struct ProjectProgram<'a> {
-    root: &'a Path,
-    directory: &'a Path,
+pub(crate) fn run_with_events(
+    root: &Path,
+    directory: &Path,
+    path: PathBuf,
+    output: &mut dyn Write,
+    events: Option<(PumpForms, Arc<AtomicBool>)>,
+) -> Result<Option<LaunchedForms>, Box<dyn Error>> {
+    let mut program = ProjectProgram::new(root, directory);
+    if let Some((pump, clear)) = events {
+        program.pump = Some(pump);
+        program.clear = Some(clear);
+    }
+    let procedural = program.run(path, output)?;
+    let paths = std::mem::take(&mut program.forms);
+    Ok((!paths.is_empty()).then(|| LaunchedForms {
+        paths,
+        execution: program.form_execution(procedural),
+    }))
+}
+
+const MAX_EVENT_OUTPUT: usize = 64 * 1024;
+
+#[derive(Default)]
+struct EventOutput {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+impl Write for EventOutput {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let take = (MAX_EVENT_OUTPUT - self.bytes.len()).min(bytes.len());
+        self.bytes.extend_from_slice(&bytes[..take]);
+        self.truncated |= take != bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct ProjectProgram {
+    root: PathBuf,
+    directory: PathBuf,
     stack: Vec<PathBuf>,
     invocations_left: usize,
     source_bytes_left: usize,
-    form: Option<PathBuf>,
+    forms: Vec<PathBuf>,
+    form_slots: usize,
+    pump: Option<PumpForms>,
+    clear: Option<Arc<AtomicBool>>,
+    pumped: bool,
+    interactive: bool,
 }
 
-impl ProjectProgram<'_> {
-    fn run(&mut self, path: PathBuf, output: &mut dyn Write) -> Result<(), String> {
+impl ProjectProgram {
+    fn new(root: &Path, directory: &Path) -> Self {
+        Self {
+            root: root.to_owned(),
+            directory: directory.to_owned(),
+            stack: Vec::new(),
+            invocations_left: MAX_INVOCATIONS,
+            source_bytes_left: MAX_SOURCE_BYTES,
+            forms: Vec::new(),
+            form_slots: MAX_ACTIVE_FORMS,
+            pump: None,
+            clear: None,
+            pumped: false,
+            interactive: false,
+        }
+    }
+
+    fn form_execution(&self, procedural: prg::ProceduralState) -> FormExecution {
+        let mut project = Self::new(&self.root, &self.directory);
+        project.interactive = true;
+        project.clear = self.clear.clone();
+        FormExecution {
+            procedural,
+            project: Some(project),
+            output: EventOutput::default(),
+        }
+    }
+
+    fn run(
+        &mut self,
+        path: PathBuf,
+        output: &mut dyn Write,
+    ) -> Result<prg::ProceduralState, Box<dyn Error>> {
+        let entry = self.open(path)?;
+        let result = prg::run_project_startup(&entry.source, &entry.name, self, output)
+            .map_err(|error| error.with_program(entry.name));
+        self.stack.pop();
+        Ok(result?)
+    }
+
+    fn open(&mut self, path: PathBuf) -> Result<prg::ProjectSource, Box<dyn Error>> {
         if self.stack.len() == 8 || self.stack.contains(&path) {
             return Err("Recursive project program or call depth limit reached.".into());
         }
@@ -45,17 +205,30 @@ impl ProjectProgram<'_> {
             .invocations_left
             .checked_sub(1)
             .ok_or("Project program invocation limit reached.")?;
-        let source = read_input(&path, self.source_bytes_left.min(MAX_PRG_BYTES))
-            .map_err(|error| error.to_string())?;
+        let source = read_input(&path, self.source_bytes_left.min(MAX_PRG_BYTES))?;
+        let name = path
+            .strip_prefix(&self.root)
+            .unwrap_or_else(|_| Path::new(path.file_name().unwrap_or_default()))
+            .to_string_lossy()
+            .into_owned();
         self.source_bytes_left -= source.len();
         self.stack.push(path);
-        let result = prg::run_in_project(&decode_windows_1252(&source), self, output)
-            .map_err(|error| error.to_string());
-        self.stack.pop();
-        result
+        Ok(prg::ProjectSource {
+            name,
+            source: decode_windows_1252(&source),
+        })
     }
 
     fn resolve(&self, operand: &str, extension: &str) -> Result<PathBuf, String> {
+        self.resolve_from(operand, extension, "")
+    }
+
+    fn resolve_from(
+        &self,
+        operand: &str,
+        extension: &str,
+        source: &str,
+    ) -> Result<PathBuf, String> {
         let name = operand.rsplit(['\\', '/']).next().unwrap_or("");
         if name.is_empty() || matches!(name, "." | "..") || operand.len() > 1024 {
             return Err("Invalid project file name.".into());
@@ -71,37 +244,118 @@ impl ProjectProgram<'_> {
             .stack
             .last()
             .and_then(|path| path.parent())
-            .unwrap_or(self.directory);
-        [self.directory, caller]
-            .into_iter()
-            .find_map(|directory| {
-                resolve(self.root, directory, &file).filter(|path| path.is_file())
-            })
-            .ok_or_else(|| format!("Project file {file} was not found inside the selected folder."))
+            .unwrap_or(&self.directory);
+        let source = Path::new(source);
+        let source_path = self.root.join(source);
+        let declaring = source_path
+            .parent()
+            .filter(|_| has_extension(source, "prg"));
+        [
+            self.directory.as_path(),
+            declaring.unwrap_or(caller),
+            caller,
+        ]
+        .into_iter()
+        .find_map(|directory| resolve(&self.root, directory, &file).filter(|path| path.is_file()))
+        .ok_or_else(|| format!("Project file {file} was not found inside the selected folder."))
+    }
+
+    fn execute_command(
+        &mut self,
+        command: prg::ProjectCommand<'_>,
+        output: &mut dyn Write,
+    ) -> Result<(), Box<dyn Error>> {
+        match command {
+            prg::ProjectCommand::Do(target) => {
+                self.run(self.resolve(target, "prg")?, output).map(drop)
+            }
+            prg::ProjectCommand::DoForm(target) => {
+                if self.forms.len() >= self.form_slots {
+                    return Err("Project supports up to 16 simultaneous forms.".into());
+                }
+                self.forms.push(self.resolve(target, "scx")?);
+                Ok(())
+            }
+            prg::ProjectCommand::ReadEvents if self.interactive || !self.forms.is_empty() => Ok(()),
+            prg::ProjectCommand::ReadEvents => {
+                Err("READ EVENTS requires at least one opened form.".into())
+            }
+            prg::ProjectCommand::ClearEvents => {
+                if self.interactive
+                    && let Some(clear) = &self.clear
+                {
+                    clear.store(true, Ordering::Release);
+                }
+                Ok(())
+            }
+        }
     }
 }
 
-impl prg::ProjectHost for ProjectProgram<'_> {
+impl prg::ProjectHost for ProjectProgram {
+    fn read_events(
+        &mut self,
+        state: &mut prg::ProceduralState,
+        output: &mut dyn Write,
+        line: usize,
+    ) -> Result<(), prg::Error> {
+        if self.interactive {
+            return Ok(());
+        }
+        if self.pump.is_none() || self.forms.is_empty() && !self.pumped {
+            return self.execute_with_diagnostic(prg::ProjectCommand::ReadEvents, output, line);
+        }
+        let paths = std::mem::take(&mut self.forms);
+        let execution = self.form_execution(state.clone());
+        let pump = self.pump.as_mut().expect("project event callback");
+        self.pumped = true;
+        *state = pump(paths, execution).map_err(|error| prg::Error::host(line, error))?;
+        Ok(())
+    }
+
+    fn enter_program_from(
+        &mut self,
+        target: &str,
+        source: &str,
+        line: usize,
+    ) -> Result<Option<prg::ProjectSource>, prg::Error> {
+        let path = self
+            .resolve_from(target, "prg", source)
+            .map_err(|error| prg::Error::host(line, error))?;
+        self.open(path)
+            .map(Some)
+            .map_err(|error| prg::Error::host(line, error.to_string()))
+    }
+
+    fn leave_program(&mut self) {
+        self.stack.pop();
+    }
+
+    fn read_table_from(&mut self, operand: &str, source: &str) -> Result<Vec<u8>, String> {
+        read_input(&self.resolve_from(operand, "dbf", source)?, MAX_DBF_BYTES)
+            .map_err(|error| error.to_string())
+    }
+
     fn execute(
         &mut self,
         command: prg::ProjectCommand<'_>,
         output: &mut dyn Write,
     ) -> Result<(), String> {
-        match command {
-            prg::ProjectCommand::Do(target) => self.run(self.resolve(target, "prg")?, output),
-            prg::ProjectCommand::DoForm(target) => {
-                if self.form.is_some() {
-                    return Err("Project startup supports one form.".into());
-                }
-                self.form = Some(self.resolve(target, "scx")?);
-                Ok(())
+        self.execute_command(command, output)
+            .map_err(|error| error.to_string())
+    }
+
+    fn execute_with_diagnostic(
+        &mut self,
+        command: prg::ProjectCommand<'_>,
+        output: &mut dyn Write,
+        line: usize,
+    ) -> Result<(), prg::Error> {
+        self.execute_command(command, output).map_err(|error| {
+            match error.downcast::<prg::Error>() {
+                Ok(diagnostic) => *diagnostic,
+                Err(other) => prg::Error::host(line, other.to_string()),
             }
-            prg::ProjectCommand::ReadEvents if self.stack.len() == 1 && self.form.is_some() => {
-                Ok(())
-            }
-            prg::ProjectCommand::ReadEvents => {
-                Err("READ EVENTS requires a form launched by the entry program.".into())
-            }
-        }
+        })
     }
 }

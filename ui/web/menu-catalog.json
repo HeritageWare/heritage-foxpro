@@ -21,7 +21,7 @@
   },
   "menus": [
     {"label": "File", "sources": ["system", "saveEnvironment"], "items": [
-      {"label": "New", "id": "_MFI_NEW", "status": "pending"},
+      {"label": "New", "id": "_MFI_NEW", "status": "partial", "action": "new", "note": "Creates an empty project. Other file types are pending."},
       {"label": "Open…", "id": "_MFI_OPEN", "status": "partial", "note": "Opens PJX projects or project folders. Other file types are pending.", "action": "open"},
       {"label": "Close", "id": "_MFI_CLOSE", "status": "partial", "note": "Closes the active workspace panel or project. Native form windows retain their own controls.", "action": "close"},
       {"label": "Close All", "id": "_MFI_CLALL", "status": "partial", "note": "Closes the open project, Command Window and active form session.", "action": "close-all"},
@@ -71,7 +71,7 @@
       {"label": "Properties", "id": "_MED_PREF", "status": "pending"}
     ]},
     {"label": "View", "sources": ["system", "browse", "tabOrder", "formEnvironment"], "items": [
-      {"label": "Toolbars", "id": "_MVI_TOOLB", "status": "partial", "note": "Shows or hides project action shortcuts. Toolbar management is pending.", "action": "toolbars"},
+      {"label": "Toolbars", "id": "_MVI_TOOLB", "status": "partial", "note": "Shows, hides, and resets built-in toolbars. Custom toolbars and command customization are pending.", "action": "toolbars"},
       null,
       {"label": "Browse", "status": "partial", "note": "Opens a read-only paged DBF view.", "action": "browse", "context": "table"},
       {"label": "Edit", "status": "pending", "context": "browse"},
@@ -86,17 +86,20 @@
     ]},
     {"label": "Project", "context": "project", "sources": ["project"], "items": [
       {"label": "New File", "status": "pending"},
-      {"label": "Add File", "status": "pending"},
+      {"label": "Add File", "status": "partial", "action": "project-add", "note": "Adds a supported file by its project-relative path."},
       {"label": "Modify File", "status": "partial", "note": "Opens the Form Designer for supported SCX members.", "action": "modify"},
       {"label": "Browse File", "status": "partial", "note": "Reads DBF rows in physical order, with a deleted-record marker and 50-row pages.", "action": "browse"},
       {"label": "Open File", "status": "pending"},
       {"label": "Close File", "status": "pending"},
       null,
       {"label": "Run File", "status": "partial", "note": "Runs a PRG, QPR or SCX in the supported workspace runtime, including bounded project startup commands.", "action": "run"},
-      {"label": "Run Project", "status": "partial", "note": "Dispatches the unique Main member. PRG startup supports scoped DO, DO FORM and terminal READ EVENTS.", "action": "run-project", "extension": true},
+      {"label": "Run Project", "status": "partial", "note": "Dispatches the unique Main member. Opens a modeless form group and suspends the program until CLEAR EVENTS.", "action": "run-project", "extension": true},
       {"label": "Preview File", "status": "pending"},
-      {"label": "Remove File", "status": "pending"},
-      {"label": "Build…", "status": "pending"}
+      {"label": "Remove File", "status": "partial", "action": "project-remove", "note": "Removes the member and keeps the source file."},
+      {"label": "Set Main", "status": "partial", "action": "project-main"},
+      {"label": "Include", "status": "partial", "action": "project-include"},
+      {"label": "Exclude", "status": "partial", "action": "project-exclude"},
+      {"label": "Build…", "status": "partial", "action": "project-plan", "note": "Previews members and validates Main. Compilation is pending."}
     ]},
     {"label": "Form", "context": "designer", "sources": ["form", "methods", "runForm", "newForm"], "items": [
       {"label": "Quick Form", "status": "pending"},
@@ -149,7 +152,7 @@
       null,
       {"label": "Command Window", "id": "_MWI_CMD", "status": "partial", "note": "Opens the Command Window with a bounded language session.", "action": "command"},
       {"label": "Data Session", "id": "_MWI_VIEW", "status": "pending"},
-      {"label": "Properties", "id": "_MWI_PROPERTIES", "status": "partial", "note": "Focuses the Form Designer Properties pane.", "action": "properties"},
+      {"label": "Properties", "id": "_MWI_PROPERTIES", "status": "partial", "note": "Opens and focuses the Form Designer Properties window.", "action": "properties"},
       null,
       {"label": "Project Manager", "status": "implemented", "note": "Activates the project picker and navigator.", "action": "project", "extension": true}
     ]},
@@ -162,7 +165,7 @@
       null,
       {"label": "About Microsoft Visual FoxPro", "title": "About Heritage FoxPro", "id": "_MST_ABOUT", "status": "implemented", "note": "Displays the Heritage FoxPro About panel.", "action": "about"},
       null,
-      {"label": "Menu Coverage", "status": "implemented", "note": "Opens the menu coverage catalog.", "action": "coverage", "extension": true}
+      {"label": "Coverage", "status": "implemented", "note": "Opens the documentation, implementation roadmap and menu coverage catalog.", "action": "coverage", "extension": true}
     ]},
     {"label": "Data Environment", "context": "reference", "sources": ["environment"], "items": [
       {"label": "Add", "status": "pending"},

@@ -128,7 +128,7 @@ pub fn execute(args: Args, output: &mut impl Write) -> Result<(), Box<dyn Error>
         actions,
     } = args;
     match mode {
-        Mode::Serve(port) => form_web::serve_form(source, port, output, None),
+        Mode::Serve(port) => form_web::serve_form(source, Default::default(), port, output, None),
         Mode::Render => form_output::preview(source, output),
         Mode::Layout => {
             let prepared = forms::load(source, false)?;
@@ -137,31 +137,15 @@ pub fn execute(args: Args, output: &mut impl Write) -> Result<(), Box<dyn Error>
             Ok(())
         }
         Mode::Run | Mode::Trace => {
-            let mut prepared = forms::load(source, true)?;
-            let table = prepared
-                .binding
-                .as_ref()
-                .map(|binding| binding.table())
-                .transpose()?;
-            let input = prepared
-                .binding
-                .as_ref()
-                .zip(table.as_ref())
-                .map(|(binding, table)| (binding.alias.as_str(), table));
+            let prepared = forms::load(source, true)?;
             let trace = matches!(mode, Mode::Trace).then_some(output as &mut dyn Write);
-            let result = runtime::run(
-                &mut prepared.controls,
-                input,
-                &prepared.initializers,
-                &actions,
-                trace,
-            )?;
+            let result = runtime::run(prepared, &actions, trace)?;
             if matches!(mode, Mode::Run) {
                 if result.closed {
                     form_output::html_closed(0, output)?;
                 } else {
-                    let controls: Vec<_> = prepared.controls.iter().collect();
-                    form_output::html_with_lists(&prepared.form, &controls, &result.lists, output)?;
+                    let controls: Vec<_> = result.controls.iter().collect();
+                    form_output::html_with_lists(&result.form, &controls, &result.lists, output)?;
                 }
             }
             Ok(())

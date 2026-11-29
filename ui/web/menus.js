@@ -2,15 +2,11 @@
   "use strict";
 
   const bar = document.getElementById("workspace-menus");
-  const coverage = document.getElementById("menu-coverage");
-  const search = document.getElementById("coverage-search");
-  const filter = document.getElementById("coverage-filter");
-  const results = document.getElementById("coverage-results");
-  const count = document.getElementById("coverage-count");
+  const toolbarButtons = document.querySelectorAll("[data-toolbar-action]");
   const native = window.webkit?.messageHandlers;
   const editor = new Set(["undo", "redo", "cut", "copy", "paste", "clear", "select-all"]);
-  const shortcut = { open: "O", close: "W", save: "S", undo: "Z", redo: "Shift+Z", cut: "X", copy: "C", paste: "V", "select-all": "A" };
-  const keys = { o: "open", w: "close", s: "save" };
+  const shortcut = { new: "N", open: "O", close: "W", save: "S", undo: "Z", redo: "Shift+Z", cut: "X", copy: "C", paste: "V", "select-all": "A" };
+  const keys = { n: "new", o: "open", w: "close", s: "save" };
   const editName = { "select-all": "selectAll", clear: "delete" };
   const commandKey = navigator.platform.startsWith("Mac") ? "⌘" : "Ctrl+";
   const workspace = window.menuWorkspace;
@@ -45,6 +41,7 @@
       return editable(target);
     }
     switch (action) {
+      case "new": return state.canCreate && !state.designer;
       case "open": return state.canOpen;
       case "close": return state.active;
       case "close-all": return state.active && !state.busy;
@@ -52,6 +49,12 @@
       case "exit": return state.desktop;
       case "do": return state.project && state.hasPrograms && !state.designer;
       case "project": return !state.designer;
+      case "project-add":
+      case "project-plan": return state.project && !state.designer;
+      case "project-remove": return state.project && state.hasMember && !state.designer;
+      case "project-main": return state.project && state.canSetMain && !state.designer;
+      case "project-include": return state.project && state.memberExcluded && !state.designer;
+      case "project-exclude": return state.project && state.canExclude && !state.designer;
       case "modify": return state.modifiable && !state.designer;
       case "run-project": return state.runnableProject && !state.designer;
       case "run": return state.runnable && !state.designer;
@@ -95,10 +98,7 @@
         document.execCommand(editName[action] ?? action);
       }
     } else if (action === "coverage") {
-      renderCoverage();
-      coverage.showModal();
-      search.focus({ preventScroll: true });
-      results.scrollTop = 0;
+      window.coverageCatalog.open(catalog, openDocumentation);
     } else if (action === "about") {
       document.getElementById("about-workspace").showModal();
     } else if (action === "help") {
@@ -111,6 +111,13 @@
   function refreshGroups() {
     const state = workspace.state();
     for (const group of groups) group.element.hidden = !contextAllows(group.source.context, state);
+    for (const button of toolbarButtons) {
+      button.disabled = !enabled(button.dataset.toolbarAction, state);
+    }
+  }
+
+  for (const button of toolbarButtons) {
+    button.addEventListener("click", () => dispatch(button.dataset.toolbarAction));
   }
 
   function openMenu(group, position = 0) {
@@ -187,52 +194,6 @@
     refreshGroups();
   }
 
-  function renderCoverage() {
-    if (!catalog) return;
-    const query = search.value.trim().toLowerCase();
-    const status = filter.value;
-    const counts = { implemented: 0, partial: 0, pending: 0 };
-    let shown = 0;
-    const table = node("table");
-    const header = table.createTHead().insertRow();
-    header.append(...["Command", "Status", "Behavior in Heritage FoxPro"].map((label) => node("th", label)));
-    const body = table.createTBody();
-    for (const menu of catalog.menus) {
-      for (const item of menu.items) {
-        if (!item) continue;
-        counts[item.status]++;
-        const command = `${menu.label} → ${item.label}`;
-        if (status && item.status !== status) continue;
-        const haystack = [command, item.id, item.note].filter(Boolean).join(" ").toLowerCase();
-        if (query && !haystack.includes(query)) continue;
-        shown++;
-        const row = body.insertRow();
-        row.append(node("td", command), node("td", item.status, `coverage-status ${item.status}`),
-          node("td", item.note ?? "Port pending."));
-      }
-    }
-    count.textContent = `${shown} shown · ${counts.implemented} implemented · ${counts.partial} partial · ${counts.pending} pending`;
-    const scope = node("div", null, "coverage-scope");
-    scope.append(node("p", "Scope: documented system commands and verified contextual entries. Contextual inventories are incomplete. Heritage-only commands are listed alongside the originals."));
-    for (const menu of catalog.menus.filter((entry) => entry.unmapped)) {
-      scope.append(node("p", `${menu.label}: ${menu.unmapped}`));
-    }
-    const references = node("details");
-    references.append(node("summary", "Source references"));
-    for (const [label, url] of Object.entries(catalog.sources)) {
-      const title = label === "system" ? "System Menu Names" : label.replace(/[A-Z]/g, " $&");
-      const link = node("a", title, "coverage-source");
-      link.href = url;
-      link.target = "_blank";
-      link.rel = "noopener";
-      link.addEventListener("click", (event) => { event.preventDefault(); openDocumentation(url); });
-      references.append(link);
-    }
-    scope.append(references);
-    results.replaceChildren(scope, table);
-    results.scrollTop = 0;
-  }
-
   bar.addEventListener("focusin", (event) => {
     if (event.relatedTarget && !bar.contains(event.relatedTarget)) focusBeforeMenu = event.relatedTarget;
   });
@@ -278,8 +239,6 @@
     dispatch(action, target);
   });
   window.refreshWorkspaceMenus = refreshGroups;
-  search.addEventListener("input", renderCoverage);
-  filter.addEventListener("change", renderCoverage);
   fetch("/menu-catalog.json").then((response) => {
     if (!response.ok) throw new Error("Menu catalog unavailable.");
     return response.json();

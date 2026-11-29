@@ -5,7 +5,11 @@
   const title = document.getElementById("designer-title");
   const surface = document.getElementById("designer-surface");
   const options = document.getElementById("designer-object");
+  const propertiesPane = document.getElementById("designer-properties");
+  const propertyViews = document.querySelectorAll("[data-property-view]");
   const fields = document.getElementById("designer-fields");
+  const captionRow = fields.querySelector('[name="caption"]').closest("label");
+  const projectControls = document.querySelector(".project-controls");
   const saveButton = document.getElementById("designer-save");
   const discardButton = document.getElementById("designer-discard");
   const closeButton = document.getElementById("designer-close");
@@ -28,6 +32,17 @@
   function note(text, error = false) {
     status.textContent = text;
     status.classList.toggle("error", error);
+  }
+
+  function showProperties(view) {
+    for (const button of propertyViews) {
+      button.setAttribute("aria-pressed", String(button.dataset.propertyView === view));
+    }
+    captionRow.hidden = view === "layout";
+  }
+
+  for (const button of propertyViews) {
+    button.addEventListener("click", () => showProperties(button.dataset.propertyView));
   }
 
   function sync() {
@@ -146,7 +161,10 @@
         position: "absolute", width: "7px", height: "7px", background: "#3475cf",
         border: "1px solid #fff", cursor: "nwse-resize", zIndex: "100", touchAction: "none",
       });
-      page.querySelector(".client").append(state.handle);
+      const client = page.querySelector(".client");
+      client.style.backgroundImage = "radial-gradient(circle, #52627970 0.65px, transparent 0.85px)";
+      client.style.backgroundSize = "8px 8px";
+      client.append(state.handle);
       repaint();
     });
     frame.src = `/preview?${state.query}`;
@@ -214,9 +232,11 @@
       ));
       note("");
       dialog.show();
+      window.workspaceWindows.sync();
       document.querySelector(".workspace").inert = true;
-      document.querySelector(".app-header").inert = true;
+      projectControls.inert = true;
       closeButton.focus();
+      showProperties("all");
       select(state.objects[0]);
       preview();
       sync();
@@ -267,8 +287,9 @@
       return;
     }
     dialog.close();
+    window.workspaceWindows.sync();
     document.querySelector(".workspace").inert = false;
-    document.querySelector(".app-header").inert = false;
+    projectControls.inert = false;
     surface.replaceChildren();
     const notify = state?.notify;
     state = null;
@@ -284,6 +305,11 @@
   });
   saveButton.addEventListener("click", save);
   closeButton.addEventListener("click", close);
+  document.getElementById("close-properties").addEventListener("click", () => {
+    propertiesPane.hidden = true;
+    window.workspaceWindows.saveLayout();
+    closeButton.focus();
+  });
   function discard() {
     if (!state || state.busy) return;
     const selected = state.selected;
@@ -305,5 +331,15 @@
       save();
     }
   });
-  window.formDesigner = { show, save, close, discard, properties() { options.focus(); }, get open() { return dialog.open; }, get dirty() { return Boolean(state?.changes.size); } };
+  window.formDesigner = {
+    show, save, close, discard,
+    properties() {
+      propertiesPane.hidden = false;
+      window.workspaceWindows.sync();
+      window.workspaceWindows.saveLayout();
+      options.focus();
+    },
+    get open() { return dialog.open; },
+    get dirty() { return Boolean(state?.changes.size); },
+  };
 })();
