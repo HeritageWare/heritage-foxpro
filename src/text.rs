@@ -187,7 +187,8 @@ pub fn decode_windows_1252(bytes: &[u8]) -> String {
         .collect()
 }
 
-pub(crate) fn encode_windows_1252(text: &str) -> Option<Vec<u8>> {
+/// Encode the legacy Windows-1252 byte view, including round-tripped undefined bytes.
+pub fn encode_windows_1252(text: &str) -> Option<Vec<u8>> {
     text.chars().map(encode_windows_1252_char).collect()
 }
 

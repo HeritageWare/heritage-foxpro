@@ -1,6 +1,10 @@
 //! Integration checks with independently authored fixed-width SQL inputs.
+//! Cases use SET DELETED OFF unless a session explicitly enables it.
 
-use heritage_foxpro::sql::{Catalog, Select, Value};
+use heritage_foxpro::{
+    data_session::DataSession,
+    sql::{Catalog, Select, Value},
+};
 
 fn dbf(columns: &[(&str, u8, u8, u8)], records: &[&[u8]]) -> Vec<u8> {
     let header = 32 + columns.len() * 32 + 1 + 263;
@@ -45,7 +49,16 @@ fn joins_preserve_unmatched_rows_and_pad_text_as_stored() {
     let sql = "SELECT a.key, b.key FROM demo!labels AS a FULL JOIN places AS b ON a.key = b.key";
     let query = Select::parse(sql).unwrap();
     assert_eq!(query.tables(), ["LABELS", "PLACES"]);
-    let data = query.execute(&catalog).unwrap();
+    let session = DataSession::default();
+    // SET DELETED OFF includes the marked unmatched row by default.
+    let all = query.execute(&catalog).unwrap();
+    assert_eq!(all.rows.len(), 4);
+    assert!(
+        all.rows
+            .contains(&vec![Value::Text(b"D ".to_vec()), Value::Null])
+    );
+    session.set_deleted(true);
+    let data = query.execute_in_session(&catalog, &session).unwrap();
     assert_eq!(data.columns[0].name, "KEY_A");
     assert_eq!(data.columns[1].name, "KEY_B");
     assert!(data.columns.iter().all(|column| column.nullable));

@@ -12,12 +12,13 @@ pub(super) use lexer::numeric_prefix;
 pub(super) use lexer::{MAX_LINE_TOKENS, MAX_SOURCE_BYTES};
 #[cfg(test)]
 pub(super) use parser::MAX_NESTING;
-pub(super) use parser::parse;
+pub(super) use parser::{parse, parse_method};
 
 #[derive(Clone, Debug)]
 pub(super) enum Value {
     Character(Arc<str>),
     Exception(Arc<super::Error>),
+    Object(super::FormObject, Arc<()>),
     Number(f64),
     Logical(bool),
     Null,
@@ -79,11 +80,13 @@ pub(super) struct Expr {
 pub(super) enum ExprKind {
     Literal(Value),
     Variable(String),
+    MemoryVariable(String),
     Unary(Op, Box<Expr>),
     Binary(Op, Box<Expr>, Box<Expr>),
     Call(Function, Vec<Expr>),
     RoutineCall(String, Vec<Expr>),
     Property(Box<Expr>, String),
+    MemberCall(Box<Expr>, String, Vec<Expr>),
 }
 
 #[derive(Clone, Copy)]
@@ -103,6 +106,9 @@ pub(super) enum Function {
     Iif,
     Abs,
     Int,
+    Empty,
+    Type,
+    EvalLiteral,
     Alias,
     Used,
     SelectedArea,
@@ -155,6 +161,9 @@ impl Function {
             "IIF" => (Self::Iif, 3),
             "ABS" => (Self::Abs, 1),
             "INT" => (Self::Int, 1),
+            "EMPTY" => (Self::Empty, 1),
+            "TYPE" => (Self::Type, 1),
+            "EVAL" => (Self::EvalLiteral, 1),
             "ALIAS" => (Self::Alias, 0),
             "USED" => (Self::Used, 0),
             "SELECT" => (Self::SelectedArea, 0),
@@ -222,7 +231,8 @@ pub(super) struct ForLoop {
 pub(super) enum Command {
     Local(Vec<String>),
     Store(Vec<String>, Expr),
-    SetCaption(bool, Expr),
+    SetProperty(Expr, String, Expr),
+    CallMember(Expr, String, Vec<Expr>),
     Print(bool, Vec<Expr>),
     If(Expr, Vec<Statement>, Vec<Statement>),
     While(Expr, Vec<Statement>),
@@ -245,6 +255,7 @@ pub(super) enum Command {
     Count(String),
     GoTop,
     GoBottom,
+    GoRecord(Expr),
     Skip(Option<Expr>),
     Use {
         path: Option<Expr>,
@@ -252,6 +263,7 @@ pub(super) enum Command {
         alias: Option<String>,
     },
     SelectArea(AreaSelector),
+    SelectAlias(Expr),
     CallRoutine(String, Vec<Argument>),
     Launch {
         form: bool,

@@ -208,7 +208,10 @@ impl FormGroup {
             return Ok(Reply::error(404, "Unknown form."));
         };
         match (request.method(), path) {
-            (&Method::Get, "") => Ok(page(&form.session, form.revision)?),
+            (&Method::Get, "") => {
+                form.session.refresh()?;
+                Ok(page(&form.session, form.revision)?)
+            }
             (&Method::Post, "event") => {
                 let action = match read_action(request, &self.origin) {
                     Ok(action) => action,

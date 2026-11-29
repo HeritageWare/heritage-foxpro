@@ -6,18 +6,23 @@
   const surface = document.getElementById("designer-surface");
   const options = document.getElementById("designer-object");
   const propertiesPane = document.getElementById("designer-properties");
+  const propertiesTitle = document.getElementById("properties-title");
   const propertyViews = document.querySelectorAll("[data-property-view]");
   const fields = document.getElementById("designer-fields");
+  const rows = Array.from(fields.querySelectorAll("label[data-property]"));
   const captionRow = fields.querySelector('[name="caption"]').closest("label");
-  const projectControls = document.querySelector(".project-controls");
-  const saveButton = document.getElementById("designer-save");
-  const discardButton = document.getElementById("designer-discard");
   const closeButton = document.getElementById("designer-close");
+  const editValue = document.getElementById("property-value");
+  const acceptEdit = document.getElementById("property-accept");
+  const cancelEdit = document.getElementById("property-cancel");
+  const description = document.getElementById("property-description");
   const status = document.getElementById("designer-status");
   const geometry = ["left", "top", "width", "height"];
   const captionClasses = new Set(["form", "label", "commandbutton", "checkbox"]);
+  const windows = () => window.workspaceWindows;
   let state;
   let opening = false;
+  let current = rows[0];
 
   async function request(path, body) {
     const response = await fetch(path, {
@@ -34,11 +39,37 @@
     status.classList.toggle("error", error);
   }
 
+  function inputOf(row) {
+    return row.querySelector("input");
+  }
+
+  function describe(row) {
+    const [name, help] = description.children;
+    name.textContent = row ? row.querySelector(".prop-name").textContent : "";
+    help.textContent = row?.dataset.help ?? "";
+  }
+
+  function setCurrent(row) {
+    if (!row || row.hidden) row = rows.find((item) => !item.hidden);
+    current = row;
+    for (const item of rows) item.classList.toggle("is-current", item === row);
+    editValue.value = row ? inputOf(row).value : "";
+    editValue.disabled = !row || inputOf(row).disabled;
+    describe(row);
+  }
+
+  function markSet() {
+    for (const row of rows) row.classList.toggle("is-set", inputOf(row).value !== "");
+  }
+
   function showProperties(view) {
     for (const button of propertyViews) {
-      button.setAttribute("aria-pressed", String(button.dataset.propertyView === view));
+      const on = button.dataset.propertyView === view;
+      button.setAttribute("aria-selected", String(on));
+      button.tabIndex = on ? 0 : -1;
     }
     captionRow.hidden = view === "layout";
+    setCurrent(current);
   }
 
   for (const button of propertyViews) {
@@ -46,16 +77,15 @@
   }
 
   function sync() {
-    const dirty = Boolean(state?.changes.size);
-    saveButton.disabled = !dirty || state.busy;
-    closeButton.disabled = Boolean(state?.busy);
-    discardButton.hidden = !dirty;
-    discardButton.disabled = Boolean(state?.busy);
-    options.disabled = Boolean(state?.busy);
+    const busy = Boolean(state?.busy);
+    closeButton.disabled = busy;
+    options.disabled = busy;
     for (const input of fields.querySelectorAll("input")) {
-      input.disabled = Boolean(state?.busy) ||
-        (input.name === "caption" && !captionClasses.has(state?.selected?.class.toLowerCase()));
+      input.disabled = busy || (input.name === "caption" && !captionClasses.has(state?.selected?.class.toLowerCase()));
     }
+    editValue.disabled = !current || inputOf(current).disabled;
+    acceptEdit.disabled = cancelEdit.disabled = editValue.disabled;
+    markSet();
     state?.notify();
   }
 
@@ -68,6 +98,7 @@
     const edit = state.changes.get(object.row)?.get(key);
     if (edit !== undefined) return edit;
     const stored = object.properties[key];
+    if (stored === undefined) return "";
     if (key === "caption") return literal(stored);
     const value = stored.trim();
     return /^-?\d+(\.0+)?$/.test(value) ? String(Number(value)) : "";
@@ -101,7 +132,7 @@
             }
           }
         }
-        node.style.outline = object === state.selected ? "2px solid #3475cf" : "";
+        node.style.outline = object === state.selected ? "1px dashed #000" : "";
         node.style.outlineOffset = "-1px";
       }
     }
@@ -109,8 +140,8 @@
     const canResize = node && state.selected !== state.objects[0];
     state.handle.hidden = !canResize;
     if (canResize) {
-      state.handle.style.left = `${node.offsetLeft + node.offsetWidth - 7}px`;
-      state.handle.style.top = `${node.offsetTop + node.offsetHeight - 7}px`;
+      state.handle.style.left = `${node.offsetLeft + node.offsetWidth - 3}px`;
+      state.handle.style.top = `${node.offsetTop + node.offsetHeight - 3}px`;
     }
   }
 
@@ -120,8 +151,10 @@
     options.value = object.row;
     for (const input of fields.querySelectorAll("input")) {
       input.value = valueFor(object, input.name);
-      input.placeholder = input.value === "" ? "Inherited / default" : "";
+      input.placeholder = "";
     }
+    markSet();
+    setCurrent(current);
     repaint();
   }
 
@@ -158,11 +191,11 @@
       page.body.style.userSelect = "none";
       state.handle = page.createElement("div");
       Object.assign(state.handle.style, {
-        position: "absolute", width: "7px", height: "7px", background: "#3475cf",
-        border: "1px solid #fff", cursor: "nwse-resize", zIndex: "100", touchAction: "none",
+        position: "absolute", width: "6px", height: "6px", background: "#000",
+        border: "0", cursor: "nwse-resize", zIndex: "100", touchAction: "none",
       });
       const client = page.querySelector(".client");
-      client.style.backgroundImage = "radial-gradient(circle, #52627970 0.65px, transparent 0.85px)";
+      client.style.backgroundImage = "radial-gradient(circle, #000000 0.5px, transparent 0.75px)";
       client.style.backgroundSize = "8px 8px";
       client.append(state.handle);
       repaint();
@@ -216,33 +249,36 @@
     hitArea.addEventListener("lostpointercapture", stop);
   }
 
+  function openProperties(focus) {
+    windows().open(propertiesPane, false);
+    if (focus) options.focus();
+  }
+
   async function show(project, member, notify, refresh) {
     if (opening || dialog.open) return;
     opening = true;
     try {
       const result = await request("/api/designer/open", `${project}:${member.id}`);
       state = {
-        ...result, notify, refresh,
+        ...result, notify, refresh, project, member,
         query: new URLSearchParams({ project, asset: member.id }),
         changes: new Map(), busy: false,
       };
-      title.textContent = `Form Designer — ${member.name}`;
+      title.textContent = `Form Designer - ${member.name}`;
+      propertiesTitle.textContent = `Properties - ${member.name}`;
       options.replaceChildren(...state.objects.map(
         (object) => new Option(`${object.name} (${object.class})`, object.row),
       ));
       note("");
-      dialog.show();
-      window.workspaceWindows.sync();
-      document.querySelector(".workspace").inert = true;
-      projectControls.inert = true;
-      closeButton.focus();
+      if (!windows().propertiesHidden) openProperties(false);
+      windows().open(dialog, false);
+      title.focus({ preventScroll: true });
       showProperties("all");
       select(state.objects[0]);
       preview();
       sync();
     } catch (error) {
-      document.getElementById("member-status").textContent = error.message;
-      document.getElementById("member-status").hidden = false;
+      note(error.message, true);
     } finally {
       opening = false;
     }
@@ -280,36 +316,6 @@
     }
   }
 
-  function close() {
-    if (state?.busy) return;
-    if (state?.changes.size) {
-      note("Save or discard changes before closing.", true);
-      return;
-    }
-    dialog.close();
-    window.workspaceWindows.sync();
-    document.querySelector(".workspace").inert = false;
-    projectControls.inert = false;
-    surface.replaceChildren();
-    const notify = state?.notify;
-    state = null;
-    notify?.();
-  }
-
-  options.addEventListener("change", () => select(state.objects.find((object) => String(object.row) === options.value)));
-  fields.addEventListener("input", (event) => {
-    if (!state || state.busy || !event.target.name) return;
-    change(state.selected, event.target.name, event.target.value);
-    repaint();
-    sync();
-  });
-  saveButton.addEventListener("click", save);
-  closeButton.addEventListener("click", close);
-  document.getElementById("close-properties").addEventListener("click", () => {
-    propertiesPane.hidden = true;
-    window.workspaceWindows.saveLayout();
-    closeButton.focus();
-  });
   function discard() {
     if (!state || state.busy) return;
     const selected = state.selected;
@@ -320,13 +326,69 @@
     sync();
   }
 
-  discardButton.addEventListener("click", discard);
-  dialog.addEventListener("cancel", (event) => { event.preventDefault(); close(); });
+  function close() {
+    if (state?.busy) return;
+    if (state?.changes.size && !window.confirm(`Discard changes to ${state.member.name}?`)) return;
+    dialog.close();
+    propertiesPane.close();
+    surface.replaceChildren();
+    const notify = state?.notify;
+    state = null;
+    note("");
+    notify?.();
+  }
+
+  function commitEdit() {
+    if (!current || editValue.disabled) return;
+    const input = inputOf(current);
+    if (input.value === editValue.value) return;
+    input.value = editValue.value;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+
+  options.addEventListener("change", () => select(state.objects.find((object) => String(object.row) === options.value)));
+  fields.addEventListener("input", (event) => {
+    if (!state || state.busy || !event.target.name) return;
+    change(state.selected, event.target.name, event.target.value);
+    const row = event.target.closest("label");
+    if (row === current) editValue.value = event.target.value;
+    repaint();
+    sync();
+  });
+  fields.addEventListener("focusin", (event) => setCurrent(event.target.closest("label[data-property]")));
+  fields.addEventListener("pointerdown", (event) => {
+    const row = event.target.closest("label[data-property]");
+    if (row) setCurrent(row);
+  });
+  editValue.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      commitEdit();
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      setCurrent(current);
+    }
+  });
+  acceptEdit.addEventListener("click", commitEdit);
+  cancelEdit.addEventListener("click", () => setCurrent(current));
+  closeButton.addEventListener("click", close);
+  document.getElementById("close-properties").addEventListener("click", () => {
+    propertiesPane.close();
+    windows().propertiesHidden = true;
+    if (dialog.open) windows().activate(dialog);
+  });
   dialog.addEventListener("keydown", (event) => {
     if (event.key === "Escape") {
       event.preventDefault();
       close();
-    } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
+    } else if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === "s") {
+      event.preventDefault();
+      save();
+    }
+  });
+  propertiesPane.addEventListener("keydown", (event) => {
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === "s") {
       event.preventDefault();
       save();
     }
@@ -334,12 +396,17 @@
   window.formDesigner = {
     show, save, close, discard,
     properties() {
-      propertiesPane.hidden = false;
-      window.workspaceWindows.sync();
-      window.workspaceWindows.saveLayout();
-      options.focus();
+      if (!dialog.open) return;
+      windows().propertiesHidden = false;
+      openProperties(true);
+    },
+    hideProperties() {
+      propertiesPane.close();
+      windows().propertiesHidden = true;
     },
     get open() { return dialog.open; },
     get dirty() { return Boolean(state?.changes.size); },
+    get member() { return state?.member ?? null; },
+    get project() { return state?.project ?? null; },
   };
 })();

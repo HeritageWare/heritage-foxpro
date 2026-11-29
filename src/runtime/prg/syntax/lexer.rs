@@ -25,7 +25,7 @@ pub(super) enum Token<'a> {
 
 pub(super) type Line<'a> = Vec<Located<Token<'a>>>;
 
-pub(super) fn lex(source: &str) -> Result<Vec<Line<'_>>, Error> {
+pub(super) fn lex(source: &str, form_method: bool) -> Result<Vec<Line<'_>>, Error> {
     if source.len() > MAX_SOURCE_BYTES {
         return Err(Error::new(1, "source size limit exceeded"));
     }
@@ -76,7 +76,7 @@ pub(super) fn lex(source: &str) -> Result<Vec<Line<'_>>, Error> {
             }
             let (token, width) = match command_path(&tokens, rest) {
                 Some(path) => (Token::Path(path), path.len()),
-                None => lex_token(rest, line)?,
+                None => lex_token(rest, line, form_method)?,
             };
             tokens.push(Located { line, value: token });
             rest = rest[width..].trim_ascii_start();
@@ -121,7 +121,7 @@ fn command_path<'a>(tokens: &[Located<Token<'_>>], rest: &'a str) -> Option<&'a 
     .then_some(operand)
 }
 
-fn lex_token(rest: &str, line: usize) -> Result<(Token<'_>, usize), Error> {
+fn lex_token(rest: &str, line: usize, form_method: bool) -> Result<(Token<'_>, usize), Error> {
     let bytes = rest.as_bytes();
     let first = bytes[0];
     if matches!(first, b'\'' | b'"' | b'[') {
@@ -132,7 +132,7 @@ fn lex_token(rest: &str, line: usize) -> Result<(Token<'_>, usize), Error> {
             .map(|offset| offset + 1)
             .ok_or_else(|| Error::new(line, "unterminated character literal"))?;
         let value = &rest[1..end];
-        if !value.is_ascii() || value.contains('\0') {
+        if (!form_method && !value.is_ascii()) || value.contains('\0') {
             return Err(Error::new(
                 line,
                 "character literals must use ASCII without NUL",
@@ -159,6 +159,10 @@ fn lex_token(rest: &str, line: usize) -> Result<(Token<'_>, usize), Error> {
             if rest
                 .get(..spelling.len())
                 .is_some_and(|s| s.eq_ignore_ascii_case(spelling))
+                && (!matches!(token, Token::Value(_))
+                    || !bytes
+                        .get(spelling.len())
+                        .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_'))
             {
                 return Ok((token, spelling.len()));
             }

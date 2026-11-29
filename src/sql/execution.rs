@@ -3,7 +3,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use super::parser::*;
-use super::{Catalog, Column, Relation, Value};
+use super::{Column, QueryTables, Relation, Value};
 
 const MAX_ROWS: usize = 1_000_000;
 const MAX_COLUMNS: usize = 4_096;
@@ -12,7 +12,7 @@ const MAX_WORK: usize = 128 * 1024 * 1024;
 const MAX_RESULT_TEXT: usize = 32 * 1024 * 1024;
 const DECIMAL_UNIT: i128 = 10_000;
 
-pub(super) fn execute(query: &Query, catalog: &Catalog) -> Result<Relation, String> {
+pub(super) fn execute(query: &Query, catalog: &QueryTables) -> Result<Relation, String> {
     if let Some(top) = query.top {
         if !(1..=32_767).contains(&top) {
             return Err("SQL TOP must be between 1 and 32767".into());
@@ -441,7 +441,7 @@ impl Predicate<BoundScalar<'_>> {
 
 fn source_rows<'a>(
     source: &'a Source,
-    catalog: &'a Catalog,
+    catalog: &'a QueryTables,
     budget: &mut Budget,
 ) -> Result<Input<'a>, String> {
     match source {
@@ -975,10 +975,7 @@ mod tests {
     fn join_ignores_null_keys_and_preserves_machine_equivalent_padding() {
         let left = text_table(&[Value::Null, Value::Text(b"A ".to_vec())]);
         let right = text_table(&[Value::Null, Value::Text(b"A   ".to_vec())]);
-        let catalog = Catalog {
-            tables: [("L".into(), (None, left)), ("R".into(), (None, right))].into(),
-            ..Catalog::default()
-        };
+        let catalog = QueryTables([("L".into(), (None, left)), ("R".into(), (None, right))].into());
         let query = parse("SELECT * FROM l FULL JOIN r ON r.k=l.k ORDER BY 1,2").unwrap();
         let result = execute(&query, &catalog).unwrap();
         assert_eq!(result.columns[0].name, "K_A");
@@ -1012,10 +1009,7 @@ mod tests {
         .into_iter()
         .map(|(text, id)| vec![Value::Text(text.to_vec()), Value::Number(id * DECIMAL_UNIT)])
         .collect();
-        let catalog = Catalog {
-            tables: [("T".into(), (None, table))].into(),
-            ..Catalog::default()
-        };
+        let catalog = QueryTables([("T".into(), (None, table))].into());
         let query = parse("SELECT TOP 1 k FROM t ORDER BY 1,id DESC").unwrap();
         assert_eq!(
             execute(&query, &catalog).unwrap().rows,

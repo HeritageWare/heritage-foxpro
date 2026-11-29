@@ -137,6 +137,18 @@ pub(crate) fn load_pair(
     methods: bool,
     root: Option<&Path>,
 ) -> Result<Vec<Object>, Box<dyn Error>> {
+    let mut budget = 2 * MAX_FORM_BYTES;
+    load_pair_bounded(path, primary, extension, methods, root, &mut budget)
+}
+
+pub(super) fn load_pair_bounded(
+    path: &Path,
+    primary: &str,
+    extension: &str,
+    methods: bool,
+    root: Option<&Path>,
+    budget: &mut usize,
+) -> Result<Vec<Object>, Box<dyn Error>> {
     if !path
         .extension()
         .and_then(OsStr::to_str)
@@ -152,8 +164,10 @@ pub(crate) fn load_pair(
         sidecar = scoped_sidecar(root, path, extension)
             .ok_or_else(|| format!("missing .{extension} sidecar for {}", path.display()))?;
     }
-    let table = read_input(&scoped_path(path, root)?, MAX_FORM_BYTES)?;
-    let memo = read_input(&scoped_path(&sidecar, root)?, MAX_FORM_BYTES)?;
+    let table = read_input(&scoped_path(path, root)?, MAX_FORM_BYTES.min(*budget))?;
+    *budget -= table.len();
+    let memo = read_input(&scoped_path(&sidecar, root)?, MAX_FORM_BYTES.min(*budget))?;
+    *budget -= memo.len();
     let result = if methods {
         forms::parse_with_methods(&table, &memo)
     } else {
@@ -288,7 +302,9 @@ pub(crate) fn project_source(
             .iter()
             .filter(|object| object.base_class.eq_ignore_ascii_case("combobox"))
         {
-            if events::handler(&object.methods, "init").is_ok_and(|body| body.is_some()) {
+            if events::method(&object.methods, "init")
+                .is_ok_and(|body| body.is_some_and(|method| method.compile().is_ok()))
+            {
                 if !identifier(&object.name) || initializers.len() == MAX_INITIALIZERS {
                     return Err("Unsupported form options.".into());
                 }
@@ -320,18 +336,8 @@ fn form_libraries(
         .map(|object| object.class_location.as_str())
         .filter(|location| !location.is_empty())
     {
-        let parent = owner.parent().ok_or("Missing form folder.")?;
         let name = location.rsplit(['\\', '/']).next().unwrap_or(location);
-        let library = resolve(root, parent, location)
-            .or_else(|| {
-                let mut matches = members.iter().copied().filter(|path| {
-                    path.file_name()
-                        .and_then(|file| file.to_str())
-                        .is_some_and(|file| file.eq_ignore_ascii_case(name))
-                });
-                let first = matches.next()?;
-                matches.all(|path| path == first).then(|| first.to_owned())
-            })
+        let library = resolve_class_library(root, owner, location, members)
             .ok_or_else(|| format!("Missing class library {name}."))?;
         if libraries.contains(&library) {
             continue;
@@ -345,6 +351,24 @@ fn form_libraries(
     }
     Ok(())
 }
+pub(super) fn resolve_class_library(
+    root: &Path,
+    owner: &Path,
+    location: &str,
+    members: &[&Path],
+) -> Option<PathBuf> {
+    let name = location.rsplit(['\\', '/']).next()?;
+    resolve(root, owner.parent()?, location).or_else(|| {
+        let mut matches = members.iter().copied().filter(|path| {
+            path.file_name()
+                .and_then(|file| file.to_str())
+                .is_some_and(|file| file.eq_ignore_ascii_case(name))
+        });
+        let first = matches.next()?;
+        matches.all(|path| path == first).then(|| first.to_owned())
+    })
+}
+
 fn form_binding(
     root: &Path,
     form: &Path,

@@ -9,7 +9,8 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use heritage_foxpro::{prg, text::decode_windows_1252};
+use super::source_editor::decode_source;
+use heritage_foxpro::{data_session::DataSession, prg};
 
 use super::paths::{MAX_DBF_BYTES, has_extension, read_input, resolve};
 
@@ -31,19 +32,31 @@ pub(crate) struct FormExecution {
 }
 
 impl FormExecution {
+    pub(crate) fn with_data_session(data: DataSession) -> Self {
+        Self {
+            procedural: prg::ProceduralState::with_data_session(data),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn data_session(&self) -> DataSession {
+        self.procedural.data_session()
+    }
+
     pub(crate) fn run_method(
         &mut self,
         program: &prg::FormMethod,
         method: &str,
         event: Option<prg::FormErrorEvent<'_>>,
         object_handler: bool,
-        captions: &mut prg::FormCaptions,
+        receiver: prg::FormObject,
+        objects: &mut dyn prg::FormHost,
     ) -> Result<(), prg::Error> {
         program.run_in_session(
             method,
             event,
             object_handler,
-            captions,
+            receiver,
             prg::FormMethodSession {
                 procedural: &mut self.procedural,
                 host: self
@@ -51,6 +64,7 @@ impl FormExecution {
                     .as_mut()
                     .map(|project| project as &mut dyn prg::ProjectHost),
                 output: &mut self.output,
+                objects,
             },
         )
     }
@@ -99,7 +113,7 @@ pub(crate) fn run(
     path: PathBuf,
     output: &mut dyn Write,
 ) -> Result<Option<LaunchedForms>, Box<dyn Error>> {
-    run_with_events(root, directory, path, output, None)
+    run_with_events(root, directory, path, output, None, DataSession::default())
 }
 
 pub(crate) fn run_with_events(
@@ -108,8 +122,10 @@ pub(crate) fn run_with_events(
     path: PathBuf,
     output: &mut dyn Write,
     events: Option<(PumpForms, Arc<AtomicBool>)>,
+    data: DataSession,
 ) -> Result<Option<LaunchedForms>, Box<dyn Error>> {
     let mut program = ProjectProgram::new(root, directory);
+    program.data = data;
     if let Some((pump, clear)) = events {
         program.pump = Some(pump);
         program.clear = Some(clear);
@@ -143,6 +159,24 @@ impl Write for EventOutput {
     }
 }
 
+pub(crate) struct CommandTables(ProjectProgram);
+
+impl CommandTables {
+    pub(crate) fn new(root: &Path, directory: &Path) -> Self {
+        Self(ProjectProgram::new(root, directory))
+    }
+}
+
+impl prg::ProjectHost for CommandTables {
+    fn execute(&mut self, _: prg::ProjectCommand<'_>, _: &mut dyn Write) -> Result<(), String> {
+        Err("Project execution is unavailable in the Command Window.".into())
+    }
+
+    fn read_table(&mut self, operand: &str) -> Result<Vec<u8>, String> {
+        self.0.read_table_from(operand, "")
+    }
+}
+
 struct ProjectProgram {
     root: PathBuf,
     directory: PathBuf,
@@ -155,6 +189,7 @@ struct ProjectProgram {
     clear: Option<Arc<AtomicBool>>,
     pumped: bool,
     interactive: bool,
+    data: DataSession,
 }
 
 impl ProjectProgram {
@@ -171,6 +206,7 @@ impl ProjectProgram {
             clear: None,
             pumped: false,
             interactive: false,
+            data: DataSession::default(),
         }
     }
 
@@ -178,6 +214,7 @@ impl ProjectProgram {
         let mut project = Self::new(&self.root, &self.directory);
         project.interactive = true;
         project.clear = self.clear.clone();
+        project.data = self.data.clone();
         FormExecution {
             procedural,
             project: Some(project),
@@ -191,8 +228,10 @@ impl ProjectProgram {
         output: &mut dyn Write,
     ) -> Result<prg::ProceduralState, Box<dyn Error>> {
         let entry = self.open(path)?;
-        let result = prg::run_project_startup(&entry.source, &entry.name, self, output)
-            .map_err(|error| error.with_program(entry.name));
+        let data = self.data.clone();
+        let result =
+            prg::run_project_startup_in_session(&entry.source, &entry.name, self, output, data)
+                .map_err(|error| error.with_program(entry.name));
         self.stack.pop();
         Ok(result?)
     }
@@ -211,12 +250,10 @@ impl ProjectProgram {
             .unwrap_or_else(|_| Path::new(path.file_name().unwrap_or_default()))
             .to_string_lossy()
             .into_owned();
+        let text = decode_source(&source)?;
         self.source_bytes_left -= source.len();
         self.stack.push(path);
-        Ok(prg::ProjectSource {
-            name,
-            source: decode_windows_1252(&source),
-        })
+        Ok(prg::ProjectSource { name, source: text })
     }
 
     fn resolve(&self, operand: &str, extension: &str) -> Result<PathBuf, String> {

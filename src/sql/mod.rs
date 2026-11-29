@@ -6,6 +6,9 @@ mod parser;
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
+use std::sync::Arc;
+
+use crate::data_session::DataSession;
 
 use crate::dbf;
 
@@ -52,7 +55,7 @@ impl Error for SqlError {}
 
 #[derive(Debug, Default)]
 pub struct Catalog {
-    tables: HashMap<String, (Option<String>, Relation)>,
+    tables: HashMap<String, (Option<String>, Arc<dbf::Table<'static>>)>,
     cells: usize,
     input_bytes: usize,
 }
@@ -64,12 +67,26 @@ impl Catalog {
         name: &str,
         bytes: &[u8],
     ) -> Result<(), SqlError> {
+        if bytes.len() > MAX_TEXT_BYTES {
+            return Err(SqlError(format!("{name}: SQL input byte limit exceeded")));
+        }
+        let table =
+            dbf::Table::parse(bytes).map_err(|error| SqlError(format!("{name}: {error}")))?;
+        self.insert_table(database, name, Arc::new(table.into_owned()))
+    }
+
+    /// Add a parsed table, including an open work area's immutable table image.
+    pub fn insert_table(
+        &mut self,
+        database: Option<&str>,
+        name: &str,
+        table: Arc<dbf::Table<'static>>,
+    ) -> Result<(), SqlError> {
         let fail = |reason: &str| SqlError(format!("{name}: {reason}"));
         let name = name.to_ascii_uppercase();
         if self.tables.contains_key(&name) {
             return Err(fail("duplicate SQL table name"));
         }
-        let table = dbf::Table::parse(bytes).map_err(|error| fail(&error.to_string()))?;
         if table.code_page_mark != 0 && table.code_page() != Some(1252) {
             return Err(fail(
                 "SQL currently requires Windows-1252 or an unmarked table",
@@ -83,62 +100,77 @@ impl Catalog {
             .ok_or_else(|| fail("SQL input cell limit exceeded"))?;
         let input_bytes = self
             .input_bytes
-            .checked_add(bytes.len())
+            .checked_add(table.storage_bytes())
             .filter(|&count| count <= MAX_TEXT_BYTES)
             .ok_or_else(|| fail("SQL input byte limit exceeded"))?;
-        let columns = table
-            .fields
-            .iter()
-            .map(|field| Column {
-                name: field.name.to_ascii_uppercase(),
-                kind: field.kind,
-                width: field.width,
-                scale: field.decimals,
-                nullable: field.nullable(),
-            })
-            .collect();
-        let mut rows = Vec::new();
-        for record in table.records().filter(|record| !record.deleted) {
-            let mut values = Vec::with_capacity(table.fields.len());
-            for field in &table.fields {
-                let raw = record
-                    .value(field)
-                    .map_err(|error| fail(&error.to_string()))?;
-                let value = match raw {
-                    dbf::Value::Null => Value::Null,
-                    dbf::Value::Bytes(raw) => match field.kind {
-                        b'N' | b'F' => Value::Number(
-                            decimal(raw)
-                                .map_err(|reason| fail(&format!("{}: {reason}", field.name)))?,
-                        ),
-                        b'D' => {
-                            Value::Date(raw.try_into().map_err(|_| fail("invalid Date width"))?)
-                        }
-                        _ => Value::Text(raw.to_vec()),
-                    },
-                    dbf::Value::Integer(value) => Value::Number(i128::from(value) * 10_000),
-                    dbf::Value::Currency(value) => Value::Currency(value),
-                    dbf::Value::Logical(value) => value.map_or(Value::Null, Value::Logical),
-                };
-                values.push(value);
-            }
-            rows.push(values);
-        }
-        self.tables.insert(
-            name.clone(),
-            (
-                database.map(str::to_ascii_uppercase),
-                Relation { columns, rows },
-            ),
-        );
+        self.tables
+            .insert(name, (database.map(str::to_ascii_uppercase), table));
         self.cells = cells;
         self.input_bytes = input_bytes;
         Ok(())
     }
 
+    fn materialize(&self, names: Vec<&str>, deleted: bool) -> Result<QueryTables, SqlError> {
+        let mut relations = HashMap::new();
+        for name in names {
+            let (database, table) = self
+                .tables
+                .get(name)
+                .ok_or_else(|| SqlError(format!("unknown table {name}")))?;
+            let relation = materialize(table, name, deleted)?;
+            relations.insert(name.to_owned(), (database.clone(), relation));
+        }
+        Ok(QueryTables(relations))
+    }
+}
+
+fn materialize(table: &dbf::Table<'_>, name: &str, deleted: bool) -> Result<Relation, SqlError> {
+    let fail = |reason: &str| SqlError(format!("{name}: {reason}"));
+    let columns = table
+        .fields
+        .iter()
+        .map(|field| Column {
+            name: field.name.to_ascii_uppercase(),
+            kind: field.kind,
+            width: field.width,
+            scale: field.decimals,
+            nullable: field.nullable(),
+        })
+        .collect();
+    let mut rows = Vec::new();
+    for record in table.records().filter(|record| !deleted || !record.deleted) {
+        let mut values = Vec::with_capacity(table.fields.len());
+        for field in &table.fields {
+            let raw = record
+                .value(field)
+                .map_err(|error| fail(&error.to_string()))?;
+            let value = match raw {
+                dbf::Value::Null => Value::Null,
+                dbf::Value::Bytes(raw) => match field.kind {
+                    b'N' | b'F' => Value::Number(
+                        decimal(raw)
+                            .map_err(|reason| fail(&format!("{}: {reason}", field.name)))?,
+                    ),
+                    b'D' => Value::Date(raw.try_into().map_err(|_| fail("invalid Date width"))?),
+                    _ => Value::Text(raw.to_vec()),
+                },
+                dbf::Value::Integer(value) => Value::Number(i128::from(value) * 10_000),
+                dbf::Value::Currency(value) => Value::Currency(value),
+                dbf::Value::Logical(value) => value.map_or(Value::Null, Value::Logical),
+            };
+            values.push(value);
+        }
+        rows.push(values);
+    }
+    Ok(Relation { columns, rows })
+}
+
+pub(super) struct QueryTables(HashMap<String, (Option<String>, Relation)>);
+
+impl QueryTables {
     pub(super) fn lookup(&self, database: Option<&str>, name: &str) -> Result<&Relation, String> {
         let (actual_database, relation) = self
-            .tables
+            .0
             .get(name)
             .ok_or_else(|| format!("unknown table {name}"))?;
         if let Some(database) = database
@@ -177,8 +209,23 @@ impl Select {
         tables
     }
 
+    /// Execute with SET DELETED OFF.
     pub fn execute(&self, catalog: &Catalog) -> Result<Relation, SqlError> {
-        execution::execute(&self.0, catalog).map_err(SqlError)
+        self.execute_with_deleted(catalog, false)
+    }
+
+    /// Execute using the session's SET DELETED setting at query start.
+    pub fn execute_in_session(
+        &self,
+        catalog: &Catalog,
+        data: &DataSession,
+    ) -> Result<Relation, SqlError> {
+        self.execute_with_deleted(catalog, data.deleted())
+    }
+
+    fn execute_with_deleted(&self, catalog: &Catalog, deleted: bool) -> Result<Relation, SqlError> {
+        let tables = catalog.materialize(self.tables(), deleted)?;
+        execution::execute(&self.0, &tables).map_err(SqlError)
     }
 }
 

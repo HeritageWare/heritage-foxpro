@@ -4,205 +4,381 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; base-uri 'none'; object-src 'none'; form-action 'none'">
-  <title>Visual FoxPro Project Manager · HeritageWare</title>
+  <title>Heritage FoxPro</title>
   <link rel="stylesheet" href="/ide.css">
   <script src="/workspace-windows.js" defer></script>
   <script src="/designer.js" defer></script>
+  <script src="/code-editor.js" defer></script>
   <script src="/ide.js" defer></script>
   <script src="/coverage.js" defer></script>
   <script src="/menus.js" defer></script>
 </head>
 <body>
   <div class="window-chrome" id="window-chrome" hidden>
-    <span>Heritage FoxPro</span>
+    <svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-app-exe"/></svg>
+    <span class="window-chrome-title">Heritage FoxPro</span>
     <div class="window-actions" aria-label="Window controls">
-      <button type="button" data-window="minimize" aria-label="Minimize">−</button>
-      <button type="button" data-window="zoom" aria-label="Zoom window">□</button>
-      <button type="button" data-window="close" aria-label="Close window">×</button>
+      <button type="button" class="caption-button" data-window="minimize" aria-label="Minimize"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-minimize"/></svg></button>
+      <button type="button" class="caption-button" data-window="zoom" aria-label="Zoom window"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-maximize"/></svg></button>
+      <button type="button" class="caption-button caption-close" data-window="close" aria-label="Close window"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-close-x"/></svg></button>
     </div>
   </div>
   <nav id="workspace-menus" aria-label="Application menu" role="menubar"></nav>
-  <header class="app-header">
-    <div id="toolbar-dock-top" class="toolbar-dock">
-      <div id="standard-tools" class="workspace-toolbar" role="group" aria-label="Standard" data-workspace-window data-dock-home="toolbar-dock-top">
-        <span class="toolbar-handle" data-window-handle><span>Standard</span></span>
-        <div class="toolbar-content">
-          <div class="toolbar-group" role="group" aria-label="File tools">
-            <button type="button" data-toolbar-action="new" disabled>New</button>
-            <button type="button" data-toolbar-action="open" disabled>Open…</button>
-            <button type="button" data-toolbar-action="save" disabled>Save</button>
-          </div>
-          <div class="toolbar-group" role="group" aria-label="Workspace tools">
-            <button id="show-command" type="button" data-toolbar-action="command">Command Window</button>
-          </div>
-        </div>
-        <button class="dock-toggle" type="button" data-dock-toggle>Float</button>
-      </div>
-      <div id="form-designer-tools" class="workspace-toolbar" role="group" aria-label="Form Designer toolbar" data-workspace-window data-dock-home="toolbar-dock-top" hidden>
-        <span class="toolbar-handle" data-window-handle><span>Form Designer</span></span>
-        <div class="toolbar-group toolbar-content">
-          <button type="button" data-toolbar-action="run-form" disabled>Run Form</button>
-          <button type="button" data-toolbar-action="properties" disabled>Properties</button>
-          <button type="button" disabled title="Data Environment Designer is pending">Data Environment</button>
-        </div>
-        <button class="dock-toggle" type="button" data-dock-toggle>Float</button>
-      </div>
-      <div id="form-controls" class="workspace-toolbar" role="group" aria-label="Form Controls" data-workspace-window data-dock-home="toolbar-dock-top" hidden>
-        <span class="toolbar-handle" data-window-handle><span>Form Controls</span></span>
-        <div class="toolbar-group toolbar-content">
-          <span class="designer-pointer">Select Objects</span>
-          <button type="button" disabled title="Insert Label is pending">Label</button>
-          <button type="button" disabled title="Insert Text Box is pending">Text Box</button>
-          <button type="button" disabled title="Insert Edit Box is pending">Edit Box</button>
-          <button type="button" disabled title="Insert Command Button is pending">Command Button</button>
-          <button type="button" disabled title="Insert Check Box is pending">Check Box</button>
-          <button type="button" disabled title="Insert Combo Box is pending">Combo Box</button>
-          <button type="button" disabled title="Insert List Box is pending">List Box</button>
-        </div>
-        <button class="dock-toggle" type="button" data-dock-toggle>Float</button>
-      </div>
-    </div>
-    <div class="project-controls">
-      <label for="project-picker">Project</label>
-      <select id="project-picker" disabled>
-        <option value="">Loading projects…</option>
-      </select>
-      <button id="run-project" type="button" hidden>Run Project</button>
-    </div>
-  </header>
 
-  <div class="workspace-row">
+  <div id="toolbar-dock-top" class="toolbar-dock toolbar-dock-top">
+    <div id="standard-tools" class="workspace-toolbar" role="toolbar" aria-label="Standard" data-dock-home="toolbar-dock-top">
+      <span class="toolbar-handle" data-window-handle><span class="toolbar-title">Standard</span></span>
+      <button type="button" class="toolbar-close caption-button" data-toolbar-close aria-label="Close Standard"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-close-x"/></svg></button>
+      <div class="toolbar-content">
+        <div class="toolbar-group" role="group" aria-label="File tools">
+          <button type="button" class="tool" data-toolbar-action="new" aria-label="New" title="New"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-new"/></svg></button>
+          <button type="button" class="tool" data-toolbar-action="open" aria-label="Open" title="Open"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-open"/></svg></button>
+          <button type="button" class="tool" data-toolbar-action="save" aria-label="Save" title="Save"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-save"/></svg></button>
+        </div>
+        <div class="toolbar-group" role="group" aria-label="Print tools">
+          <button type="button" class="tool" data-toolbar-action="print" aria-label="Print One Copy" title="Print One Copy"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-print"/></svg></button>
+          <button type="button" class="tool" data-toolbar-action="print-preview" aria-label="Print Preview" title="Print Preview"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-print-preview"/></svg></button>
+        </div>
+        <div class="toolbar-group" role="group" aria-label="Clipboard tools">
+          <button type="button" class="tool" data-toolbar-action="cut" aria-label="Cut" title="Cut"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-cut"/></svg></button>
+          <button type="button" class="tool" data-toolbar-action="copy" aria-label="Copy" title="Copy"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-copy"/></svg></button>
+          <button type="button" class="tool" data-toolbar-action="paste" aria-label="Paste" title="Paste"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-paste"/></svg></button>
+        </div>
+        <div class="toolbar-group" role="group" aria-label="History tools">
+          <button type="button" class="tool" data-toolbar-action="undo" aria-label="Undo" title="Undo"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-undo"/></svg></button>
+          <button type="button" class="tool" data-toolbar-action="redo" aria-label="Redo" title="Redo"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-redo"/></svg></button>
+        </div>
+        <div class="toolbar-group" role="group" aria-label="Program tools">
+          <button type="button" class="tool" data-toolbar-action="run-current" aria-label="Run" title="Run"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-run"/></svg></button>
+          <button type="button" class="tool" data-toolbar-action="modify-form" aria-label="Modify Form" title="Modify Form"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-modify-form"/></svg></button>
+        </div>
+        <div class="toolbar-group toolbar-combo" role="group" aria-label="Database tools">
+          <select id="database-combo" class="win-combo" aria-label="Database" title="Database" disabled>
+            <option value=""></option>
+          </select>
+        </div>
+        <div class="toolbar-group" role="group" aria-label="Window tools">
+          <button type="button" class="tool" id="show-command" data-toolbar-action="command-toggle" aria-label="Command Window" title="Command Window"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-command-window"/></svg></button>
+          <button type="button" class="tool" data-toolbar-action="data-session" aria-label="Data Session Window" title="Data Session Window"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-data-session"/></svg></button>
+          <button type="button" class="tool" data-toolbar-action="properties-toggle" aria-label="Properties Window" title="Properties Window"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-properties"/></svg></button>
+          <button type="button" class="tool" data-toolbar-action="code-references" aria-label="Code References" title="Code References"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-code-references"/></svg></button>
+        </div>
+        <div class="toolbar-group" role="group" aria-label="Tool windows">
+          <button type="button" class="tool" data-toolbar-action="class-browser" aria-label="Class Browser" title="Class Browser"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-class-browser"/></svg></button>
+          <button type="button" class="tool" data-toolbar-action="component-gallery" aria-label="Component Gallery" title="Component Gallery"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-component-gallery"/></svg></button>
+          <button type="button" class="tool" data-toolbar-action="task-pane" aria-label="Task Pane Manager" title="Task Pane Manager"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-task-pane"/></svg></button>
+          <button type="button" class="tool" data-toolbar-action="toolbox" aria-label="Toolbox" title="Toolbox"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-toolbox"/></svg></button>
+        </div>
+      </div>
+    </div>
+
+    <div id="form-designer-tools" class="workspace-toolbar" role="toolbar" aria-label="Form Designer" data-dock-home="toolbar-dock-top" data-designer-toolbar hidden>
+      <span class="toolbar-handle" data-window-handle><span class="toolbar-title">Form Designer</span></span>
+      <button type="button" class="toolbar-close caption-button" data-toolbar-close aria-label="Close Form Designer"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-close-x"/></svg></button>
+      <div class="toolbar-content">
+        <div class="toolbar-group" role="group" aria-label="Form tools">
+          <button type="button" class="tool" data-toolbar-action="tab-order" aria-label="Set Tab Order" title="Set Tab Order"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-tab-order"/></svg></button>
+          <button type="button" class="tool" data-toolbar-action="data-environment" aria-label="Data Environment" title="Data Environment"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-data-environment"/></svg></button>
+          <button type="button" class="tool" data-toolbar-action="properties-toggle" aria-label="Properties Window" title="Properties Window"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-properties"/></svg></button>
+          <button type="button" class="tool" data-toolbar-action="code-window" aria-label="Code Window" title="Code Window"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-code-window"/></svg></button>
+        </div>
+        <div class="toolbar-group" role="group" aria-label="Designer toolbars">
+          <button type="button" class="tool" data-toolbar-action="toggle-form-controls" aria-label="Form Controls Toolbar" title="Form Controls Toolbar"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-form-controls"/></svg></button>
+          <button type="button" class="tool" data-toolbar-action="color-palette" aria-label="Color Palette Toolbar" title="Color Palette Toolbar"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-color-palette"/></svg></button>
+          <button type="button" class="tool" data-toolbar-action="layout-toolbar" aria-label="Layout Toolbar" title="Layout Toolbar"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-layout-toolbar"/></svg></button>
+        </div>
+        <div class="toolbar-group" role="group" aria-label="Builders">
+          <button type="button" class="tool" data-toolbar-action="form-builder" aria-label="Form Builder" title="Form Builder"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-form-builder"/></svg></button>
+          <button type="button" class="tool" data-toolbar-action="auto-format" aria-label="AutoFormat" title="AutoFormat"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-auto-format"/></svg></button>
+        </div>
+      </div>
+    </div>
+
+    <div id="form-controls" class="workspace-toolbar" role="toolbar" aria-label="Form Controls" data-dock-home="toolbar-dock-top" data-designer-toolbar hidden>
+      <span class="toolbar-handle" data-window-handle><span class="toolbar-title">Form Controls</span></span>
+      <button type="button" class="toolbar-close caption-button" data-toolbar-close aria-label="Close Form Controls"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-close-x"/></svg></button>
+      <div class="toolbar-content">
+        <div class="toolbar-group" role="group" aria-label="Selection">
+          <button type="button" class="tool" aria-label="Select Objects" title="Select Objects" aria-pressed="true"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-ctl-pointer"/></svg></button>
+        </div>
+        <div class="toolbar-group" role="group" aria-label="Controls">
+          <button type="button" class="tool" disabled aria-label="Label" title="Label"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-ctl-label"/></svg></button>
+          <button type="button" class="tool" disabled aria-label="Text Box" title="Text Box"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-ctl-textbox"/></svg></button>
+          <button type="button" class="tool" disabled aria-label="Edit Box" title="Edit Box"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-ctl-editbox"/></svg></button>
+          <button type="button" class="tool" disabled aria-label="Command Button" title="Command Button"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-ctl-command"/></svg></button>
+          <button type="button" class="tool" disabled aria-label="Check Box" title="Check Box"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-ctl-checkbox"/></svg></button>
+          <button type="button" class="tool" disabled aria-label="Combo Box" title="Combo Box"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-ctl-combo"/></svg></button>
+          <button type="button" class="tool" disabled aria-label="List Box" title="List Box"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-ctl-list"/></svg></button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="desktop-row">
     <div id="toolbar-dock-left" class="toolbar-dock toolbar-dock-side"></div>
-  <main class="workspace">
-    <aside class="navigator panel" aria-labelledby="navigator-title">
-      <header class="navigator-header">
-        <div class="section-heading">
-          <h1 id="navigator-title">Project Manager</h1>
-          <span id="member-count" class="member-count" hidden></span>
-        </div>
-        <p id="project-path" class="project-path" hidden></p>
-        <div id="project-tabs" class="project-tabs" role="group" aria-label="Project categories" hidden>
-          <button type="button" data-category="All" aria-pressed="true">All</button>
-          <button type="button" data-category="Data" aria-pressed="false">Data</button>
-          <button type="button" data-category="Documents" aria-pressed="false">Documents</button>
-          <button type="button" data-category="Classes" aria-pressed="false">Classes</button>
-          <button type="button" data-category="Code" aria-pressed="false">Code</button>
-          <button type="button" data-category="Other" aria-pressed="false">Other</button>
-        </div>
-        <label class="sr-only" for="member-search">Search project members</label>
-        <input id="member-search" type="search" placeholder="Search members" autocomplete="off" disabled>
-      </header>
-      <div class="project-body">
-        <nav id="member-list" class="member-list" aria-label="Project members"></nav>
-        <div id="project-actions" class="project-actions" role="group" aria-label="Project actions" hidden>
-          <button type="button" disabled title="New File is pending">New</button>
-          <button type="button" data-toolbar-action="project-add" disabled>Add</button>
-          <button id="modify-member" type="button" disabled>Modify</button>
-          <button id="browse-member" type="button" hidden>Browse</button>
-          <button id="run-member" type="button" disabled>Run</button>
-          <button type="button" data-toolbar-action="project-remove" disabled>Remove</button>
-          <button type="button" data-toolbar-action="project-plan" disabled>Build…</button>
-        </div>
+    <main id="screen" class="screen" aria-label="_SCREEN">
+      <div id="screen-output" class="screen-output" role="log" aria-label="_SCREEN output" tabindex="-1"></div>
+      <div id="form-session" class="form-session" role="group" aria-label="Form session" hidden>
+        <a id="output-link" class="output-link" target="_blank" rel="noopener noreferrer" hidden>Open interactive form</a>
+        <span id="other-active-forms"></span>
+        <button id="clear-events" type="button" class="win-button" hidden>Clear Events</button>
       </div>
-      <p id="project-status" class="navigator-status" role="status">Loading projects…</p>
-    </aside>
 
-    <section class="inspector panel" aria-labelledby="member-title">
-      <header class="inspector-header">
-        <div class="member-heading">
-          <p id="member-kind" class="member-kind" hidden></p>
-          <h2 id="member-title">Member Details</h2>
+      <dialog id="project-manager" class="mdi-window" aria-labelledby="project-title">
+        <header class="mdi-titlebar">
+          <svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-folder-open"/></svg>
+          <h2 id="project-title" class="mdi-title" data-window-handle>Project Manager</h2>
+          <div class="mdi-controls">
+            <button type="button" id="close-project" class="caption-button" aria-label="Close Project Manager"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-close-x"/></svg></button>
+          </div>
+        </header>
+        <div class="mdi-body pm-body">
+          <div class="pm-tabstrip">
+            <div id="project-tabs" class="win-tabs" role="tablist" aria-label="Project categories">
+              <button type="button" role="tab" data-category="All" aria-selected="true" aria-controls="member-tree">All</button>
+              <button type="button" role="tab" data-category="Data" aria-selected="false" aria-controls="member-tree" tabindex="-1">Data</button>
+              <button type="button" role="tab" data-category="Documents" aria-selected="false" aria-controls="member-tree" tabindex="-1">Documents</button>
+              <button type="button" role="tab" data-category="Classes" aria-selected="false" aria-controls="member-tree" tabindex="-1">Classes</button>
+              <button type="button" role="tab" data-category="Code" aria-selected="false" aria-controls="member-tree" tabindex="-1">Code</button>
+              <button type="button" role="tab" data-category="Other" aria-selected="false" aria-controls="member-tree" tabindex="-1">Other</button>
+            </div>
+            <button type="button" id="project-collapse" class="pm-collapse" aria-label="Collapse Project Manager" aria-expanded="true" title="Collapse"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-collapse-up"/></svg></button>
+          </div>
+          <div id="project-panel" class="pm-panel">
+            <div class="pm-main">
+              <ul id="member-tree" class="tree" role="tree" aria-label="Project members"></ul>
+              <div id="project-actions" class="pm-buttons" role="group" aria-label="Project actions">
+                <button type="button" class="win-button" disabled title="New File is pending">New…</button>
+                <button type="button" class="win-button" data-toolbar-action="project-add">Add…</button>
+                <button type="button" class="win-button" id="modify-member" disabled>Modify</button>
+                <button type="button" class="win-button" id="context-member" disabled>Run</button>
+                <button type="button" class="win-button" data-toolbar-action="project-remove">Remove…</button>
+                <button type="button" class="win-button" data-toolbar-action="project-plan">Build…</button>
+              </div>
+            </div>
+            <div class="pm-footer">
+              <div class="pm-field"><span>Description:</span><output id="member-description" class="sunken-field"></output></div>
+              <div class="pm-field"><span>Path:</span><output id="member-path" class="sunken-field"></output></div>
+            </div>
+          </div>
+          <p id="project-status" class="sr-only" role="status"></p>
         </div>
-      </header>
-      <ul id="member-flags" class="member-flags" aria-label="Member details" hidden></ul>
-      <div class="view-header">
-        <h3 id="view-title">Inspector</h3>
-      </div>
-      <div id="member-view" class="member-view">
-        <p id="member-status" class="view-status" role="status">Select a project member to inspect it.</p>
-        <pre id="asset-text" class="asset-text" tabindex="0" aria-labelledby="view-title" hidden></pre>
-        <div id="form-preview" class="form-preview" hidden></div>
-      </div>
-    </section>
+      </dialog>
 
-    <section class="output panel" aria-labelledby="output-title">
-      <header class="output-header">
-        <h2 id="output-title">Output</h2>
-        <p id="output-status" class="output-status" role="status">No run output yet.</p>
-      </header>
-      <div id="output-diagnostic" aria-live="polite"></div>
-      <pre id="output-text" class="output-text" tabindex="0" aria-labelledby="output-title" hidden></pre>
-      <button id="clear-events" type="button" hidden>Clear Events</button>
-      <div id="other-active-forms"></div>
-      <a id="output-link" class="output-link" target="_blank" rel="noopener noreferrer" hidden>Open interactive form in a new tab</a>
-    </section>
-  </main>
+      <dialog id="command-window" class="mdi-window tool-window" aria-labelledby="command-title">
+        <header class="mdi-titlebar">
+          <h2 id="command-title" class="mdi-title" data-window-handle>Command</h2>
+          <div class="mdi-controls">
+            <button type="button" id="hide-command" class="caption-button" aria-label="Close Command Window"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-close-x"/></svg></button>
+          </div>
+        </header>
+        <div class="mdi-body command-body">
+          <textarea id="command-input" aria-label="Visual FoxPro command" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off"></textarea>
+        </div>
+      </dialog>
+
+      <dialog id="form-designer" class="mdi-window" aria-labelledby="designer-title">
+        <header class="mdi-titlebar">
+          <svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-form-scx"/></svg>
+          <h2 id="designer-title" class="mdi-title" data-window-handle>Form Designer</h2>
+          <div class="mdi-controls">
+            <button type="button" class="caption-button" data-mdi-minimize aria-label="Minimize Form Designer"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-minimize"/></svg></button>
+            <button type="button" class="caption-button" data-mdi-maximize aria-label="Maximize Form Designer"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-maximize"/></svg></button>
+            <button type="button" id="designer-close" class="caption-button" aria-label="Close Form Designer"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-close-x"/></svg></button>
+          </div>
+        </header>
+        <div class="mdi-body designer-body">
+          <div id="designer-surface" class="designer-surface"></div>
+        </div>
+      </dialog>
+
+      <dialog id="designer-properties" class="mdi-window tool-window properties-window" aria-labelledby="properties-title">
+        <header class="mdi-titlebar">
+          <h2 id="properties-title" class="mdi-title" data-window-handle>Properties</h2>
+          <div class="mdi-controls">
+            <button type="button" id="close-properties" class="caption-button" aria-label="Close Properties"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-close-x"/></svg></button>
+          </div>
+        </header>
+        <div class="mdi-body props-body">
+          <label class="sr-only" for="designer-object">Object</label>
+          <select id="designer-object" class="win-combo props-object"></select>
+          <div class="win-tabs props-tabs" role="tablist" aria-label="Property categories">
+            <button type="button" role="tab" data-property-view="all" aria-selected="true">All</button>
+            <button type="button" role="tab" disabled title="Data properties are pending">Data</button>
+            <button type="button" role="tab" disabled title="Methods and events editing is pending">Methods</button>
+            <button type="button" role="tab" data-property-view="layout" aria-selected="false" tabindex="-1">Layout</button>
+            <button type="button" role="tab" disabled title="Other properties are pending">Other</button>
+            <button type="button" role="tab" disabled title="Favorites are pending">Favorites</button>
+          </div>
+          <div class="props-panel">
+            <div class="props-editbar" role="group" aria-label="Property value editor">
+              <button type="button" id="property-cancel" class="editbar-button" aria-label="Discard property edit" title="Discard"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-cancel-x"/></svg></button>
+              <button type="button" id="property-accept" class="editbar-button" aria-label="Accept property value" title="Accept"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-accept-check"/></svg></button>
+              <button type="button" class="editbar-button" disabled aria-label="Expression Builder" title="Expression Builder is pending"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-fx-expr"/></svg></button>
+              <input id="property-value" class="editbar-input" aria-label="Property value" autocomplete="off" spellcheck="false" maxlength="1024">
+            </div>
+            <div id="designer-fields" class="props-grid">
+              <label data-property="caption" data-help="Specifies the text displayed in an object's caption."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>Caption</span><input name="caption" type="text" maxlength="1024" autocomplete="off"></label>
+              <label data-property="height" data-help="Specifies the height of an object on the screen."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>Height</span><input name="height" type="number" min="1" step="1"></label>
+              <label data-property="left" data-help="Specifies the distance between the left edge of an object and the left edge of its container."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>Left</span><input name="left" type="number" step="1"></label>
+              <label data-property="top" data-help="Specifies the distance between the top edge of an object and the top edge of its container."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>Top</span><input name="top" type="number" step="1"></label>
+              <label data-property="width" data-help="Specifies the width of an object on the screen."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>Width</span><input name="width" type="number" min="1" step="1"></label>
+            </div>
+          </div>
+          <div id="property-description" class="props-description" aria-live="polite"><strong></strong><span></span></div>
+        </div>
+      </dialog>
+
+      <dialog id="code-editor" class="mdi-window" aria-labelledby="code-title">
+        <header class="mdi-titlebar">
+          <svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-program-prg"/></svg>
+          <h2 id="code-title" class="mdi-title" data-window-handle>Code Editor</h2>
+          <div class="mdi-controls">
+            <button type="button" class="caption-button" data-mdi-minimize aria-label="Minimize Code Editor"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-minimize"/></svg></button>
+            <button type="button" class="caption-button" data-mdi-maximize aria-label="Maximize Code Editor"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-maximize"/></svg></button>
+            <button type="button" id="code-close" class="caption-button" aria-label="Close"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-close-x"/></svg></button>
+          </div>
+        </header>
+        <div class="mdi-body code-body">
+          <div class="code-area">
+            <pre id="code-lines" aria-hidden="true"></pre>
+            <div class="code-surface">
+              <pre id="code-highlight" aria-hidden="true"></pre>
+              <textarea id="code-input" aria-label="Source code" aria-controls="code-suggestions"
+                aria-autocomplete="list" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off"></textarea>
+            </div>
+          </div>
+          <div id="code-suggestions" role="listbox" aria-label="IntelliSense suggestions" hidden></div>
+          <p id="code-info" class="code-info" aria-label="Quick Info" hidden></p>
+          <div id="code-find-bar" class="code-popup" role="search" aria-label="Find" hidden>
+            <label>Look for: <input id="code-find" type="search" autocomplete="off" spellcheck="false"></label>
+            <button id="code-find-next" type="button" class="win-button">Find Next</button>
+            <button type="button" class="caption-button" data-popup-close aria-label="Close Find"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-close-x"/></svg></button>
+          </div>
+          <div id="code-line-bar" class="code-popup" role="group" aria-label="Go To Line" hidden>
+            <label>Go to line <input id="code-line-number" type="number" min="1"></label>
+            <label class="sr-only" for="code-outline">Procedures and functions</label>
+            <select id="code-outline" class="win-combo"></select>
+            <button type="button" class="caption-button" data-popup-close aria-label="Close Go To Line"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-close-x"/></svg></button>
+          </div>
+          <a id="code-help" class="code-help" href="https://www.vfphelp.com/vfp9/_5wn12p9ip.htm" target="_blank" rel="noopener noreferrer">VFP Help</a>
+        </div>
+      </dialog>
+
+      <dialog id="browse-window" class="mdi-window" aria-labelledby="browse-title">
+        <header class="mdi-titlebar">
+          <svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-table-dbf"/></svg>
+          <h2 id="browse-title" class="mdi-title" data-window-handle>Browse</h2>
+          <div class="mdi-controls">
+            <button type="button" class="caption-button" data-mdi-minimize aria-label="Minimize Browse"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-minimize"/></svg></button>
+            <button type="button" class="caption-button" data-mdi-maximize aria-label="Maximize Browse"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-maximize"/></svg></button>
+            <button type="button" class="caption-button" data-mdi-close aria-label="Close Browse"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-close-x"/></svg></button>
+          </div>
+        </header>
+        <div class="mdi-body browse-body">
+          <div class="browse-records" tabindex="0"><table id="browse-table"></table></div>
+          <footer class="browse-pages">
+            <button id="browse-previous" type="button" class="win-button">Previous</button>
+            <span id="browse-status" class="sunken-field" role="status"></span>
+            <button id="browse-next" type="button" class="win-button">Next</button>
+          </footer>
+        </div>
+      </dialog>
+    </main>
     <div id="toolbar-dock-right" class="toolbar-dock toolbar-dock-side"></div>
   </div>
-  <div id="toolbar-dock-bottom" class="toolbar-dock"></div>
+  <div id="toolbar-dock-bottom" class="toolbar-dock toolbar-dock-bottom"></div>
   <footer class="window-status">
-    <span id="workspace-status" role="status">Ready</span>
-    <span id="workspace-location"></span>
+    <span class="status-panel status-message">
+      <span id="workspace-status" role="status"></span>
+      <span id="designer-status" role="status"></span>
+      <span id="code-status" role="status"></span>
+    </span>
+    <span id="code-position" class="status-panel"></span>
+    <span id="workspace-location" class="status-panel"></span>
+    <span id="workspace-mode" class="status-panel status-mode">Ready</span>
+    <span class="status-grip" aria-hidden="true"></span>
   </footer>
+
+  <dialog id="open-file" class="workspace-dialog compact-dialog" aria-labelledby="open-title">
+    <header class="dialog-caption"><h2 id="open-title">Open</h2><button type="button" class="caption-button" data-dialog-close aria-label="Close"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-close-x"/></svg></button></header>
+    <form id="open-form" class="dialog-body">
+      <label class="dialog-row" for="open-project">Look in: <span id="open-location" class="sunken-field">Workspace</span></label>
+      <select id="open-project" class="win-list" size="7" aria-label="Project"></select>
+      <label class="dialog-row">Files of type: <select class="win-combo" disabled><option>Project (*.pjx)</option></select></label>
+      <div class="dialog-actions">
+        <button id="open-browse" type="button" class="win-button" hidden>Browse…</button>
+        <button type="submit" class="win-button is-default">OK</button>
+        <button type="button" class="win-button" data-dialog-close>Cancel</button>
+      </div>
+    </form>
+  </dialog>
   <dialog id="new-file" class="workspace-dialog compact-dialog" aria-labelledby="new-file-title">
-    <header class="designer-toolbar"><h2 id="new-file-title">New</h2><button data-dialog-close type="button">Cancel</button></header>
-    <div class="do-picker"><label><input type="radio" checked name="new-file-type"> Project</label></div>
-    <div class="dialog-actions"><button id="new-project-file" type="button">New File</button></div>
+    <header class="dialog-caption"><h2 id="new-file-title">New</h2><button type="button" class="caption-button" data-dialog-close aria-label="Close"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-close-x"/></svg></button></header>
+    <div class="dialog-body new-file-body">
+      <fieldset class="win-group">
+        <legend>File type</legend>
+        <label><input type="radio" checked name="new-file-type"> Project</label>
+      </fieldset>
+      <div class="dialog-actions dialog-actions-column">
+        <button id="new-project-file" type="button" class="win-button is-default">New File</button>
+        <button type="button" class="win-button" data-dialog-close>Cancel</button>
+      </div>
+    </div>
   </dialog>
   <dialog id="project-member-edit" class="workspace-dialog compact-dialog" aria-labelledby="project-member-edit-title">
-    <header class="designer-toolbar"><h2 id="project-member-edit-title">Project member</h2><button data-dialog-close type="button">Cancel</button></header>
-    <form id="project-member-form">
-      <label id="project-member-path-label" class="do-picker">Relative file path <input id="project-member-file" maxlength="512" autocomplete="off"></label>
-      <p id="project-member-edit-status" class="coverage-scope" role="status"></p>
-      <div class="dialog-actions"><button type="submit">Confirm</button></div>
+    <header class="dialog-caption"><h2 id="project-member-edit-title">Project member</h2><button type="button" class="caption-button" data-dialog-close aria-label="Close"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-close-x"/></svg></button></header>
+    <form id="project-member-form" class="dialog-body">
+      <label id="project-member-path-label" class="dialog-row">Relative file path <input id="project-member-file" class="win-input" maxlength="512" autocomplete="off"></label>
+      <p id="project-member-edit-status" class="dialog-note" role="status"></p>
+      <div class="dialog-actions">
+        <button type="submit" class="win-button is-default">Confirm</button>
+        <button type="button" class="win-button" data-dialog-close>Cancel</button>
+      </div>
     </form>
   </dialog>
   <dialog id="project-build-plan" class="workspace-dialog" aria-labelledby="project-build-plan-title">
-    <header class="designer-toolbar"><h2 id="project-build-plan-title">Build Plan</h2><button data-dialog-close type="button">Close</button></header>
-    <p id="project-build-plan-status" class="coverage-scope" role="status"></p>
-    <div id="project-build-plan-output" class="coverage-results coverage-scope"></div>
+    <header class="dialog-caption"><h2 id="project-build-plan-title">Build Plan</h2><button type="button" class="caption-button" data-dialog-close aria-label="Close"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-close-x"/></svg></button></header>
+    <div class="dialog-body">
+      <p id="project-build-plan-status" class="dialog-note" role="status"></p>
+      <div id="project-build-plan-output" class="coverage-results"></div>
+    </div>
   </dialog>
   <dialog id="create-project" class="workspace-dialog compact-dialog" aria-labelledby="create-project-title">
-    <header class="designer-toolbar"><h2 id="create-project-title">Create</h2><button data-dialog-close type="button">Cancel</button></header>
-    <form id="create-project-form">
-      <label class="do-picker">File name <input id="new-project-name" required maxlength="120" autocomplete="off"></label>
-      <p id="create-project-status" class="coverage-scope" role="status">The project is saved in the open workspace directory.</p>
+    <header class="dialog-caption"><h2 id="create-project-title">Create</h2><button type="button" class="caption-button" data-dialog-close aria-label="Close"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-close-x"/></svg></button></header>
+    <form id="create-project-form" class="dialog-body">
+      <label class="dialog-row">File name <input id="new-project-name" class="win-input" required maxlength="120" autocomplete="off"></label>
+      <p id="create-project-status" class="dialog-note" role="status">The project is saved in the open workspace directory.</p>
       <div class="dialog-actions">
-        <button id="choose-project-directory" type="button" hidden>Choose directory…</button>
-        <button type="submit">Save</button>
+        <button id="choose-project-directory" type="button" class="win-button" hidden>Choose directory…</button>
+        <button type="submit" class="win-button is-default">Save</button>
+        <button type="button" class="win-button" data-dialog-close>Cancel</button>
       </div>
     </form>
   </dialog>
-  <dialog id="browse-window" class="workspace-dialog" aria-labelledby="browse-title">
-    <header class="designer-toolbar">
-      <h2 id="browse-title">Browse</h2>
-      <button data-dialog-close type="button">Close</button>
-    </header>
-    <div class="browse-records" tabindex="0"><table id="browse-table"></table></div>
-    <footer class="browse-pages">
-      <button id="browse-previous" type="button">Previous</button>
-      <span id="browse-status" role="status"></span>
-      <button id="browse-next" type="button">Next</button>
-    </footer>
-  </dialog>
   <dialog id="do-window" class="workspace-dialog compact-dialog" aria-labelledby="do-title">
-    <header class="designer-toolbar"><h2 id="do-title">Do</h2><button data-dialog-close type="button">Cancel</button></header>
-    <label class="do-picker">File <select id="do-member"></select></label>
-    <div class="dialog-actions"><button id="do-run" type="button">Do</button></div>
+    <header class="dialog-caption"><h2 id="do-title">Do</h2><button type="button" class="caption-button" data-dialog-close aria-label="Close"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-close-x"/></svg></button></header>
+    <div class="dialog-body">
+      <label class="dialog-row">File <select id="do-member" class="win-combo"></select></label>
+      <div class="dialog-actions">
+        <button id="do-run" type="button" class="win-button is-default">Do</button>
+        <button type="button" class="win-button" data-dialog-close>Cancel</button>
+      </div>
+    </div>
   </dialog>
   <dialog id="coverage" class="workspace-dialog" aria-labelledby="coverage-title">
-    <header class="designer-toolbar"><h2 id="coverage-title">Coverage</h2><button data-dialog-close type="button">Close</button></header>
+    <header class="dialog-caption"><h2 id="coverage-title">Coverage</h2><button type="button" class="caption-button" data-dialog-close aria-label="Close"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-close-x"/></svg></button></header>
     <div class="coverage-filters">
-      <label>Inventory <select id="coverage-inventory">
+      <label>Inventory <select id="coverage-inventory" class="win-combo">
         <option value="topics">Help topics</option>
         <option value="work">Roadmap</option>
         <option value="cases">Conformance cases</option>
         <option value="menus">Menus</option>
         <option value="errors">Errors</option>
       </select></label>
-      <label>Search <input id="coverage-search" type="search" maxlength="160"></label>
-      <label>Area <select id="coverage-area"><option value="">All</option></select></label>
-      <label>Status <select id="coverage-filter">
+      <label>Search <input id="coverage-search" class="win-input" type="search" maxlength="160"></label>
+      <label>Area <select id="coverage-area" class="win-combo"><option value="">All</option></select></label>
+      <label>Status <select id="coverage-filter" class="win-combo">
         <option value="">All</option><option value="implemented">Implemented</option>
         <option value="partial">Partial</option><option value="pending">Pending</option><option value="unreviewed">Unreviewed</option>
       </select></label>
@@ -210,82 +386,43 @@
     <div id="coverage-summary" class="coverage-scope"></div>
     <div class="coverage-results" id="coverage-results" tabindex="0"></div>
     <div class="coverage-pages">
-      <button id="coverage-previous" type="button" disabled>Previous</button>
+      <button id="coverage-previous" type="button" class="win-button" disabled>Previous</button>
       <span id="coverage-count" role="status"></span>
-      <button id="coverage-next" type="button" disabled>Next</button>
+      <button id="coverage-next" type="button" class="win-button" disabled>Next</button>
     </div>
   </dialog>
   <dialog id="about-workspace" class="workspace-dialog compact-dialog" aria-labelledby="about-title">
-    <header class="designer-toolbar"><h2 id="about-title">About Heritage FoxPro</h2><button data-dialog-close type="button">Close</button></header>
-    <p class="about-description">An independent implementation targeting Visual FoxPro 9.0 SP2.</p>
+    <header class="dialog-caption"><h2 id="about-title">About Heritage FoxPro</h2><button type="button" class="caption-button" data-dialog-close aria-label="Close"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-close-x"/></svg></button></header>
+    <div class="dialog-body about-body">
+      <svg class="vfp-icon vfp-icon-large" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-app-exe"/></svg>
+      <p class="about-description">An independent implementation targeting Visual FoxPro 9.0 SP2.</p>
+    </div>
   </dialog>
 
   <dialog id="toolbar-settings" class="workspace-dialog compact-dialog" aria-labelledby="toolbar-settings-title">
-    <header class="designer-toolbar">
+    <header class="dialog-caption">
       <h2 id="toolbar-settings-title">Toolbars</h2>
-      <button data-dialog-close type="button">Close</button>
+      <button type="button" class="caption-button" data-dialog-close aria-label="Close Toolbars"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-close-x"/></svg></button>
     </header>
-    <fieldset class="toolbar-choices">
-      <legend>Available toolbars</legend>
-      <label><input type="checkbox" data-toolbar-id="standard-tools" checked> Standard</label>
-      <label><input type="checkbox" data-toolbar-id="form-designer-tools" data-designer-toolbar checked> Form Designer</label>
-      <label><input type="checkbox" data-toolbar-id="form-controls" data-designer-toolbar checked> Form Controls</label>
-    </fieldset>
-    <div class="dialog-actions toolbar-settings-actions">
-      <button type="button" id="reset-toolbars">Reset</button>
-      <button type="button" disabled title="Custom toolbars are pending">New…</button>
-      <button type="button" disabled title="Editing toolbar commands is pending">Customize…</button>
-    </div>
-  </dialog>
-
-  <dialog id="form-designer" aria-labelledby="designer-title" data-workspace-window>
-    <header class="designer-toolbar">
-      <h2 id="designer-title" data-window-handle>Form Designer</h2>
-      <div>
-        <button id="designer-save" type="button" disabled>Save</button>
-        <button id="designer-discard" type="button" hidden>Discard Changes</button>
-        <button id="designer-close" type="button">Close</button>
+    <div class="dialog-body toolbar-settings-body">
+      <fieldset class="win-group toolbar-choices">
+        <legend>Toolbars</legend>
+        <label><input type="checkbox" data-toolbar-id="standard-tools" checked> Standard</label>
+        <label><input type="checkbox" data-toolbar-id="form-designer-tools" data-designer-toolbar checked> Form Designer</label>
+        <label><input type="checkbox" data-toolbar-id="form-controls" data-designer-toolbar checked> Form Controls</label>
+      </fieldset>
+      <div class="dialog-actions dialog-actions-column">
+        <button type="button" class="win-button" data-dialog-close>Close</button>
+        <button type="button" class="win-button" disabled title="Custom toolbars are pending">New…</button>
+        <button type="button" class="win-button" id="reset-toolbars">Reset</button>
+        <button type="button" class="win-button" disabled title="Editing toolbar commands is pending">Customize…</button>
       </div>
-    </header>
-    <div id="designer-body" class="designer-body">
-      <div id="designer-surface" class="designer-surface"></div>
-      <aside id="designer-properties" class="designer-properties" aria-labelledby="properties-title" data-workspace-window data-dock-home="designer-body">
-        <header class="properties-titlebar">
-          <h3 id="properties-title" data-window-handle>Properties</h3>
-          <button class="dock-toggle" type="button" data-dock-toggle>Float</button>
-          <button type="button" id="close-properties" aria-label="Close Properties">×</button>
-        </header>
-        <label for="designer-object">Object</label>
-        <select id="designer-object"></select>
-        <div class="properties-tabs" role="group" aria-label="Property categories">
-          <button type="button" data-property-view="all" aria-pressed="true">All</button>
-          <button type="button" disabled title="Data properties are pending">Data</button>
-          <button type="button" disabled title="Methods and events editing is pending">Methods</button>
-          <button type="button" data-property-view="layout" aria-pressed="false">Layout</button>
-          <button type="button" disabled title="Miscellaneous properties are pending">Other</button>
-          <button type="button" disabled title="Favorites are pending">Favorites</button>
-        </div>
-        <div id="designer-fields">
-          <label>Caption <input name="caption" type="text" maxlength="1024"></label>
-          <label>Height <input name="height" type="number" min="1" step="1"></label>
-          <label>Left <input name="left" type="number" step="1"></label>
-          <label>Top <input name="top" type="number" step="1"></label>
-          <label>Width <input name="width" type="number" min="1" step="1"></label>
-        </div>
-      </aside>
+      <fieldset class="win-group toolbar-options">
+        <legend>Options</legend>
+        <label><input type="checkbox" id="large-buttons"> Large buttons</label>
+        <label><input type="checkbox" id="show-tooltips" checked> Show ToolTips</label>
+      </fieldset>
     </div>
-    <p id="designer-status" role="status"></p>
   </dialog>
-  <section id="command-window" class="command-window" aria-labelledby="command-title" data-workspace-window hidden>
-    <header>
-      <h2 id="command-title" data-window-handle>Command Window</h2>
-      <button id="hide-command" type="button" aria-label="Close Command Window">Close</button>
-    </header>
-    <div id="command-history" role="log" aria-label="Command history" tabindex="0"></div>
-    <form id="command-form">
-      <label class="sr-only" for="command-input">Visual FoxPro command</label>
-      <input id="command-input" type="text" autocomplete="off" spellcheck="false" maxlength="4096">
-    </form>
-  </section>
 </body>
 </html>

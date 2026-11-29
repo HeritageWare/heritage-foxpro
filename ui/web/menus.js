@@ -5,14 +5,35 @@
   const toolbarButtons = document.querySelectorAll("[data-toolbar-action]");
   const native = window.webkit?.messageHandlers;
   const editor = new Set(["undo", "redo", "cut", "copy", "paste", "clear", "select-all"]);
-  const shortcut = { new: "N", open: "O", close: "W", save: "S", undo: "Z", redo: "Shift+Z", cut: "X", copy: "C", paste: "V", "select-all": "A" };
-  const keys = { n: "new", o: "open", w: "close", s: "save" };
   const editName = { "select-all": "selectAll", clear: "delete" };
-  const commandKey = navigator.platform.startsWith("Mac") ? "⌘" : "Ctrl+";
+  const platform = navigator.userAgentData?.platform ?? navigator.platform ?? "";
+  const mac = /^(mac|iphone|ipad|ipod)/i.test(platform) || platform === "macOS";
+  // Shortcut labels follow the host platform: ⌘ on macOS, Ctrl+ elsewhere.
+  const shortcuts = {
+    new: { key: "N" }, open: { key: "O" }, close: { key: "W" }, save: { key: "S" },
+    undo: { key: "Z" }, redo: mac ? { key: "Z", shift: true } : { key: "R" },
+    cut: { key: "X" }, copy: { key: "C" }, paste: { key: "V" }, "select-all": { key: "A" },
+    "source-find": { key: "F" }, "source-line": { key: "G" }, do: { key: "D" },
+    command: { key: "F2", fixed: "Ctrl+F2" }, "window-cycle": { key: "F1", fixed: "Ctrl+F1" },
+  };
+  const keys = { n: "new", o: "open", w: "close", s: "save", f: "source-find", g: "source-line", d: "do" };
   const workspace = window.menuWorkspace;
   let catalog;
   let opened;
   let focusBeforeMenu;
+  let lastTarget = null;
+  let refreshFrame = 0;
+
+  function shortcutLabel(action) {
+    const shortcut = shortcuts[action];
+    if (!shortcut) return "";
+    if (shortcut.fixed) return mac ? shortcut.fixed.replace("Ctrl+", "⌃") : shortcut.fixed;
+    return mac ? `${shortcut.shift ? "⇧" : ""}⌘${shortcut.key}` : `Ctrl+${shortcut.shift ? "Shift+" : ""}${shortcut.key}`;
+  }
+
+  function commandModifier(event) {
+    return mac ? event.metaKey || event.ctrlKey : event.ctrlKey && !event.metaKey;
+  }
 
   function node(tag, text, className) {
     const element = document.createElement(tag);
@@ -21,48 +42,76 @@
     return element;
   }
 
+  function icon(name) {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("class", "vfp-icon");
+    svg.setAttribute("viewBox", "0 0 16 16");
+    svg.setAttribute("aria-hidden", "true");
+    svg.setAttribute("focusable", "false");
+    const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+    use.setAttribute("href", `#icon-${name}`);
+    svg.append(use);
+    return svg;
+  }
+
   function contextAllows(context, state) {
     if (!context) return true;
-    if (context === "project") return state.project && !state.designer;
     return state[context] === true;
   }
 
   function editable(target) {
-    return target?.matches("textarea:not([readonly]):not([disabled]), input:not([readonly]):not([disabled]):not([type=button]), [contenteditable=true]");
+    return target?.matches?.("textarea:not([readonly]):not([disabled]), input:not([readonly]):not([disabled]):not([type=button]):not([type=checkbox]):not([type=radio]), [contenteditable=true]");
   }
 
   function enabled(action, state, target) {
+    if (!action) return false;
     if (editor.has(action)) {
       const selection = (typeof target?.selectionStart === "number" && target.selectionStart !== target.selectionEnd)
         || Boolean(document.getSelection()?.toString());
       if (action === "copy") return selection;
-      if (action === "select-all") return editable(target) || target?.matches("pre");
-      if (action === "cut" || action === "clear") return editable(target) && selection;
-      return editable(target);
+      if (action === "select-all") return Boolean(editable(target) || target?.matches?.("pre, [role=log]"));
+      if (action === "cut" || action === "clear") return Boolean(editable(target) && selection);
+      return Boolean(editable(target));
     }
+    if (action.startsWith("window:")) return true;
+    if (action.startsWith("source-")) return state.codeEditor;
     switch (action) {
-      case "new": return state.canCreate && !state.designer;
+      case "new": return state.canCreate;
       case "open": return state.canOpen;
       case "close": return state.active;
       case "close-all": return state.active && !state.busy;
-      case "save": case "revert": return state.designer && state.dirty;
+      case "save": case "revert": return state.dirty;
       case "exit": return state.desktop;
-      case "do": return state.project && state.hasPrograms && !state.designer;
-      case "project": return !state.designer;
-      case "project-add":
-      case "project-plan": return state.project && !state.designer;
-      case "project-remove": return state.project && state.hasMember && !state.designer;
-      case "project-main": return state.project && state.canSetMain && !state.designer;
-      case "project-include": return state.project && state.memberExcluded && !state.designer;
-      case "project-exclude": return state.project && state.canExclude && !state.designer;
-      case "modify": return state.modifiable && !state.designer;
-      case "run-project": return state.runnableProject && !state.designer;
-      case "run": return state.runnable && !state.designer;
-      case "run-form": return state.runnable && state.designer && !state.dirty;
-      case "browse": return state.table && !state.designer;
-      case "properties": return state.designer;
-      case "help": case "coverage": case "about": case "command": case "toolbars": return true;
+      case "do": return state.hasPrograms && !state.busy;
+      case "project": return state.project;
+      case "project-add": case "project-plan": return state.project;
+      case "project-remove": return state.project && state.hasMember;
+      case "project-main": return state.project && state.canSetMain;
+      case "project-include": return state.project && state.memberExcluded;
+      case "project-exclude": return state.project && state.canExclude;
+      case "modify": return state.modifiable;
+      case "modify-form": return state.formSelected;
+      case "run-project": return state.runnableProject;
+      case "run": return state.runnable;
+      case "run-form": return state.designerRunnable;
+      case "run-current": return state.canRunCurrent;
+      case "browse": return state.table;
+      case "properties": case "properties-toggle": return state.designer;
+      case "toggle-form-controls": return state.designer;
+      case "command-toggle": return true;
+      case "window-cascade": case "window-cycle": return state.windows;
+      case "window-clear": case "help": case "coverage": case "about": case "command": case "toolbars": return true;
       default: return false;
+    }
+  }
+
+  function pressed(action, state) {
+    switch (action) {
+      case "command-toggle": return state.commandOpen;
+      case "properties-toggle": return state.propertiesOpen;
+      case "toggle-form-controls": return state.formControls;
+      case "data-session": case "toolbox": return false;
+      default: return null;
     }
   }
 
@@ -87,7 +136,7 @@
     if (!enabled(action, workspace.state(), target)) return;
     if (editor.has(action)) {
       focus(target);
-      if (action === "select-all" && target?.matches("pre")) {
+      if (action === "select-all" && target?.matches?.("pre, [role=log]")) {
         const range = document.createRange();
         range.selectNodeContents(target);
         window.getSelection().removeAllRanges();
@@ -97,6 +146,7 @@
       } else {
         document.execCommand(editName[action] ?? action);
       }
+      scheduleRefresh();
     } else if (action === "coverage") {
       window.coverageCatalog.open(catalog, openDocumentation);
     } else if (action === "about") {
@@ -109,21 +159,62 @@
   }
 
   function refreshGroups() {
+    refreshFrame = 0;
     const state = workspace.state();
     for (const group of groups) group.element.hidden = !contextAllows(group.source.context, state);
     for (const button of toolbarButtons) {
-      button.disabled = !enabled(button.dataset.toolbarAction, state);
+      const action = button.dataset.toolbarAction;
+      button.disabled = !enabled(action, state, lastTarget);
+      const toggle = pressed(action, state);
+      if (toggle === null) button.removeAttribute("aria-pressed");
+      else button.setAttribute("aria-pressed", String(toggle));
     }
   }
 
+  function scheduleRefresh() {
+    if (!refreshFrame) refreshFrame = requestAnimationFrame(refreshGroups);
+  }
+
   for (const button of toolbarButtons) {
-    button.addEventListener("click", () => dispatch(button.dataset.toolbarAction));
+    // Toolbar buttons keep keyboard focus in the active editor, like Win32 toolbars.
+    if (button.closest(".workspace-toolbar")) button.addEventListener("mousedown", (event) => event.preventDefault());
+    button.addEventListener("click", () => dispatch(button.dataset.toolbarAction, lastTarget));
+  }
+  document.addEventListener("focusin", (event) => {
+    if (!event.target.closest?.(".workspace-toolbar, #workspace-menus")) lastTarget = event.target;
+    scheduleRefresh();
+  });
+  document.addEventListener("selectionchange", scheduleRefresh);
+
+  function menuItem(label, action, state, entry = {}) {
+    const button = node("button", null, "menu-item");
+    button.type = "button";
+    button.tabIndex = -1;
+    button.setAttribute("role", "menuitem");
+    const available = enabled(action, state, focusBeforeMenu);
+    button.setAttribute("aria-disabled", String(!available));
+    if (entry.note) button.title = entry.note;
+    const iconCell = node("span", null, "menu-icon");
+    iconCell.setAttribute("aria-hidden", "true");
+    if (entry.checked) iconCell.append(node("span", "✓", "menu-check"));
+    else if (entry.icon) iconCell.append(icon(entry.icon));
+    button.append(iconCell, node("span", label, "menu-label"));
+    const key = shortcutLabel(action);
+    if (key) button.append(node("span", key, "menu-key"));
+    if (entry.checked) button.setAttribute("aria-current", "true");
+    button.addEventListener("click", () => {
+      if (!available) return;
+      const target = focusBeforeMenu;
+      closeMenu();
+      dispatch(action, target);
+    });
+    return button;
   }
 
   function openMenu(group, position = 0) {
     if (!opened) {
-      const active = document.activeElement;
-      if (!bar.contains(active)) focusBeforeMenu = active;
+      const activeElement = document.activeElement;
+      if (!bar.contains(activeElement)) focusBeforeMenu = activeElement;
     }
     closeMenu(false);
     refreshGroups();
@@ -135,28 +226,20 @@
       if (!contextAllows(entry.context, state)) continue;
       if (separator && items.length) items.push(node("hr"));
       separator = false;
-      const button = node("button", entry.title ?? entry.label, "menu-item");
-      button.type = "button";
-      button.tabIndex = -1;
-      button.setAttribute("role", "menuitem");
-      const available = enabled(entry.action, state, focusBeforeMenu);
-      button.setAttribute("aria-disabled", String(!available));
-      if (entry.note) button.title = entry.note;
-      if (shortcut[entry.action]) button.append(node("span", commandKey + shortcut[entry.action], "menu-key"));
-      if (entry.action === "command") button.append(node("span", "Ctrl+F2", "menu-key"));
-      button.addEventListener("click", () => {
-        if (!available) return;
-        const target = focusBeforeMenu;
-        closeMenu();
-        dispatch(entry.action, target);
+      items.push(menuItem(entry.title ?? entry.label, entry.action, state, entry));
+    }
+    if (group.source.label === "Window") {
+      const open = workspace.windows();
+      if (open.length) items.push(node("hr"));
+      open.forEach((item, index) => {
+        items.push(menuItem(`${index + 1} ${item.title}`, `window:${item.id}`, state, { checked: item.active }));
       });
-      items.push(button);
     }
     group.panel.replaceChildren(...items);
     group.heading.setAttribute("aria-expanded", "true");
     group.panel.hidden = false;
     group.panel.style.left = "";
-    const overflow = group.panel.getBoundingClientRect().right - window.innerWidth + 6;
+    const overflow = group.panel.getBoundingClientRect().right - window.innerWidth + 4;
     if (overflow > 0) group.panel.style.left = `-${overflow}px`;
     opened = group;
     const actions = group.panel.querySelectorAll("button");
@@ -174,7 +257,7 @@
       heading.setAttribute("aria-haspopup", "true");
       heading.setAttribute("aria-expanded", "false");
       const panel = node("div", null, "menu-panel");
-      panel.id = `workspace-menu-${source.label.toLowerCase()}`;
+      panel.id = `workspace-menu-${source.label.toLowerCase().replace(/\W+/g, "-")}`;
       panel.setAttribute("role", "menu");
       panel.setAttribute("aria-label", source.label);
       panel.hidden = true;
@@ -188,6 +271,9 @@
       heading.addEventListener("click", () => {
         if (opened === group) closeMenu();
         else openMenu(group);
+      });
+      heading.addEventListener("pointerenter", () => {
+        if (opened && opened !== group) openMenu(group);
       });
       bar.append(element);
     }
@@ -229,8 +315,10 @@
   });
   document.addEventListener("keydown", (event) => {
     if (event.defaultPrevented || event.repeat || event.isComposing) return;
-    const action = event.ctrlKey && event.key === "F2" ? "command"
-      : (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey ? keys[event.key.toLowerCase()] : null;
+    let action = null;
+    if (event.ctrlKey && !event.metaKey && !event.altKey && event.key === "F2") action = "command";
+    else if (event.ctrlKey && !event.metaKey && !event.altKey && event.key === "F1") action = "window-cycle";
+    else if (commandModifier(event) && !event.altKey && !event.shiftKey) action = keys[event.key.toLowerCase()] ?? null;
     if (!action || document.querySelector(".workspace-dialog[open]")) return;
     const target = document.activeElement;
     if (!enabled(action, workspace.state(), target)) return;
@@ -238,7 +326,8 @@
     closeMenu();
     dispatch(action, target);
   });
-  window.refreshWorkspaceMenus = refreshGroups;
+  window.refreshWorkspaceMenus = scheduleRefresh;
+  window.workspaceShortcut = shortcutLabel;
   fetch("/menu-catalog.json").then((response) => {
     if (!response.ok) throw new Error("Menu catalog unavailable.");
     return response.json();

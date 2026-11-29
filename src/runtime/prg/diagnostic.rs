@@ -28,11 +28,12 @@ impl ErrorReference {
     pub fn runtime_condition(self) -> Option<&'static str> {
         match self.code {
             END_OF_FILE => Some("SKIP forward from end of file"),
+            RECORD_OUT_OF_RANGE => Some("GO with a physical record number outside the table"),
             DATA_TYPE_MISMATCH => Some("Binary operation with incompatible operand types"),
             VARIABLE_NOT_FOUND => Some("Unresolved memory variable"),
             ALIAS_NOT_FOUND => Some("Unresolved work-area alias"),
             BEGINNING_OF_FILE => Some("SKIP backward from beginning of file"),
-            NO_OPEN_TABLE => Some("GO TOP, GO BOTTOM, or SKIP with no open table"),
+            NO_OPEN_TABLE => Some("GO or SKIP with no open table"),
             USER_ERROR => Some("ERROR with a character message"),
             DIVIDE_BY_ZERO => Some("Numeric division by zero"),
             UNHANDLED_EXCEPTION => {
@@ -65,11 +66,12 @@ pub fn error_reference(code: u16) -> Option<ErrorReference> {
     error_catalog().find(|entry| entry.code == code)
 }
 
-pub(super) const END_OF_FILE: u16 = 4;
+pub(in crate::runtime) const END_OF_FILE: u16 = 4;
+pub(in crate::runtime) const RECORD_OUT_OF_RANGE: u16 = 5;
 pub(super) const DATA_TYPE_MISMATCH: u16 = 9;
 pub(super) const VARIABLE_NOT_FOUND: u16 = 12;
 pub(super) const ALIAS_NOT_FOUND: u16 = 13;
-pub(super) const BEGINNING_OF_FILE: u16 = 38;
+pub(in crate::runtime) const BEGINNING_OF_FILE: u16 = 38;
 pub(super) const NO_OPEN_TABLE: u16 = 52;
 pub(super) const USER_ERROR: u16 = 1098;
 pub(super) const DIVIDE_BY_ZERO: u16 = 1307;
@@ -111,7 +113,7 @@ pub(super) struct SourceContext {
 }
 
 impl Error {
-    pub(super) fn new(line: usize, message: impl Into<String>) -> Self {
+    pub(in crate::runtime) fn new(line: usize, message: impl Into<String>) -> Self {
         Self {
             line,
             message: message.into(),
@@ -125,7 +127,7 @@ impl Error {
         }
     }
 
-    pub(super) fn vfp(line: usize, code: u16, message: impl Into<String>) -> Self {
+    pub(in crate::runtime) fn vfp(line: usize, code: u16, message: impl Into<String>) -> Self {
         Self {
             kind: ErrorKind::VisualFoxPro(code),
             ..Self::new(line, message)

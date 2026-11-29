@@ -22,6 +22,8 @@ Use **Window → Command Window** to enter supported FoxPro statements and **Fil
 cargo run --locked -- ide --root /path/to/projects --open /path/to/projects/example.pjx
 ```
 
+To edit a source member, select it and use **Project → Modify File**. The [Code Editor](editor.md) provides syntax highlighting, IntelliSense, contextual Help and source navigation.
+
 The CLI prints an IPv4 loopback URL. Open it in a browser and stop the process when finished. Pass a fixed port such as `--port 8120` to keep the same browser layout across server restarts. See [Project workspace](projects.md) for the supported formats, path rules, and runtime limits. Open **Help → Coverage** for the Visual FoxPro Help inventory, implementation roadmap, conformance cases, menu coverage and [numeric error coverage](coverage/errors.md). [Coverage and roadmap](coverage/README.md)
 
 ## Quick start
@@ -56,7 +58,7 @@ Data writes, data memo and index interpretation, broader form events and binding
 | `src/formats/vfp/` | Visual FoxPro DBF, project, form and class library file profiles and their memo blocks |
 | `src/runtime/prg/` | PRG syntax, evaluation, and work area commands |
 | `src/sql/` | FoxPro SELECT syntax and execution |
-| `src/form_engine/` | Form state, event dispatch, and inherited navigation methods |
+| `src/form_engine/` | Form state, event dispatch, and PRG receiver bindings |
 | `src/application/` | File access, project program hosting, query loading, form loading and designer saves |
 | `src/adapters/` | CLI, loopback HTTP, and output formats |
 | `ui/web/` | Project Manager, Form Designer, menu catalog, and browser form interactions |

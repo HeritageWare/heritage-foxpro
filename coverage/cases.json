@@ -1,10 +1,41 @@
 {
   "cases": [
     {
+      "id": "source-editor-opens-edits-and-runs",
+      "packet": "IDE-09",
+      "title": "Project > Modify File for a source member",
+      "status": "partial",
+      "evidence_class": "implemented-unverified",
+      "topics": ["_5wn12pdx1", "_5wn12p9je", "_5wn12p9lp", "_5wn12pc24"],
+      "expected": "Show source colors and contextual syntax. Accept a suggested command, find and edit text, save through File > Save and execute the saved PRG.",
+      "evidence": "Documentation and synthetic browser and HTTP integration. Original IDE interoperability remains pending."
+    },
+    {
+      "id": "source-editor-completes-members-and-open-fields",
+      "packet": "IDE-09",
+      "title": "Complete object members and open work-area fields",
+      "status": "partial",
+      "evidence_class": "implemented-unverified",
+      "topics": ["_5wn12p9je", "_5wn12p9ka", "_5wn12pgxc", "_5wn12pg9k", "_5wn12pbhl"],
+      "expected": "Offer documented members for typed receivers and fields from open aliases. Use the selected work area for first-field suggestions and show field type metadata and contextual Help.",
+      "evidence": "Documentation plus synthetic Chromium and HTTP integration. Original IntelliSense behavior remains pending verification."
+    },
+    {
+      "id": "source-editor-completes-vcx-and-form-objects",
+      "packet": "IDE-09",
+      "title": "Complete VCX classes and saved form objects",
+      "status": "partial",
+      "evidence_class": "implemented-unverified",
+      "topics": ["_5wn12p9je", "_5wn12pdit", "_5wn12prok"],
+      "expected": "Complete a project class after AS, resolve a literal class library, and offer inherited members and nested controls from a saved form.",
+      "evidence": "Synthetic SCX/SCT and VCX/VCT pairs exercised through HTTP and Chromium. Original IntelliSense behavior remains pending verification."
+    },
+    {
       "id": "project-event-loop-resumes-after-clear",
       "packet": "PRG-03",
       "title": "Suspend and resume a PRG with multiple active forms",
       "status": "partial",
+      "evidence_class": "spec-backed",
       "topics": ["_5wn12pecc", "_5wn12pcwd"],
       "expected": "Keep the caller suspended during form events. Share private variables while keeping form state independent. Open a third form from an event and release another independently. Resume the PRG after CLEAR EVENTS, then reuse the remaining form instances in a second READ EVENTS.",
       "evidence": "Documentation and synthetic loopback and Chromium tests. Synchronous initialization inside the calling event, modal activation and original-runtime verification remain pending."
@@ -14,15 +45,17 @@
       "packet": "PRG-03",
       "title": "Share a project ON ERROR handler with a live form",
       "status": "partial",
+      "evidence_class": "spec-backed",
       "topics": ["_5wn12pe3e", "_5wn12pop9", "_5wn12p8fn", "_5wn12pekd"],
       "expected": "Handle errors from Init, Click, and InteractiveChange, retain private startup state, and retry a failed method statement. CATCH and object Error take priority. Form actions can replace or clear the handler. Reopening the project starts a fresh session.",
-      "evidence": "Documentation and synthetic IDE-to-form loopback integration. Original-runtime verification and full event-loop suspension remain pending."
+      "evidence": "Documentation and synthetic IDE-to-form loopback integration. Original-runtime verification and modal event-loop behavior remain pending."
     },
     {
       "id": "error-resumes-in-external-prg",
       "packet": "PRG-03",
       "title": "Handle errors across external DO calls",
       "status": "partial",
+      "evidence_class": "spec-backed",
       "topics": ["_5wn12pe3e", "_5wn12pdii", "_5wn12pekd", "_5wn12p8fn"],
       "expected": "Share handler changes across PRGs, report the failing source, and resume or retry inside the called PRG. A structured handler has priority within its protected scope.",
       "evidence": "Documentation and synthetic CLI project execution. Original-runtime verification remains pending."
@@ -32,15 +65,17 @@
       "packet": "PRG-03",
       "title": "Dispatch a form object's Error event",
       "status": "partial",
+      "evidence_class": "spec-backed",
       "topics": ["_5wn12pop9", "_5wn12p8f3", "_5wn12p8fn"],
       "expected": "Use the nearest class Error code, pass the method-relative arguments, and forward to a container only on explicit request. A failing handler terminates the action.",
-      "evidence": "Documentation, synthetic SCX/VCX and loopback event tests, and a local sample-derived forwarding probe. Full method execution and original-runtime verification remain pending."
+      "evidence": "Documentation, synthetic SCX/VCX and loopback event tests, and a local sample-derived forwarding probe. Full object lifecycle and original-runtime verification remain pending."
     },
     {
       "id": "error-procedural-handler-resumes-and-retries",
       "packet": "PRG-03",
       "title": "Handle and retry a PRG statement",
       "status": "partial",
+      "evidence_class": "spec-backed",
       "topics": ["_5wn12pe3e", "_5wn12pqg9", "_5wn12prk3", "_5wn12pekd"],
       "expected": "Expose the active error and source context, resume after a handled statement or retry it, and restore default handling on bare ON ERROR.",
       "evidence": "Documentation and synthetic Rust tests. Original-runtime handler lifetime and dispatch remain pending."
@@ -50,15 +85,17 @@
       "packet": "PRG-03",
       "title": "Catch, escalate and clean up structured exceptions",
       "status": "partial",
+      "evidence_class": "spec-backed",
       "topics": ["_5wn12pfte", "_5wn12p8fd", "_5wn12p8fn", "_5wn12pg7c"],
       "expected": "Evaluate catches in order, preserve the original exception or its user value across THROW, and execute FINALLY during unwinding.",
-      "evidence": "Documentation, synthetic Rust and project integration tests, and a local sample-derived control-flow check. Original-runtime and form event dispatch remain pending."
+      "evidence": "Documentation, synthetic Rust and project integration tests, and a local sample-derived control-flow check. Original-runtime exception verification remains pending."
     },
     {
       "id": "error-raises-number-and-custom-message",
       "packet": "PRG-03",
       "title": "Raise an unhandled ERROR",
       "status": "partial",
+      "evidence_class": "spec-backed",
       "topics": ["_5wn12pdm1", "_5wn12pqg9", "_5wn12q0uf"],
       "expected": "Report the documented number or the supplied message as error 1098. Preserve earlier output and return zero from ERROR() outside a handler.",
       "evidence": "Documentation and synthetic Rust, HTTP, and browser tests. Original dispatch, message interpolation, and continuation remain pending."
@@ -68,6 +105,7 @@
       "packet": "PRG-03",
       "title": "Report a nested PRG error",
       "status": "partial",
+      "evidence_class": "spec-backed",
       "topics": ["_5wn12q0uf", "_5wn12preh", "_5wn12prwf"],
       "expected": "Report numeric division by zero as error 1307 with the child program and physical line, while preserving earlier output.",
       "evidence": "Documentation and a synthetic CLI integration test. Original line-number conventions for LINENO() and PROGRAM() remain pending."
@@ -77,6 +115,7 @@
       "packet": "PJX-01",
       "title": "File > New > Project",
       "status": "implemented",
+      "evidence_class": "implemented-unverified",
       "topics": [
         "_5wn12p3l4",
         "_5wn12q0q4"
@@ -89,6 +128,7 @@
       "packet": "PJX-01",
       "title": "Cancel project creation",
       "status": "implemented",
+      "evidence_class": "implemented-unverified",
       "topics": [
         "_5wn12p3l4"
       ],
@@ -100,6 +140,7 @@
       "packet": "PJX-01",
       "title": "Project name collision",
       "status": "implemented",
+      "evidence_class": "implemented-unverified",
       "topics": [
         "_5wn12p3l4"
       ],
@@ -111,6 +152,7 @@
       "packet": "PJX-01",
       "title": "Reopen the Heritage pair in Visual FoxPro",
       "status": "pending",
+      "evidence_class": "implemented-unverified",
       "topics": [
         "_5wn12p3l4",
         "_5wn12pdzy"
@@ -122,6 +164,7 @@
       "packet": "PJX-01",
       "title": "CREATE PROJECT command options",
       "status": "pending",
+      "evidence_class": "spec-backed",
       "topics": [
         "_5wn12pd3t"
       ],
@@ -132,6 +175,7 @@
       "packet": "PRG-02",
       "title": "Nested function calls and LOCAL isolation",
       "status": "implemented",
+      "evidence_class": "implemented-unverified",
       "topics": [
         "_5wn12pdvw",
         "_5wn12pekn"
@@ -144,6 +188,7 @@
       "packet": "PRG-02",
       "title": "DO WITH variable by reference",
       "status": "implemented",
+      "evidence_class": "implemented-unverified",
       "topics": [
         "_5wn12pdii",
         "_5wn12pdvw"
@@ -156,6 +201,7 @@
       "packet": "PRG-02",
       "title": "SET UDFPARMS and external procedure scope",
       "status": "pending",
+      "evidence_class": "spec-backed",
       "topics": [
         "_5wn12pfoq",
         "_5wn12pffw"
@@ -167,6 +213,7 @@
       "packet": "DATA-01",
       "title": "USE IN 0 and SELECT an alias",
       "status": "implemented",
+      "evidence_class": "implemented-unverified",
       "topics": [
         "_5wn12pfut",
         "_5wn12pesg",
@@ -180,6 +227,7 @@
       "packet": "DATA-01",
       "title": "Failed USE retains loaded state",
       "status": "implemented",
+      "evidence_class": "implemented-unverified",
       "topics": [
         "_5wn12pfut"
       ],
@@ -191,6 +239,7 @@
       "packet": "SQL-01",
       "title": "Filter joined rows before grouping",
       "status": "implemented",
+      "evidence_class": "implemented-unverified",
       "topics": [
         "_5wn12peq9",
         "_5wn12peqj"
@@ -203,6 +252,7 @@
       "packet": "SQL-01",
       "title": "WHERE logical precedence and unknown",
       "status": "implemented",
+      "evidence_class": "implemented-unverified",
       "topics": [
         "_5wn12peq9"
       ],
@@ -214,6 +264,7 @@
       "packet": "SQL-01",
       "title": "WHERE binding without rows",
       "status": "implemented",
+      "evidence_class": "implemented-unverified",
       "topics": [
         "_5wn12peq9"
       ],
@@ -224,17 +275,20 @@
       "id": "sql-having-aggregate-filters",
       "packet": "SQL-01",
       "title": "HAVING filters an aggregate result",
-      "status": "pending",
+      "status": "implemented",
+      "evidence_class": "implemented-unverified",
       "topics": [
         "_5wn12per7"
       ],
-      "expected": "Evaluate aggregate predicates after grouping and compare result metadata."
+      "expected": "Evaluate SUM predicates after grouping with SET DELETED OFF. Check the selected aliases and result rows.",
+      "evidence": "Synthetic: having_filters_grouped_aggregates_after_where_and_before_order and having_observes_unknown_aggregate_comparisons_and_outer_join_nulls."
     },
     {
       "id": "text-codec-exact-round-trip",
       "packet": "I18N-01",
       "title": "Strict single-byte code page round trips",
       "status": "implemented",
+      "evidence_class": "implemented-unverified",
       "topics": [
         "_5wn12p5rj",
         "_5wn12p5s3"
@@ -247,6 +301,7 @@
       "packet": "I18N-01",
       "title": "CPCONVERT and accented collation",
       "status": "pending",
+      "evidence_class": "spec-backed",
       "topics": [
         "_5wn12ppyw",
         "_5wn12p5ts"
@@ -258,6 +313,7 @@
       "packet": "IO-01",
       "title": "Low-level file read/write round trip",
       "status": "implemented",
+      "evidence_class": "implemented-unverified",
       "topics": [
         "_5wn12pqob",
         "_5wn12pqqa",
@@ -272,6 +328,7 @@
       "packet": "IO-01",
       "title": "Scoped file operations refuse links and traversal",
       "status": "implemented",
+      "evidence_class": "implemented-unverified",
       "topics": [
         "_5wn12pqob",
         "_5wn12pqj0"
@@ -284,6 +341,7 @@
       "packet": "IO-01",
       "title": "FERROR legacy and host-specific mapping",
       "status": "pending",
+      "evidence_class": "spec-backed",
       "topics": [
         "_5wn12pqjw"
       ],
@@ -294,6 +352,7 @@
       "packet": "BUILD-04",
       "title": "Load an original FXP produced by COMPILE",
       "status": "pending",
+      "evidence_class": "implemented-unverified",
       "topics": [
         "_5wn12pcx6",
         "_5wn12pdii"
@@ -305,6 +364,7 @@
       "packet": "BUILD-04",
       "title": "Load an original APP produced by BUILD APP",
       "status": "pending",
+      "evidence_class": "implemented-unverified",
       "topics": [
         "_5wn12pctr",
         "_5wn12pdii"
@@ -316,6 +376,7 @@
       "packet": "MAP-01",
       "title": "Lookup from Help topic to a testable case",
       "status": "implemented",
+      "evidence_class": "implemented-unverified",
       "topics": [
         "_5wn12pc9j",
         "_5wn12p3l4"
@@ -328,6 +389,7 @@
       "packet": "PJX-02",
       "title": "Edit and reopen a project membership list",
       "status": "implemented",
+      "evidence_class": "implemented-unverified",
       "topics": [
         "_5wn12p3lp",
         "_5wn12p3p0",
@@ -341,6 +403,7 @@
       "packet": "BUILD-01",
       "title": "Preview included and excluded files and identify Main",
       "status": "implemented",
+      "evidence_class": "implemented-unverified",
       "topics": [
         "_5wn12pycu",
         "_5wn12p3p0"
@@ -353,6 +416,7 @@
       "packet": "PRG-01",
       "title": "FOR bounds and ordered DO CASE branches",
       "status": "implemented",
+      "evidence_class": "implemented-unverified",
       "topics": [
         "_5wn12pdnr",
         "_5wn12pdi8"
@@ -365,6 +429,7 @@
       "packet": "PRG-01",
       "title": "ASC and CHR preserve projected bytes",
       "status": "implemented",
+      "evidence_class": "implemented-unverified",
       "topics": [
         "_5wn12pph7",
         "_5wn12ppum"
@@ -377,6 +442,7 @@
       "packet": "I18N-01",
       "title": "CPCONVERT exact conversion between supported pages",
       "status": "implemented",
+      "evidence_class": "implemented-unverified",
       "topics": [
         "_5wn12ppyw"
       ],
@@ -388,6 +454,7 @@
       "packet": "SQL-01",
       "title": "HAVING evaluates SUM after grouping",
       "status": "implemented",
+      "evidence_class": "implemented-unverified",
       "topics": [
         "_5wn12per7"
       ],
@@ -399,11 +466,40 @@
       "packet": "SQL-01",
       "title": "HAVING distinguishes unknown aggregate comparisons",
       "status": "implemented",
+      "evidence_class": "implemented-unverified",
       "topics": [
         "_5wn12per7"
       ],
       "expected": "Keep SQL three-valued predicate behavior for an outer join group with NULL values.",
       "evidence": "Synthetic: having_observes_unknown_aggregate_comparisons_and_outer_join_nulls."
+    },
+    {
+      "id": "data-form-prg-command-query-share-cursor-and-deleted",
+      "packet": "DATA-01",
+      "title": "Share a work area and SET DELETED across startup, forms, command entry and SELECT",
+      "status": "implemented",
+      "evidence_class": "implemented-unverified",
+      "topics": [
+        "_5wn12pf1r",
+        "_5wn12p6bj",
+        "_5wn12pfrb",
+        "_5wn12pepw"
+      ],
+      "expected": "With SET DELETED OFF, a Click uses SKIP to land on a marked record and changes the form caption, a control value and Enabled in the same method. A later SET DELETED ON leaves that physical cursor in place and filters the next SQL result.",
+      "evidence": "Synthetic Rust integration: form_click_and_query_share_the_command_window_cursor_and_deleted_setting."
+    },
+    {
+      "id": "project-member-types-free-tables-libraries-applications",
+      "packet": "PJX-02",
+      "title": "Store API libraries and applications in their project groups",
+      "status": "implemented",
+      "evidence_class": "implemented-unverified",
+      "topics": [
+        "_5wn12q0q4",
+        "_5wn12p3lp"
+      ],
+      "expected": "Group TYPE D under Data as Free Tables. Add FLL, APP and EXE members with TYPE L or Z and show the corresponding Code groups.",
+      "evidence": "Synthetic Rust integration: ide_serves_icons_and_preserves_vfp_project_member_types."
     }
   ]
 }

@@ -5,7 +5,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use heritage_foxpro::sql;
+use heritage_foxpro::{data_session::DataSession, sql};
 
 use super::{
     paths::{read_input, scoped_path},
@@ -21,9 +21,10 @@ pub(crate) struct QuerySource {
 pub(crate) fn execute(
     source: QuerySource,
     root: Option<&Path>,
+    data: &DataSession,
 ) -> Result<sql::Relation, Box<dyn Error>> {
     let input = read_input(&source.path, MAX_PRG_BYTES)?;
-    let program = heritage_foxpro::text::decode_windows_1252(&input);
+    let program = super::source_editor::decode_source(&input)?;
     let query = sql::Select::parse(&program)?;
     let mut files = std::collections::HashMap::new();
     let tables = query.tables();
@@ -42,11 +43,17 @@ pub(crate) fn execute(
 
     let mut catalog = sql::Catalog::default();
     for name in tables {
+        if source.database.is_none()
+            && let Some(table) = data.table(name)
+        {
+            catalog.insert_table(None, name, table)?;
+            continue;
+        }
         let path = files
             .get(name)
             .ok_or_else(|| format!("missing DBF for table {name}"))?;
         let input = read_input(&scoped_path(path, root)?, 32 * 1024 * 1024)?;
         catalog.insert_dbf(source.database.as_deref(), name, &input)?;
     }
-    Ok(query.execute(&catalog)?)
+    Ok(query.execute_in_session(&catalog, data)?)
 }

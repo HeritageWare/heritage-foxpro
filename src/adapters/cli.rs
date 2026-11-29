@@ -23,7 +23,7 @@ const HELP: &str = "Usage:
   heritage-foxpro form serve <file.scx> [--library <file.vcx>]... [--table alias=file.dbf] [--init control]... [--port number]
   heritage-foxpro dbf inspect <file.dbf>
   heritage-foxpro dbf rows <file.dbf> [--deleted on|off]
-  heritage-foxpro sql query <file.qpr> --data-dir <dir> [--database <name>] [--format tsv|html]
+  heritage-foxpro sql query <file.qpr> --data-dir <dir> [--database <name>] [--deleted on|off] [--format tsv|html]
 ";
 
 enum Command {
@@ -31,7 +31,7 @@ enum Command {
     Run(OsString, RunScope),
     Inspect(OsString),
     Rows(OsString, bool),
-    Query(QuerySource, bool),
+    Query(QuerySource, bool, bool),
     Form(form_cli::Args),
     Ide(ide::Args),
 }
@@ -82,7 +82,8 @@ fn parse_args(args: &[OsString]) -> Option<Command> {
             form_cli::Args::parse(path, options, keyword(1)?).map(Command::Form)
         }
         [_, _, path, options @ ..] if keyword(0) == Some("sql") && keyword(1) == Some("query") => {
-            query_args(path, options).map(|(source, html)| Command::Query(source, html))
+            query_args(path, options)
+                .map(|(source, html, deleted)| Command::Query(source, html, deleted))
         }
         [] => Some(Command::Help),
         [_] if matches!(keyword(0), Some("--help" | "-h")) => Some(Command::Help),
@@ -118,10 +119,11 @@ fn parse_args(args: &[OsString]) -> Option<Command> {
     }
 }
 
-fn query_args(path: &OsStr, options: &[OsString]) -> Option<(QuerySource, bool)> {
+fn query_args(path: &OsStr, options: &[OsString]) -> Option<(QuerySource, bool, bool)> {
     let mut directory = None;
     let mut database = None;
     let mut html = None;
+    let mut deleted = None;
     let (pairs, remainder) = options.as_chunks::<2>();
     if !remainder.is_empty() {
         return None;
@@ -140,6 +142,13 @@ fn query_args(path: &OsStr, options: &[OsString]) -> Option<(QuerySource, bool)>
                 }
                 database = Some(value.to_owned());
             }
+            "--deleted" if deleted.is_none() => {
+                deleted = Some(match value.to_str()? {
+                    "on" => true,
+                    "off" => false,
+                    _ => return None,
+                });
+            }
             "--format" if html.is_none() => {
                 html = Some(match value.to_str()? {
                     "html" => true,
@@ -157,6 +166,7 @@ fn query_args(path: &OsStr, options: &[OsString]) -> Option<(QuerySource, bool)>
             database,
         },
         html.unwrap_or(false),
+        deleted.unwrap_or(false),
     ))
 }
 
@@ -174,8 +184,10 @@ fn execute(command: Command, output: &mut impl Write) -> Result<(), Box<dyn Erro
             let table = dbf::Table::parse(&data)?;
             dbf_output::rows_page(&table, hide_deleted, 0, table.record_count, output)?;
         }
-        Command::Query(source, html) => {
-            let result = query::execute(source, None)?;
+        Command::Query(source, html, deleted) => {
+            let data = heritage_foxpro::data_session::DataSession::default();
+            data.set_deleted(deleted);
+            let result = query::execute(source, None, &data)?;
             if html {
                 sql_output::html(&result, output)?;
             } else {

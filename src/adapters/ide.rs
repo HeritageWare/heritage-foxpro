@@ -17,12 +17,13 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use heritage_foxpro::{dbf, prg, project, text::decode_windows_1252};
+use heritage_foxpro::{dbf, prg, project};
 use tiny_http::{Header, Method, Request, Response, Server};
 
 use super::{dbf_output, form_output, form_web};
 use crate::application::{
     build_plan::{self, BuildIssue, MemberState},
+    completion,
     designer::Designer,
     forms::{self as form_app, FormSource},
     paths::{
@@ -31,6 +32,7 @@ use crate::application::{
     program::{self, MAX_PRG_BYTES},
     projects,
     query::{self, QuerySource},
+    source_editor::{SourceEditor, decode_source},
 };
 
 const MAX_PROJECT_BYTES: usize = 32 * 1024 * 1024;
@@ -103,6 +105,8 @@ struct Workspace {
     session: Option<FormSession>,
     designer: Option<Designer>,
     next_designer: u64,
+    source_editor: Option<SourceEditor>,
+    next_source_editor: u64,
     command: prg::CommandSession,
     command_count: usize,
 }
@@ -163,6 +167,8 @@ impl Workspace {
             session: None,
             designer: None,
             next_designer: 0,
+            source_editor: None,
+            next_source_editor: 0,
             command: prg::CommandSession::default(),
             command_count: 0,
         })
@@ -192,6 +198,18 @@ impl Workspace {
                     include_str!("../../ui/web/menu-catalog.json"),
                 );
             }
+            (&Method::Get, "/vfp-members.json") => {
+                return Reply::new(
+                    "application/json",
+                    include_str!("../../coverage/vfp-members.json"),
+                );
+            }
+            (&Method::Get, "/code-editor.js") => {
+                return Reply::new(
+                    "text/javascript",
+                    include_str!("../../ui/web/code-editor.js"),
+                );
+            }
             (&Method::Get, "/coverage.js") => {
                 return Reply::new("text/javascript", include_str!("../../ui/web/coverage.js"));
             }
@@ -215,6 +233,9 @@ impl Workspace {
                     "application/json",
                     include_str!("../../coverage/cases.json"),
                 );
+            }
+            (&Method::Get, "/icons.svg") => {
+                return Reply::new("image/svg+xml", include_str!("../../ui/web/icons.svg"));
             }
             (&Method::Get, "/ide.css") => {
                 return Reply::new("text/css", include_str!("../../ui/web/ide.css"));
@@ -247,6 +268,19 @@ impl Workspace {
                     return Reply::error(400, "Invalid project ID.");
                 };
                 self.describe_build_plan(id)
+            }
+            (&Method::Get, "/api/source/work-areas") => {
+                return Reply::new("application/json", self.work_areas_json());
+            }
+            (&Method::Post, "/api/source/open") => match run_ids(request, origin) {
+                Ok((project, asset)) => self.open_source(project, asset),
+                Err(reply) => return reply,
+            },
+            (&Method::Post, "/api/source/save") => {
+                match action_body(request, origin, 4 * MAX_PRG_BYTES + 32) {
+                    Ok(body) => self.save_source(&body),
+                    Err(reply) => return reply,
+                }
             }
             (&Method::Post, "/api/designer/open") => match run_ids(request, origin) {
                 Ok((project, asset)) => self.open_designer(project, asset),
@@ -318,6 +352,86 @@ impl Workspace {
         result.unwrap_or_else(|error| Reply::error(422, error.to_string()))
     }
 
+    fn work_areas_json(&self) -> String {
+        let mut areas = self.command.open_work_areas();
+        areas.sort_by_key(|area| area.number);
+        let mut out = String::from("[");
+        for (index, area) in areas.into_iter().enumerate() {
+            let (number, selected) = (area.number, area.selected);
+            if index != 0 {
+                out.push(',');
+            }
+            write!(
+                out,
+                r#"{{"area":{number},"selected":{selected},"alias":{},"fields":["#,
+                json(&area.alias)
+            )
+            .expect("String writes cannot fail");
+            for (index, field) in area.table.fields.iter().enumerate() {
+                if index != 0 {
+                    out.push(',');
+                }
+                write!(
+                    out,
+                    r#"{{"name":{},"kind":{},"width":{},"decimals":{}}}"#,
+                    json(&field.name),
+                    json(&char::from(field.kind).to_string()),
+                    field.width,
+                    field.decimals
+                )
+                .expect("String writes cannot fail");
+            }
+            out.push_str("]}");
+        }
+        out.push(']');
+        out
+    }
+
+    fn open_source(&mut self, project: usize, asset: usize) -> Result<Reply, Box<dyn Error>> {
+        self.load(project)?;
+        let loaded = &self.loaded.as_ref().ok_or("No project open.")?.1;
+        let member = loaded.member(asset)?;
+        if member.view() != "source" {
+            return Err("Select a source file to edit.".into());
+        }
+        self.next_source_editor = self
+            .next_source_editor
+            .checked_add(1)
+            .ok_or("Editor ID limit reached.")?;
+        let path = member.path(&self.root)?;
+        let editor = SourceEditor::open(path.clone(), self.next_source_editor)?;
+        let files = if has_extension(&path, "txt") {
+            Vec::new()
+        } else {
+            let members: Vec<_> = loaded
+                .members
+                .iter()
+                .filter_map(|member| member.file.as_deref())
+                .collect();
+            completion::index(&self.root, &members)
+        };
+        let body = format!(
+            r#"{{"id":"{}","text":{},"workAreas":{},"objects":{}}}"#,
+            editor.id,
+            json(&editor.text()?),
+            self.work_areas_json(),
+            describe_completion(&self.root, &loaded.directory, &path, &files),
+        );
+        self.source_editor = Some(editor);
+        Ok(Reply::new("application/json", body))
+    }
+
+    fn save_source(&mut self, body: &str) -> Result<Reply, Box<dyn Error>> {
+        let (id, draft) = body.split_once('\n').ok_or("Invalid source save action.")?;
+        let editor = self
+            .source_editor
+            .as_mut()
+            .filter(|editor| id.parse() == Ok(editor.id))
+            .ok_or("The source editor has expired. Reopen the file.")?;
+        editor.save(&self.root, draft)?;
+        Ok(Reply::new("application/json", "{}"))
+    }
+
     fn open_designer(&mut self, project: usize, asset: usize) -> Result<Reply, Box<dyn Error>> {
         self.load(project)?;
         let member = self
@@ -384,7 +498,15 @@ impl Workspace {
         }
         self.command_count += 1;
         let mut output = BoundedOutput::default();
-        let diagnostic = self.command.execute(source, &mut output).err();
+        let directory = self
+            .loaded
+            .as_ref()
+            .map_or(self.root.as_path(), |(_, project)| &project.directory);
+        let mut tables = program::CommandTables::new(&self.root, directory);
+        let diagnostic = self
+            .command
+            .execute_with_host(source, &mut tables, &mut output)
+            .err();
         let text = json(&output.string()?);
         let body = if let Some(error) = diagnostic {
             format!(
@@ -479,6 +601,8 @@ impl Workspace {
                 Some("mnx") => b'M',
                 Some("frx") => b'R',
                 Some("lbx") => b'B',
+                Some("fll") => b'L',
+                Some("app" | "exe") => b'Z',
                 Some("txt") => b'T',
                 _ => return Err("Unsupported project member type.".into()),
             };
@@ -614,7 +738,7 @@ impl Workspace {
             return Ok(Reply::new("text/html", output.string()?));
         }
         let text = match member.view() {
-            "source" => decode_windows_1252(&read_input(&path, MAX_PRG_BYTES)?),
+            "source" => decode_source(&read_input(&path, MAX_PRG_BYTES)?)?,
             "table" => {
                 let input = read_input(&path, MAX_DBF_BYTES)?;
                 let mut output = BoundedOutput::default();
@@ -702,7 +826,11 @@ impl Workspace {
             }
         } else if has_extension(&path, "qpr") {
             let mut output = BoundedOutput::default();
-            let result = query::execute(loaded.query_source(path), Some(&self.root))?;
+            let result = query::execute(
+                loaded.query_source(path),
+                Some(&self.root),
+                &self.command.data_session(),
+            )?;
             super::sql_output::tsv(&result, &mut output)?;
             return Ok(Reply::new(
                 "application/json",
@@ -711,7 +839,7 @@ impl Workspace {
         } else {
             return Err("No runtime entry point for this member type.".into());
         };
-        let (session, report) = FormSession::start(target)?;
+        let (session, report) = FormSession::start(target, self.command.data_session())?;
         if report.has_forms {
             self.session = Some(session);
         }
@@ -908,7 +1036,7 @@ impl Member {
             b'd' | b'D' | b'Q' => "Data",
             b'K' | b'R' | b'B' => "Documents",
             b'V' => "Classes",
-            b'P' | b'A' => "Code",
+            b'P' | b'L' | b'Z' => "Code",
             _ => "Other",
         }
     }
@@ -917,10 +1045,12 @@ impl Member {
         match self.entry.kind {
             b'K' => "Forms",
             b'P' => "Programs",
+            b'L' => "API Libraries",
+            b'Z' => "Applications",
             b'Q' => "Queries",
             b'V' => "Class Libraries",
             b'd' => "Databases",
-            b'D' => "Tables",
+            b'D' => "Free Tables",
             b'R' => "Reports",
             b'B' => "Labels",
             b'M' => "Menus",
@@ -1069,6 +1199,7 @@ fn finished_run(output: &str, error: Option<&(dyn Error + 'static)>) -> String {
 
 fn run_forms(
     target: FormRun,
+    data: heritage_foxpro::data_session::DataSession,
     output: &mut RunOutput,
     publisher: &RunPublisher,
     stop: Arc<AtomicBool>,
@@ -1082,7 +1213,7 @@ fn run_forms(
         FormRun::Direct(source) => form_web::FormGroup::new(0)?
             .pump(
                 vec![source],
-                program::FormExecution::default(),
+                program::FormExecution::with_data_session(data),
                 control,
                 &mut |_| Err("This form has no project loader.".into()),
                 &mut |urls| publisher.forms_ready(urls, false),
@@ -1125,8 +1256,14 @@ fn run_forms(
                 })();
                 result.map_err(|error: Box<dyn Error>| error.to_string())
             });
-            let Some(forms) =
-                program::run_with_events(&root, &directory, path, output, Some((pump, clear)))?
+            let Some(forms) = program::run_with_events(
+                &root,
+                &directory,
+                path,
+                output,
+                Some((pump, clear)),
+                data,
+            )?
             else {
                 return Ok(());
             };
@@ -1170,7 +1307,10 @@ fn project_form_sources(
 }
 
 impl FormSession {
-    fn start(target: FormRun) -> Result<(Self, RunReport), Box<dyn Error>> {
+    fn start(
+        target: FormRun,
+        data: heritage_foxpro::data_session::DataSession,
+    ) -> Result<(Self, RunReport), Box<dyn Error>> {
         let stop = Arc::new(AtomicBool::new(false));
         let clear = Arc::new(AtomicBool::new(false));
         let update = Arc::new(Mutex::new(None));
@@ -1192,7 +1332,14 @@ impl FormSession {
                     revision: Rc::default(),
                     output: output.clone(),
                 };
-                let result = run_forms(target, &mut output, &publisher, thread_stop, thread_clear);
+                let result = run_forms(
+                    target,
+                    data,
+                    &mut output,
+                    &publisher,
+                    thread_stop,
+                    thread_clear,
+                );
                 thread_waiting.store(false, Ordering::Release);
                 let startup = sender.lock().unwrap().take();
                 let body = finished_run(
@@ -1314,6 +1461,44 @@ fn header<'a>(request: &'a Request, name: &'static str) -> Option<&'a str> {
     values.next().is_none().then(|| first.value.as_str())
 }
 
+fn describe_completion(
+    root: &Path,
+    directory: &Path,
+    source: &Path,
+    files: &[completion::File],
+) -> String {
+    let mut output = format!(
+        r#"{{"directory":{},"source":{},"files":["#,
+        json(&completion::relative(root, directory).unwrap_or_default()),
+        json(&completion::relative(root, source).unwrap_or_default()),
+    );
+    for (index, file) in files.iter().enumerate() {
+        if index != 0 {
+            output.push(',');
+        }
+        write!(output, r#"{{"path":{},"records":["#, json(&file.path)).unwrap();
+        for (index, object) in file.objects.iter().enumerate() {
+            if index != 0 {
+                output.push(',');
+            }
+            write!(
+                output,
+                r#"{{"name":{},"parent":{},"base":{},"class":{},"library":{},"properties":[{}],"methods":[{}]}}"#,
+                json(&object.name),
+                json(&object.parent),
+                json(&object.base),
+                json(&object.class),
+                object.library.as_deref().map_or_else(|| "null".into(), json),
+                object.properties.iter().map(|name| json(name)).collect::<Vec<_>>().join(","),
+                object.methods.iter().map(|name| json(name)).collect::<Vec<_>>().join(","),
+            ).unwrap();
+        }
+        output.push_str("]}");
+    }
+    output.push_str("]}");
+    output
+}
+
 pub(crate) fn json(value: &str) -> String {
     let mut escaped = String::from("\"");
     for ch in value.chars() {
@@ -1365,7 +1550,7 @@ impl Reply {
             ("Referrer-Policy", "no-referrer"),
             (
                 "Content-Security-Policy",
-                "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; frame-src 'self'; frame-ancestors 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'",
+                "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self'; frame-src 'self'; frame-ancestors 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'",
             ),
         ] {
             response

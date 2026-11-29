@@ -87,7 +87,7 @@ fn invalid_mode_is_a_usage_error() {
 }
 
 #[test]
-fn sql_html_exports_actual_rows_and_escapes_table_values() {
+fn sql_html_exports_visible_rows_and_escapes_table_values() {
     let query = Fixture::new("view.qpr", b"SELECT NAME, TOTAL FROM report");
     let folder = query.0.parent().unwrap();
     let original = folder.join("RePoRt.DBF");
@@ -98,7 +98,14 @@ fn sql_html_exports_actual_rows_and_escapes_table_values() {
 
     let output = query.invoke(
         &["sql", "query"],
-        &["--data-dir", folder.to_str().unwrap(), "--format", "html"],
+        &[
+            "--data-dir",
+            folder.to_str().unwrap(),
+            "--deleted",
+            "on",
+            "--format",
+            "html",
+        ],
     );
     assert!(output.status.success(), "{output:?}");
     let html = String::from_utf8(output.stdout).unwrap();
@@ -1146,6 +1153,278 @@ fn read_events_holds_the_prg_stack_and_shares_state_across_forms() {
     );
 }
 
+#[test]
+fn form_click_and_query_share_the_command_window_cursor_and_deleted_setting() {
+    use heritage_foxpro::project::{Edit, edit, empty_project};
+
+    let startup = Fixture::new(
+        "startup.prg",
+        b"USE items\nSET DELETED OFF\nDO FORM demo.scx\nREAD EVENTS",
+    );
+    let root = startup.0.parent().unwrap();
+    fs::write(root.join("items.dbf"), synthetic_table()).unwrap();
+    fs::write(root.join("visible.qpr"), "SELECT name, total FROM items").unwrap();
+    let (scx, sct) = object_pair_with_methods(&[
+        [
+            "form",
+            "",
+            "form",
+            "Demo",
+            "",
+            "Width = 180\nHeight = 100",
+            "",
+        ],
+        [
+            "cursor",
+            "",
+            "cursor",
+            "ItemsCursor",
+            "DataEnvironment",
+            "Alias = 'items'\nCursorSource = 'items'",
+            "",
+        ],
+        [
+            "textbox",
+            "",
+            "textbox",
+            "Item",
+            "Demo",
+            "Width = 100\nHeight = 20\nControlSource = 'items.name'",
+            "",
+        ],
+        [
+            "checkbox",
+            "",
+            "checkbox",
+            "Flag",
+            "Demo",
+            "Top = 25\nWidth = 100\nHeight = 20\nValue = .F.",
+            "",
+        ],
+        [
+            "commandbutton",
+            "",
+            "commandbutton",
+            "NextItem",
+            "Demo",
+            "Top = 50\nWidth = 100\nHeight = 20\nCaption = 'Advance'",
+            concat!(
+                "PROCEDURE Click\nLOCAL previous\nprevious = RECNO()\nSKIP\n",
+                "IF RECNO() = previous + 1 AND DELETED() AND !EOF() AND !BOF()\n",
+                "    THISFORM.Caption = 'Moved to deleted row'\n",
+                "    THISFORM.Flag.Value = .T.\n",
+                "    THIS.Enabled = .F.\n",
+                "    THISFORM.Refresh()\n",
+                "ENDIF\nSET DELETED ON\nENDPROC",
+            ),
+        ],
+    ]);
+    fs::write(root.join("demo.scx"), scx).unwrap();
+    fs::write(root.join("demo.sct"), sct).unwrap();
+    let (mut pjx, mut pjt) = empty_project("demo.pjx", "").unwrap();
+    for (name, kind) in [
+        ("startup.prg", b'P'),
+        ("demo.scx", b'K'),
+        ("visible.qpr", b'Q'),
+    ] {
+        (pjx, pjt) = edit(&pjx, &pjt, Edit::Add { name, kind }).unwrap();
+    }
+    let (pjx, pjt) = edit(&pjx, &pjt, Edit::SetMain(0)).unwrap();
+    fs::write(root.join("demo.pjx"), pjx).unwrap();
+    fs::write(root.join("demo.pjt"), pjt).unwrap();
+    let (_server, ide) = start_project_ide(root);
+    let command = |source| post_local(&ide, "/api/command", source);
+    let query = || post_local(&ide, "/api/run", "0:2");
+    assert!(command("SET DELETED ON").contains(r#""error":null"#));
+    let startup = post_local(&ide, "/api/project/run", "0");
+    assert!(startup.contains(r#""waiting":true"#), "{startup}");
+    let url = startup
+        .split_once(r#""forms":[""#)
+        .unwrap()
+        .1
+        .split('"')
+        .next()
+        .unwrap();
+    let boundary = url.trim_start_matches("http://").find('/').unwrap() + "http://".len();
+    assert!(query().contains("-2.5000"));
+    assert!(command("? RECNO(), DELETED()").contains(r#""output":"\r\n1 .F.""#));
+
+    let changed = post_local(
+        &url[..boundary],
+        &format!("{}event", &url[boundary..]),
+        "click:NextItem",
+    );
+    assert!(changed.starts_with("HTTP/1.1 200"), "{changed}");
+    assert!(
+        changed.contains("<title>Moved to deleted row</title>"),
+        "{changed}"
+    );
+    assert!(changed.contains("data-vfp-value=\".T.\""));
+    assert!(changed.contains("value=\"é  \""));
+    let button = changed.split_once(r#"data-vfp-name="NextItem""#).unwrap().1;
+    assert!(button.split_once('>').unwrap().0.contains(" disabled"));
+    assert!(command("? RECNO(), DELETED(), items.name").contains("2 .T. é  "));
+    let visible = query();
+    assert!(visible.contains("0.0001"), "{visible}");
+    assert!(!visible.contains("-2.5000"), "{visible}");
+
+    assert!(command("GO TOP\n? RECNO(), DELETED()").contains(r#""output":"\r\n1 .F.""#));
+    let host = &url["http://".len()..boundary];
+    let page = http(
+        host,
+        &format!(
+            "GET {} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n",
+            &url[boundary..]
+        ),
+    );
+    assert!(page.contains(r#"data-recno="1""#));
+    assert!(page.contains(r#"value="A  ""#));
+    assert!(command("GO 2\n? RECNO(), DELETED()").contains(r#""output":"\r\n2 .T.""#));
+    assert!(command("GO 0").contains(r#""code":5"#));
+    assert!(command("? RECNO()").contains(r#""output":"\r\n2""#));
+    assert!(post_local(&ide, "/api/run/clear-events", "1").starts_with("HTTP/1.1 200"));
+}
+
+#[test]
+fn ide_serves_icons_and_preserves_vfp_project_member_types() {
+    use heritage_foxpro::project::{Edit, edit, empty_project};
+
+    let fixture = Fixture::new("local.dbf", &synthetic_table());
+    let root = fixture.0.parent().unwrap();
+    let (pjx, pjt) = empty_project("demo.pjx", "").unwrap();
+    let (pjx, pjt) = edit(
+        &pjx,
+        &pjt,
+        Edit::Add {
+            name: "local.dbf",
+            kind: b'D',
+        },
+    )
+    .unwrap();
+    fs::write(root.join("demo.pjx"), pjx).unwrap();
+    fs::write(root.join("demo.pjt"), pjt).unwrap();
+    let (_server, ide) = start_project_ide(root);
+    for name in ["library.FLL", "program.APP", "program.exe"] {
+        fs::write(root.join(name), b"synthetic asset").unwrap();
+        let reply = post_local(&ide, "/api/project/edit", &format!("0\nadd\n{name}"));
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    }
+    let host = ide.trim_start_matches("http://");
+    let get = |route| {
+        http(
+            host,
+            &format!("GET {route} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"),
+        )
+    };
+    let listing = get("/api/project?project=0");
+    for (name, kind) in [
+        ("local.dbf", "Free Tables"),
+        ("library.FLL", "API Libraries"),
+        ("program.APP", "Applications"),
+        ("program.exe", "Applications"),
+    ] {
+        assert!(
+            listing.contains(&format!(r#""name":"{name}","kind":"{kind}""#)),
+            "{listing}"
+        );
+    }
+    let icons = get("/icons.svg");
+    assert!(icons.starts_with("HTTP/1.1 200"), "{icons}");
+    assert!(
+        icons
+            .to_ascii_lowercase()
+            .contains("content-type: image/svg+xml")
+    );
+    assert!(icons.contains("img-src 'self';"));
+    assert!(icons.contains("<svg"));
+}
+
+#[test]
+fn command_work_areas_publish_live_aliases_and_field_descriptors() {
+    let table = Fixture::new("customers.dbf", &synthetic_table());
+    let root = table.0.parent().unwrap();
+    let (_server, origin) = start_project_ide(root);
+    let command = |source| post_local(&origin, "/api/command", source);
+    let areas = || {
+        let host = origin.strip_prefix("http://").unwrap();
+        http(
+            host,
+            &format!(
+                "GET /api/source/work-areas HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+    };
+    assert!(command("USE customers ALIAS clients").contains(r#""error":null"#));
+    assert!(command("SKIP").contains(r#""error":null"#));
+    assert!(command("? RECNO()").contains(r#""output":"\r\n2""#));
+    assert!(command("USE customers IN 0 ALIAS accounts").contains(r#""error":null"#));
+    assert!(command("SELECT accounts").contains(r#""error":null"#));
+    assert!(command("USE missing").contains("was not found"));
+    let result = areas();
+    assert!(result.contains(r#""selected":true,"alias":"ACCOUNTS""#));
+    assert!(result.contains(r#""selected":false,"alias":"CLIENTS""#));
+    assert!(result.contains(r#"{"name":"NAME","kind":"C","width":3,"decimals":0}"#));
+    assert!(result.contains(r#"{"name":"TOTAL","kind":"Y","width":8,"decimals":4}"#));
+    assert!(command("USE").contains(r#""error":null"#));
+    let result = areas();
+    assert!(!result.contains("ACCOUNTS"));
+    assert!(result.contains(r#""selected":false,"alias":"CLIENTS""#));
+    assert!(command("SELECT clients").contains(r#""error":null"#));
+    assert!(areas().contains(r#""selected":true,"alias":"CLIENTS""#));
+    assert_eq!(fs::read(&table.0).unwrap(), synthetic_table());
+}
+
+#[test]
+fn source_editor_preserves_bytes_and_rejects_stale_saves() {
+    use heritage_foxpro::project::{Edit, edit, empty_project};
+
+    let source = Fixture::new("program.prg", b"* Caf\xe9\r\n? 'before'\r\nRETURN\r");
+    let root = source.0.parent().unwrap();
+    let (table, memo) = empty_project("source.pjx", "").unwrap();
+    let (table, memo) = edit(
+        &table,
+        &memo,
+        Edit::Add {
+            name: "program.prg",
+            kind: b'P',
+        },
+    )
+    .unwrap();
+    fs::write(root.join("source.pjx"), table).unwrap();
+    fs::write(root.join("source.pjt"), memo).unwrap();
+    let (_server, origin) = start_project_ide(root);
+    let opened = post_local(&origin, "/api/source/open", "0:0");
+    assert!(opened.starts_with("HTTP/1.1 200"), "{opened}");
+    assert!(
+        opened.contains(r#""text":"* Café\n? 'before'\nRETURN\n""#),
+        "{opened}"
+    );
+
+    let saved = post_local(
+        &origin,
+        "/api/source/save",
+        "1\n* Café\n? 'after'\nRETURN\n",
+    );
+    assert!(saved.starts_with("HTTP/1.1 200"), "{saved}");
+    assert_eq!(
+        fs::read(&source.0).unwrap(),
+        b"* Caf\xe9\r\n? 'after'\r\nRETURN\r"
+    );
+
+    let invalid = post_local(&origin, "/api/source/save", "1\n? '🦊'");
+    assert!(invalid.contains("requires Windows-1252"), "{invalid}");
+    fs::write(&source.0, b"? 'external edit'\r\n").unwrap();
+    let stale = post_local(&origin, "/api/source/save", "1\n? 'stale'");
+    assert!(stale.starts_with("HTTP/1.1 422"), "{stale}");
+    assert!(stale.contains("changed on disk"));
+    assert_eq!(fs::read(&source.0).unwrap(), b"? 'external edit'\r\n");
+
+    fs::write(&source.0, b"\xef\xbb\xbf? 1\n").unwrap();
+    assert!(post_local(&origin, "/api/source/open", "0:0").starts_with("HTTP/1.1 200"));
+    assert!(post_local(&origin, "/api/source/save", "2\n? 2\n").starts_with("HTTP/1.1 200"));
+    assert_eq!(fs::read(&source.0).unwrap(), b"\xef\xbb\xbf? 2\n");
+}
+
 fn post_local(origin: &str, endpoint: &str, body: &str) -> String {
     let host = origin.strip_prefix("http://").unwrap();
     http(
@@ -1198,6 +1477,96 @@ fn prg_cli_file_directory_is_explicit_and_preserves_bytes() {
     assert_eq!(fs::read(folder.join("output.bin")).unwrap(), input);
 }
 
+fn completion_assets(root: &Path) {
+    let (base, base_memo) = object_pair_with_methods(&[
+        [
+            "form",
+            "",
+            "form",
+            "BaseDialog",
+            "",
+            "InheritedFlag = .T.",
+            "PROCEDURE ResetDialog\r\n? 'synthetic-method-body'\r\nENDPROC",
+        ],
+        [
+            "container",
+            "",
+            "container",
+            "Details",
+            "BaseDialog",
+            "",
+            "",
+        ],
+        [
+            "textbox",
+            "",
+            "textbox",
+            "CustomerText",
+            "BaseDialog.Details",
+            "Value = 'synthetic-private-value'",
+            "",
+        ],
+    ]);
+    fs::write(root.join("base.vcx"), base).unwrap();
+    fs::write(root.join("base.vct"), base_memo).unwrap();
+    let (library, library_memo) = object_pair(&[[
+        "BaseDialog",
+        "base.vcx",
+        "form",
+        "CustomerDialog",
+        "",
+        "DialogState = 0",
+    ]]);
+    fs::write(root.join("dialogs.vcx"), library).unwrap();
+    fs::write(root.join("dialogs.vct"), library_memo).unwrap();
+    let (completion_form, form_memo) = object_pair(&[
+        [
+            "CustomerDialog",
+            "dialogs.vcx",
+            "form",
+            "CustomerForm",
+            "",
+            "",
+        ],
+        [
+            "commandbutton",
+            "",
+            "commandbutton",
+            "SaveButton",
+            "CustomerForm",
+            "",
+        ],
+    ]);
+    fs::write(root.join("completion.scx"), completion_form).unwrap();
+    fs::write(root.join("completion.sct"), form_memo).unwrap();
+    let (broken, _) = object_pair(&[]);
+    fs::write(root.join("broken.vcx"), broken).unwrap();
+}
+
+#[test]
+fn source_completion_exposes_project_object_metadata_without_memo_contents() {
+    let source = Fixture::new("program.prg", b"RETURN");
+    let root = source.0.parent().unwrap();
+    completion_assets(root);
+    let (table, memo) = heritage_foxpro::project::empty_project("source.pjx", "").unwrap();
+    fs::write(root.join("source.pjx"), table).unwrap();
+    fs::write(root.join("source.pjt"), memo).unwrap();
+    let (_server, origin) = start_project_ide(root);
+    for path in ["program.prg", "dialogs.vcx", "completion.scx", "broken.vcx"] {
+        let added = post_local(&origin, "/api/project/edit", &format!("0\nadd\n{path}"));
+        assert!(added.starts_with("HTTP/1.1 200"), "{added}");
+    }
+    let opened = post_local(&origin, "/api/source/open", "0:0");
+    assert!(opened.starts_with("HTTP/1.1 200"), "{opened}");
+    assert!(opened.contains(r#""library":"base.vcx","properties":["dialogstate"]"#));
+    assert!(opened.contains(r#""methods":["ResetDialog"]"#));
+    assert!(opened.contains(r#""name":"CustomerText","parent":"BaseDialog.Details""#));
+    assert!(opened.contains(r#""name":"SaveButton","parent":"CustomerForm""#));
+    assert!(!opened.contains("synthetic-private-value"));
+    assert!(!opened.contains("synthetic-method-body"));
+    assert!(!opened.contains("broken.vcx"));
+}
+
 #[test]
 #[ignore = "requires Node.js and a Playwright Chromium installation; see TESTING.md"]
 fn ide_designer_browser_round_trip() {
@@ -1220,6 +1589,7 @@ fn ide_designer_browser_round_trip() {
         ],
     ]);
     let root = form.0.parent().unwrap();
+    fs::write(root.join("customers.dbf"), synthetic_table()).unwrap();
     fs::write(root.join("launch.prg"), b"TRY\nERROR 12\nCATCH TO handled WHEN handled.ErrorNo = 12\n? 'Main'\nFINALLY\n?? ' cleaned'\nENDTRY\nERROR 1307").unwrap();
     let (events, events_memo) = object_pair_with_methods(&[
         ["form", "", "form", "Events", "", "Caption = 'Events'", ""],
@@ -1240,6 +1610,7 @@ fn ide_designer_browser_round_trip() {
         b"? 'Before events'\nDO FORM demo.scx\nDO FORM events.scx\nREAD EVENTS\n? 'Between cycles'\nREAD EVENTS\n? 'After events'",
     ).unwrap();
     fs::write(root.join("notes.txt"), b"Keep this file").unwrap();
+    completion_assets(root);
     let (_server, origin) = start_project_ide(root);
     let status = Command::new("node")
         .current_dir(env!("CARGO_MANIFEST_DIR"))
@@ -1263,11 +1634,21 @@ fn ide_designer_browser_round_trip() {
     let table = fs::read(root.join("new-project.pjx")).unwrap();
     let memo = fs::read(root.join("new-project.pjt")).unwrap();
     let new_project = heritage_foxpro::project::parse(&table, &memo).unwrap();
-    assert_eq!(new_project.entries.len(), 2);
-    assert_eq!(new_project.entries[0].name, "launch.prg");
-    assert!(!new_project.entries[0].main);
-    assert_eq!(new_project.entries[1].name, "events.prg");
-    assert!(new_project.entries[1].main);
+    let entries: Vec<_> = new_project
+        .entries
+        .iter()
+        .map(|entry| (entry.name.as_str(), entry.main))
+        .collect();
+    assert_eq!(
+        entries,
+        [
+            ("launch.prg", false),
+            ("dialogs.vcx", false),
+            ("completion.scx", false),
+            ("broken.vcx", false),
+            ("events.prg", true),
+        ]
+    );
     assert_eq!(fs::read(root.join("notes.txt")).unwrap(), b"Keep this file");
 }
 

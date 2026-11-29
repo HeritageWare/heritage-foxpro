@@ -8,26 +8,36 @@ Target release: **Visual FoxPro 9.0 SP2**. The PJX/PJT layout and path resolutio
 | PRG | Display Windows-1252 source and execute the interpreter subset. |
 | QPR | Display query source and execute the read-only SELECT subset. Use the sole project DBC or the sole DBC beside the query to identify the table directory and database qualifier. Queries without a selected DBC use the query directory. |
 | DBF | Inspect the table layout or browse supported records in read-only pages. |
-| SCX/SCT | Preview and edit supported controls. Resolve referenced VCX/VCT files and open supported events with at most one read-only DBF cursor. |
+| SCX/SCT | Preview and edit supported controls. Resolve referenced VCX/VCT files and run supported events. Each form can bind one read-only DBF cursor in the workspace data session. |
 | Other members | Display file metadata when the member is available. |
 
-Project membership and build exclusion are independent. The app can inspect an excluded member when its file is present. Project lists preserve unavailable entries so missing dependencies are visible. The app reads files without writing them until a Form Designer save is requested.
+Project membership and build exclusion are independent. The app can inspect an excluded member when its file is present. Project lists preserve unavailable entries so missing dependencies are visible. File changes occur through explicit project creation, membership edits, or editor saves.
 
 The workspace resolves Windows path separators and ASCII case differences inside the selected folder. A relative member can traverse to a sibling directory within that boundary. Stored absolute member paths under the PJX home directory are rebased to the current project directory. For class libraries, the loader first checks the referring file's directory and then tries an unambiguous matching project member. Open a broader folder when the project has dependencies in sibling directories. Files outside the selected folder, ambiguous paths, and links encountered during file discovery or member resolution are unavailable.
 
-Project size, folder traversal, query output, and form initialization are bounded. Unsupported formats and commands produce diagnostics in the workspace. The compatibility work still includes project startup and hooks, command and event coverage, multiple work areas, broader class and control rendering, complete project editing and building, and compiled application execution. An SCX layout preview identifies a rendered form, while a run verifies only the exercised event paths.
+Project size, folder traversal, query output, and form initialization are bounded. Unsupported formats and commands produce diagnostics in the workspace. The compatibility work still includes project hooks, broader command and event coverage, private data sessions, broader class and control rendering, complete project editing and building, and compiled application execution. An SCX layout preview identifies a rendered form, while a run verifies only the exercised event paths.
 
 ## Visual FoxPro menus and workflow
 
-The shared workspace uses the original Visual FoxPro 9.0 SP2 menu names. The Project and Form menus follow the active workspace context. Use **File → Open…** for opening a project, **Window → Command Window** (Ctrl+F2) for command entry, and **Project → Run File** for the selected PRG, QPR, or SCX. The Project Manager uses the original category names. The in-window menu bar is shared with the browser workspace. AppKit provides native file pickers, text editing accelerators, and window actions.
+The shared workspace uses the original Visual FoxPro 9.0 SP2 menu names. The Project and Form menus follow the active workspace context. Use **File → Open…** for opening a project, **Window → Command Window** (Ctrl+F2) for command entry, and **Project → Run File** for the selected PRG, QPR, or SCX. The Project Manager groups members by their stored VFP 9 `FoxPro.h` type. The in-window menu bar is shared with the browser workspace. AppKit provides native file pickers, text editing accelerators, and window actions.
 
-The Project Manager presents category tabs, collapsible file groups, and member actions beside the list. Main members appear in bold. Project member actions such as **New**, **Add**, **Remove**, and **Build** are visible and disabled. **File → New → Project** creates an empty project in an explicitly opened directory. The macOS Create dialog can choose a directory. Creation uses a no-replacement PJX/PJT publication on filesystems that support hard links. Opening the generated pair in the original VFP remains a separate acceptance check. Project Manager docking and tear-off tabs are pending. [Project Manager Window](https://www.vfphelp.com/vfp9/_5wn12q0q4.htm)
+The Project Manager presents category tabs, collapsible file groups, and member actions beside the list. Main members appear in bold. **Add** and **Remove** edit membership, and **Build** opens a Build Plan. The member **New** action is pending. **File → New → Project** creates an empty project in an explicitly opened directory. The macOS Create dialog can choose a directory. Creation uses a no-replacement PJX/PJT publication on filesystems that support hard links. Opening the generated pair in the original VFP remains a separate acceptance check. Project Manager docking and tear-off tabs are pending. [Project Manager Window](https://www.vfphelp.com/vfp9/_5wn12q0q4.htm)
+
+| Category | PJX TYPE and group |
+| --- | --- |
+| Data | `d` Databases, `D` Free Tables, `Q` Queries |
+| Documents | `K` Forms, `R` Reports, `B` Labels |
+| Classes | `V` Class Libraries |
+| Code | `P` Programs, `L` API Libraries, `Z` Applications |
+| Other | `M` Menus, `T` Text Files, other TYPE values under Other Files |
 
 Use **View → Toolbars** to show, hide, or reset the Standard, Form Designer, and Form Controls toolbars. The designer toolbars appear while a form is open. Drag a toolbar grip to float it and drop it at any edge to dock it. With the grip focused, **Shift+Arrow** docks it at the corresponding edge. **Float** and **Dock** are also available as buttons. **Dock** restores the default top placement. The Form Designer toolbar exposes **Run Form** and **Properties** where supported. Custom toolbars and customization of toolbar commands are pending. [Configure Visual FoxPro Toolbars](https://www.vfphelp.com/vfp9/_5wn12p2z1.htm) · [Dock Toolbars](https://www.vfphelp.com/vfp9/_5wn12p4pv.htm)
 
 The workspace remembers toolbar placement and visibility, Properties visibility, and the positions of floating toolbars, Properties, the Form Designer, and the Command Window. The macOS app uses local application preferences. A browser uses storage scoped to the workspace address. To reuse its layout across server restarts, start the IDE with the same loopback port, for example `heritage-foxpro ide --root /path/to/projects --port 8120`.
 
-Command Window entries use the Rust interpreter. Memory variables and `SET EXACT` persist across entries in that workspace. Up and Down recall recent input, and the command history stays in memory. Drag the title to move the window or focus the title and use the arrow keys. Double-click the title or press Home while it is focused to restore its default position. Command Window docking, commands that open files or databases, menu-to-command echoing, and project-wide data sessions remain open. Unsupported actions are shown disabled in applicable menus. Use **Help → Coverage** to filter the catalog by implementation status. See [Menu coverage](menus.md) for its scope and evidence.
+Command Window entries use the Rust interpreter. Memory variables and `SET EXACT` persist across Command Window entries. `USE` and `SELECT` open and select bounded read-only work areas. The Command Window, project PRGs, and running forms share the workspace data session, including physical record pointers and `SET DELETED`. Queries use that setting. New sessions start with `SET DELETED OFF`. [SET DELETED](https://www.vfphelp.com/vfp9/_5wn12pf1r.htm)
+
+Up and Down recall recent input, and the command history stays in memory. Drag the title to move the window or focus the title and use the arrow keys. Double-click the title or press Home while it is focused to restore its default position. Command Window docking, database-container commands, and menu-to-command echoing remain open. Unsupported actions are shown disabled in applicable menus. Use **Help → Coverage** to filter the catalog by implementation status. See [Menu coverage](menus.md) for its scope and evidence.
 
 References: [System Menu Names](https://www.vfphelp.com/vfp9/_5wn12pc5k.htm), [Command Window](https://www.vfphelp.com/vfp9/_5wn12q0g9.htm), [Keyboard Shortcuts](https://www.vfphelp.com/vfp9/_5wn12pc24.htm), [Project Manager Window](https://www.vfphelp.com/vfp9/_5wn12q0q4.htm).
 
@@ -52,6 +62,6 @@ The main desktop window draws its title bar in the shared workspace markup. The 
 
 ## Project membership and Build Plan
 
-Use **Project → Add File** with a relative path to a supported file already inside the workspace. **Set Main**, **Include**, **Exclude** and **Remove File** update the PJX/PJT pair. Remove leaves the underlying source file in place. Edits use the project lock and validate the selected entry before publication.
+Use **Project → Add File** with a relative path to a supported file already inside the workspace. The membership writer accepts FLL as an API Library and APP or EXE as an Application. These files are available for metadata inspection. **Set Main**, **Include**, **Exclude** and **Remove File** update the PJX/PJT pair. Remove leaves the underlying source file in place. Edits use the project lock and validate the selected entry before publication.
 
 **Project → Build…** displays a Build Plan for explicit project members. It lists included, excluded and missing members and diagnoses the Main selection. Dependency discovery, recompilation and artifact generation remain pending. [Project Manager](https://www.vfphelp.com/vfp9/_5wn12q0q4.htm) · [Build Options](https://www.vfphelp.com/vfp9/_5wn12pycu.htm)

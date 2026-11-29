@@ -17,7 +17,8 @@ The snapshot covers every topic linked in the public VFPX table of contents. Use
 - **Unreviewed** means the topic has been indexed and awaits technical review.
 - **Pending** means a review or roadmap item identifies missing behavior.
 - **Partial** means a specific profile exists. Describe its limits and evidence explicitly.
-- **Implemented** in the roadmap requires passing acceptance cases across the declared scope. Menu status records the availability of the action in its stated context.
+- Each conformance case declares `evidence_class`. **Implemented-unverified** marks synthetic or implementation-derived coverage. **Spec-backed** marks expectations derived from linked published documentation. **Reference-verified** requires a recorded comparison with the target release.
+- **Implemented** on a case records coverage within its declared scope. Closing a roadmap packet requires passing acceptance cases at the packet's required evidence tier across that scope. Menu status records the availability of the action in its stated context.
 - Use independently authored synthetic fixtures for public regression tests. Link public descriptions and tests to topic IDs. Keep private reference artifacts and observations in the existing private evidence store. [Conformance policy](https://github.com/HeritageWare/foundation/blob/main/CONFORMANCE.md)
 - Review topic statuses deliberately. Implementing part of a workflow may advance a packet without changing the status of every topic it cites.
 

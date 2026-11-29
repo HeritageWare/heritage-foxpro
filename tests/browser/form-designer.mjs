@@ -5,27 +5,39 @@ try {
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
   page.setDefaultTimeout(5_000);
   page.setDefaultNavigationTimeout(15_000);
+  const pageErrors = [];
+  page.on("pageerror", (error) => pageErrors.push(error.message));
   const menubar = page.getByRole("menubar", { name: "Application menu" });
+  const screen = page.getByRole("log", { name: "_SCREEN output" });
+  const projectManager = page.getByRole("dialog", { name: /^Project Manager - / });
   const projectActions = page.getByRole("group", { name: "Project actions" });
-  const members = page.getByRole("navigation", { name: "Project members" });
-  const standard = page.getByRole("group", { name: "Standard", exact: true });
-  const formControls = page.getByRole("group", { name: "Form Controls", exact: true });
-  const formTools = page.getByRole("group", { name: "Form Designer toolbar", exact: true });
-  const designer = page.getByRole("dialog", { name: "Form Designer — demo.scx" });
-  const properties = designer.getByRole("complementary", { name: "Properties" });
-  const propertyCategories = designer.getByRole("group", { name: "Property categories" });
-  const toolbarSave = page.getByRole("group", { name: "File tools" }).getByRole("button", { name: "Save", exact: true });
+  const members = page.getByRole("tree", { name: "Project members" });
+  const standard = page.getByRole("toolbar", { name: "Standard", exact: true });
+  const formControls = page.getByRole("toolbar", { name: "Form Controls", exact: true });
+  const formTools = page.getByRole("toolbar", { name: "Form Designer", exact: true });
+  const designer = page.getByRole("dialog", { name: "Form Designer - demo.scx" });
+  const properties = page.getByRole("dialog", { name: "Properties - demo.scx" });
+  const propertyCategories = properties.getByRole("tablist", { name: "Property categories" });
+  const toolbarSave = standard.getByRole("group", { name: "File tools" }).getByRole("button", { name: "Save", exact: true });
   const canvas = designer.frameLocator('iframe[title="Form Designer canvas"]');
   const label = canvas.locator('[data-vfp-name="SummaryLabel" i]');
-  const object = designer.getByLabel("Object", { exact: true });
-  const left = designer.getByLabel("Left", { exact: true });
-  const top = designer.getByLabel("Top", { exact: true });
-  const caption = designer.getByLabel("Caption", { exact: true });
+  const object = properties.getByLabel("Object", { exact: true });
+  const left = properties.getByLabel("Left", { exact: true });
+  const top = properties.getByLabel("Top", { exact: true });
+  const caption = properties.getByLabel("Caption", { exact: true });
+  const commandWindow = page.getByRole("dialog", { name: "Command", exact: true });
+  const commandInput = commandWindow.getByRole("textbox", { name: "Visual FoxPro command" });
+  const settings = page.getByRole("dialog", { name: "Toolbars" });
+  const runOutput = page.locator("#screen-output .screen-run").last();
+  const formSession = page.getByRole("group", { name: "Form session" });
+  const treeItem = (name, exact = true) => members.getByRole("treeitem", { name, exact });
+  // A tree item's box includes its children; pointer actions target the item's own row.
+  const row = (item) => item.locator(":scope > .tree-row .tree-label");
 
   async function menu(group, item) {
     await menubar.getByRole("menuitem", { name: group, exact: true }).click();
     await menubar.getByRole("menu", { name: group, exact: true })
-      .getByRole("menuitem", { name: item, exact: true }).click();
+      .getByRole("menuitem", { name: item, exact: typeof item === "string" }).click();
   }
 
   async function dragTo(handle, x, y) {
@@ -37,22 +49,55 @@ try {
     await page.mouse.up();
   }
 
+  async function command(source) {
+    await commandInput.fill(source);
+    await commandInput.press("Enter");
+  }
+
+  async function openProject(name) {
+    await menu("File", /^Open…/);
+    const open = page.getByRole("dialog", { name: "Open", exact: true });
+    await open.getByRole("listbox", { name: "Project" }).selectOption({ label: name });
+    await open.getByRole("button", { name: "OK" }).click();
+    await expect(open).toBeHidden();
+    await expect(page.getByRole("dialog", { name: `Project Manager - ${name}` })).toBeVisible();
+  }
+
   async function openForm() {
-    await page.getByRole("combobox", { name: "Project", exact: true }).selectOption({ label: "demo" });
-    await page.getByRole("button", { name: "Documents", exact: true }).click();
-    const form = members.getByRole("button", { name: "demo.scx", exact: true });
+    await openProject("demo");
+    await projectManager.getByRole("tab", { name: "Documents", exact: true }).click();
+    const form = treeItem("demo.scx");
+    const forms = treeItem("Forms");
     await expect(form).toBeVisible();
-    await members.getByText("Forms", { exact: true }).click();
+    await row(forms).dblclick();
+    await expect(forms).toHaveAttribute("aria-expanded", "false");
     await expect(form).toBeHidden();
-    await members.getByText("Forms", { exact: true }).click();
+    await row(forms).dblclick();
     await form.click();
+    await expect(form).toHaveAttribute("aria-selected", "true");
     await expect(projectActions.getByRole("button", { name: "Modify" })).toBeEnabled();
-    await expect(projectActions.getByRole("button", { name: "Add", exact: true })).toBeEnabled();
+    await expect(projectActions.getByRole("button", { name: "Run" })).toBeEnabled();
+    await expect(projectActions.getByRole("button", { name: "Add…", exact: true })).toBeEnabled();
+    await expect(projectManager.getByText("demo.scx", { exact: true }).last()).toBeVisible();
     await menu("Project", "Modify File");
     await expect(designer).toBeVisible();
+    await expect(properties).toBeVisible();
   }
 
   await page.goto(process.argv[2], { waitUntil: "domcontentloaded" });
+
+  // The crisp SVG sprite is injected once and every toolbar glyph references it.
+  await expect.poll(() => page.locator("#vfp-icon-sprite symbol").count()).toBeGreaterThanOrEqual(54);
+  for (const id of ["new", "open", "save", "run", "command-window", "properties", "folder-open", "excluded", "form-scx"]) {
+    await expect(page.locator(`#vfp-icon-sprite symbol#icon-${id}`)).toHaveCount(1);
+  }
+  await expect(standard.locator("button.tool")).toHaveCount(20);
+  await expect(standard.getByRole("combobox", { name: "Database" })).toBeVisible();
+  await expect(standard.getByRole("button", { name: "Run", exact: true })).toBeVisible();
+  await expect(standard.getByRole("button", { name: /Run Project|Float|Dock/ })).toHaveCount(0);
+  await expect(standard.getByRole("button", { name: "Class Browser" })).toBeDisabled();
+  await expect(page.getByText("Inspector", { exact: true })).toHaveCount(0);
+
   await menu("Help", "Coverage");
   const coverage = page.getByRole("dialog", { name: "Coverage" });
   const inventory = coverage.getByLabel("Inventory");
@@ -91,79 +136,139 @@ try {
     .toContainText("Reference only");
   await coverage.getByRole("button", { name: "Close" }).click();
 
+  // Shortcut labels follow the platform: ⌘ on macOS, Ctrl+ elsewhere.
+  const mac = await page.evaluate(() => /^mac/i.test(navigator.platform));
+  await menubar.getByRole("menuitem", { name: "File", exact: true }).click();
+  await expect(menubar.getByRole("menu", { name: "File" }).getByRole("menuitem", { name: /^New/ }))
+    .toHaveText(mac ? "New⌘N" : "NewCtrl+N");
+  await expect(menubar.getByRole("menu", { name: "File" }).getByRole("menuitem", { name: /^Save As Class/ }))
+    .toHaveCount(0);
+  await page.keyboard.press("Escape");
+
+  // Toolbars dock by dragging the etched grip; there are no Float/Dock buttons.
   await expect(formControls).toBeHidden();
-  await standard.getByRole("button", { name: "Float Standard" }).click();
+  await expect(formTools).toBeHidden();
+  const grip = standard.locator("[data-window-handle]");
+  await dragTo(grip, 520, 420);
   await expect(standard).toHaveCSS("position", "fixed");
+  await expect(standard.getByRole("button", { name: "Close Standard" })).toBeVisible();
   const footer = await page.getByRole("contentinfo").boundingBox();
-  await dragTo(standard.locator("[data-window-handle]"), 100, footer.y - 8);
-  await expect(page.locator("#toolbar-dock-bottom").getByRole("group", { name: "Standard", exact: true }))
+  await dragTo(grip, 100, footer.y - 6);
+  await expect(page.locator("#toolbar-dock-bottom").getByRole("toolbar", { name: "Standard", exact: true }))
     .toBeVisible();
-  await expect(standard.getByRole("button", { name: "Float Standard" })).toBeVisible();
-  const topDock = await page.locator(".app-header").boundingBox();
-  await dragTo(standard.locator("[data-window-handle]"), 100, topDock.y + 5);
-  await expect(page.locator("#toolbar-dock-top").getByRole("group", { name: "Standard", exact: true }))
+  await expect(standard).not.toHaveCSS("position", "fixed");
+  const topDock = await page.locator("#toolbar-dock-top").boundingBox();
+  await dragTo(grip, 100, topDock.y + 5);
+  await expect(page.locator("#toolbar-dock-top").getByRole("toolbar", { name: "Standard", exact: true }))
     .toBeVisible();
-  const side = (edge) => page.locator(`#toolbar-dock-${edge}`).getByRole("group", { name: "Standard", exact: true });
+  const side = (edge) => page.locator(`#toolbar-dock-${edge}`).getByRole("toolbar", { name: "Standard", exact: true });
   const viewport = page.viewportSize();
-  await dragTo(standard.locator("[data-window-handle]"), viewport.width - 9, 150);
+  await dragTo(grip, viewport.width - 6, 300);
   await expect(side("right")).toBeVisible();
   await page.reload({ waitUntil: "domcontentloaded" });
   await expect(side("right")).toBeVisible();
-  await standard.locator("[data-window-handle]").press("Shift+ArrowLeft");
+  await grip.press("Shift+ArrowLeft");
+  await expect(side("left")).toBeVisible();
+  await grip.dblclick();
+  await expect(standard).toHaveCSS("position", "fixed");
+  await grip.dblclick();
   await expect(side("left")).toBeVisible();
 
-  await menu("View", "Toolbars");
-  const settings = page.getByRole("dialog", { name: "Toolbars" });
+  await menu("View", /^Toolbars/);
   const standardChoice = settings.getByRole("checkbox", { name: "Standard" });
   await standardChoice.uncheck();
   await expect(page.locator("#standard-tools")).toBeHidden();
   await settings.getByRole("button", { name: "Reset" }).click();
   await expect(standardChoice).toBeChecked();
-  await settings.getByRole("button", { name: "Close" }).click();
-  await expect(page.locator("#toolbar-dock-top").getByRole("group", { name: "Standard", exact: true }))
+  await settings.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(page.locator("#toolbar-dock-top").getByRole("toolbar", { name: "Standard", exact: true }))
     .toBeVisible();
 
+  // The Command window is an MDI child; its output prints directly onto _SCREEN.
+  const commandTool = standard.getByRole("button", { name: "Command Window" });
+  await expect(commandTool).toHaveAttribute("aria-pressed", "false");
   await menu("Window", /^Command Window/);
-  const commandWindow = page.getByRole("region", { name: "Command Window" });
-  const commandTitle = commandWindow.getByRole("heading", { name: "Command Window" });
+  await expect(commandWindow).toBeVisible();
+  await expect(commandTool).toHaveAttribute("aria-pressed", "true");
+  await expect(commandInput).toBeFocused();
+  await expect(commandInput).toHaveCSS("font-family", /Courier New/);
+  const commandTitle = commandWindow.getByRole("heading", { name: "Command", exact: true });
   const commandPosition = await commandWindow.boundingBox();
   await commandTitle.press("ArrowLeft");
   await expect.poll(async () => (await commandWindow.boundingBox()).x).toBeLessThan(commandPosition.x);
   await commandTitle.press("Home");
   await expect.poll(async () => (await commandWindow.boundingBox()).x).toBe(commandPosition.x);
-  const commandInput = commandWindow.getByRole("textbox", { name: "Visual FoxPro command" });
-  await commandInput.fill("? 1 / 0");
+  await command("? 1 / 0");
+  await expect(commandInput).toHaveValue("? 1 / 0\n");
+  await expect(screen.getByText("Program Error · VFP 1307")).toBeVisible();
+  await expect(screen.getByText("division by zero")).toBeVisible();
+  await expect(screen.getByRole("link", { name: "VFP Help · 1307" })).toBeVisible();
+  await command("ERROR '<sample>'");
+  await expect(screen.getByText("Program Error · VFP 1098")).toBeVisible();
+  await expect(screen.getByText("<sample>", { exact: true })).toBeVisible();
+  await command("? ERROR()");
+  await expect(screen.getByText("0", { exact: true })).toBeVisible();
+  // Enter on an earlier line re-runs that line without retyping it.
+  await commandInput.fill("? 7 * 6\n? 'unused'");
+  await commandInput.evaluate((input) => input.setSelectionRange(2, 2));
   await commandInput.press("Enter");
-  const commandLog = commandWindow.getByRole("log");
-  await expect(commandLog.getByText("Program Error · VFP 1307")).toBeVisible();
-  await expect(commandLog.getByText("division by zero")).toBeVisible();
-  await expect(commandLog.getByRole("link", { name: "VFP Help · 1307" })).toBeVisible();
-  await commandInput.fill("ERROR '<sample>'");
-  await commandInput.press("Enter");
-  await expect(commandLog.getByText("Program Error · VFP 1098")).toBeVisible();
-  await expect(commandLog.getByText("<sample>", { exact: true })).toBeVisible();
-  await commandInput.fill("? ERROR()");
-  await commandInput.press("Enter");
-  await expect(commandLog.getByText("0", { exact: true })).toBeVisible();
+  await expect(screen.getByText("42", { exact: true })).toBeVisible();
+  await expect(commandInput).toHaveValue("? 7 * 6\n? 'unused'");
+  await menu("Window", "Clear");
+  await expect(screen.getByText("42", { exact: true })).toHaveCount(0);
+  await commandTool.click();
+  await expect(commandWindow).toBeHidden();
+  await menu("Window", /^Command Window/);
   await commandWindow.getByRole("button", { name: "Close Command Window" }).click();
+  await expect(commandWindow).toBeHidden();
+
+  // Project Manager: authentic tree with every category node, even when empty.
+  await openProject("demo");
+  for (const tab of ["All", "Data", "Documents", "Classes", "Code", "Other"]) {
+    await expect(projectManager.getByRole("tab", { name: tab, exact: true })).toBeVisible();
+  }
+  const tabsBox = await projectManager.getByRole("tablist").boundingBox();
+  const lastTab = await projectManager.getByRole("tab", { name: "Other", exact: true }).boundingBox();
+  expect(lastTab.y + lastTab.height).toBeLessThanOrEqual(tabsBox.y + tabsBox.height + 1);
+  for (const node of ["Data", "Databases", "Free Tables", "Queries", "Documents", "Forms", "Reports", "Labels",
+    "Classes", "Class Libraries", "Code", "Programs", "API Libraries", "Applications", "Other", "Menus",
+    "Text Files", "Other Files"]) {
+    await expect(treeItem(node)).toHaveCount(1);
+  }
+  await row(treeItem("Data")).click();
+  await expect(treeItem("Data")).toHaveAttribute("aria-selected", "true");
+  await expect(projectActions.getByRole("button", { name: "Run" })).toBeDisabled();
+  await treeItem("Data").press("ArrowLeft");
+  await expect(treeItem("Data")).toHaveAttribute("aria-expanded", "false");
+  await expect(treeItem("Databases")).toBeHidden();
+  await treeItem("Data").press("ArrowRight");
+  await expect(treeItem("Databases")).toBeVisible();
+  await expect(projectManager.getByRole("searchbox")).toHaveCount(0);
+  await projectManager.getByRole("button", { name: "Collapse Project Manager" }).click();
+  await expect(members).toBeHidden();
+  await projectManager.getByRole("button", { name: "Expand Project Manager" }).click();
+  await expect(members).toBeVisible();
 
   await openForm();
+  await expect(designer.getByRole("button", { name: /^(Save|Discard Changes)$/ })).toHaveCount(0);
   await expect(label).toHaveText("Before");
   await expect(label).toHaveCSS("left", "32px");
   await expect(label).toHaveCSS("top", "24px");
   await expect(canvas.locator(".client")).toHaveCSS("background-size", "8px 8px");
+  await expect(formTools.locator("button.tool")).toHaveCount(9);
+  await expect(formTools.getByRole("button", { name: "Run Form" })).toHaveCount(0);
   await expect(formControls.getByRole("button", { name: "Text Box", exact: true })).toBeDisabled();
-  await expect(propertyCategories.getByRole("button", { name: "Methods" })).toBeDisabled();
+  await expect(propertyCategories.getByRole("tab", { name: "Methods" })).toBeDisabled();
+  await expect(standard.getByRole("button", { name: "Properties Window" })).toHaveAttribute("aria-pressed", "true");
   await expect(toolbarSave).toBeDisabled();
-  await expect(designer.getByRole("button", { name: "Save", exact: true })).toBeDisabled();
-  await menu("View", "Toolbars");
+  await menu("View", /^Toolbars/);
   await settings.getByRole("checkbox", { name: "Form Controls" }).uncheck();
   await expect(page.locator("#form-controls")).toBeHidden();
   await settings.getByRole("checkbox", { name: "Form Controls" }).check();
-  await settings.getByRole("button", { name: "Close" }).click();
+  await settings.getByRole("button", { name: "Close", exact: true }).click();
   await expect(formControls).toBeVisible();
 
-  const designerTitle = designer.getByRole("heading", { name: "Form Designer — demo.scx" });
+  const designerTitle = designer.getByRole("heading", { name: "Form Designer - demo.scx" });
   const designerPosition = await designer.boundingBox();
   await designerTitle.press("ArrowRight");
   await expect.poll(async () => (await designer.boundingBox()).x).toBeGreaterThan(designerPosition.x);
@@ -182,48 +287,43 @@ try {
   await expect(object.locator("option:checked")).toHaveText("SummaryLabel (label)");
   await expect(left).toHaveValue("56");
   await expect(top).toHaveValue("40");
-  await propertyCategories.getByRole("button", { name: "Layout" }).click();
+  await propertyCategories.getByRole("tab", { name: "Layout" }).click();
   await expect(caption).toBeHidden();
   await expect(left).toBeVisible();
-  await propertyCategories.getByRole("button", { name: "All" }).click();
-  await properties.getByRole("button", { name: "Float Properties" }).click();
-  await expect(properties).toHaveCSS("position", "fixed");
+  await propertyCategories.getByRole("tab", { name: "All" }).click();
   const propertiesPosition = await properties.boundingBox();
-  await dragTo(properties.getByRole("heading", { name: "Properties" }), 490, 280);
+  await dragTo(properties.getByRole("heading", { name: "Properties - demo.scx" }), 900, 280);
   await expect.poll(async () => (await properties.boundingBox()).x).toBeLessThan(propertiesPosition.x);
-  await expect(properties.getByRole("button", { name: "Dock Properties" })).toBeVisible();
   await caption.fill("After");
   await expect(label).toHaveText("After");
+  await expect(properties.getByRole("textbox", { name: "Property value" })).toHaveValue("After");
   await expect(toolbarSave).toBeEnabled();
   await properties.getByRole("button", { name: "Close Properties" }).click();
   await expect(properties).toBeHidden();
   await menu("Window", "Properties");
   await expect(object).toBeFocused();
   await expect(caption).toHaveValue("After");
-  await properties.getByRole("button", { name: "Dock Properties" }).click();
-  await expect(properties.getByRole("button", { name: "Float Properties" })).toBeVisible();
-  await expect(formTools.getByRole("button", { name: "Properties" })).toBeEnabled();
+  await expect(formTools.getByRole("button", { name: "Properties Window" })).toBeEnabled();
 
   await menu("File", /^Save\s*(?:⌘|Ctrl\+)S$/);
-  await expect(designer.getByRole("status")).toHaveText("Form saved.");
+  await expect(page.locator("#designer-status")).toHaveText("Form saved.");
   await expect(toolbarSave).toBeDisabled();
   await formTools.locator("[data-window-handle]").press("Shift+ArrowRight");
-  await properties.getByRole("button", { name: "Float Properties" }).click();
   const savedPropertiesPosition = await properties.boundingBox();
-  await menu("View", "Toolbars");
+  await menu("View", /^Toolbars/);
   await settings.getByRole("checkbox", { name: "Form Controls" }).uncheck();
-  await settings.getByRole("button", { name: "Close" }).click();
+  await settings.getByRole("button", { name: "Close", exact: true }).click();
   await menu("File", /^Close\s*(?:⌘|Ctrl\+)W$/);
   await expect(designer).toBeHidden();
+  await expect(properties).toBeHidden();
   await expect(formControls).toBeHidden();
 
   // Reload before reopening to discard the previous browser-side editor state.
   await page.reload({ waitUntil: "domcontentloaded" });
   await openForm();
-  await expect(page.locator("#toolbar-dock-right").getByRole("group", { name: "Form Designer toolbar" }))
+  await expect(page.locator("#toolbar-dock-right").getByRole("toolbar", { name: "Form Designer" }))
     .toBeVisible();
   await expect(formControls).toBeHidden();
-  await expect(properties.getByRole("button", { name: "Dock Properties" })).toBeVisible();
   await expect.poll(async () => (await properties.boundingBox()).x).toBe(savedPropertiesPosition.x);
   await object.selectOption({ label: "SummaryLabel (label)" });
   await expect(left).toHaveValue("56");
@@ -233,6 +333,8 @@ try {
   await expect(label).toHaveCSS("left", "56px");
   await expect(label).toHaveCSS("top", "40px");
   await menu("File", /^Close\s*(?:⌘|Ctrl\+)W$/);
+  await expect(designer).toBeHidden();
+
   await menu("File", /^New\s*(?:⌘|Ctrl\+)N$/);
   const newFile = page.getByRole("dialog", { name: "New", exact: true });
   await expect(newFile.getByRole("radio", { name: "Project" })).toBeChecked();
@@ -248,11 +350,20 @@ try {
   await create.getByLabel("File name").fill("new-project");
   await create.getByRole("button", { name: "Save" }).click();
   await expect(create).toBeHidden();
-  await expect(page.getByRole("combobox", { name: "Project", exact: true })
-    .locator("option:checked")).toHaveText("new-project");
-  await expect(page.getByText("This project has no members.")).toBeVisible();
+  const newProject = page.getByRole("dialog", { name: "Project Manager - new-project" });
+  await expect(newProject).toBeVisible();
+  await expect(treeItem("Programs")).toBeVisible();
+  await expect(treeItem("Free Tables")).toBeVisible();
+  await expect(members.getByRole("treeitem", { level: 3 })).toHaveCount(0);
   await page.reload({ waitUntil: "domcontentloaded" });
-  await expect(page.getByText("This project has no members.")).toBeVisible();
+  await expect(newProject).toBeVisible();
+  await expect(treeItem("Class Libraries")).toBeVisible();
+
+  // The Window menu lists open MDI windows and switches between projects via File → Open.
+  await menubar.getByRole("menuitem", { name: "Window", exact: true }).click();
+  await expect(menubar.getByRole("menu", { name: "Window" })
+    .getByRole("menuitem", { name: "1 Project Manager - new-project" })).toBeVisible();
+  await page.keyboard.press("Escape");
 
   async function addMember(path) {
     await menu("Project", "Add File");
@@ -260,7 +371,7 @@ try {
     await add.getByLabel("Relative file path").fill(path);
     await add.getByRole("button", { name: "Confirm" }).click();
     await expect(add).toBeHidden();
-    await expect(members.getByRole("button", { name: path, exact: true })).toBeVisible();
+    await expect(treeItem(path)).toBeVisible();
   }
   async function memberAction(name) {
     await menu("Project", name);
@@ -271,52 +382,193 @@ try {
 
   await addMember("launch.prg");
   await addMember("notes.txt");
-  await members.getByRole("button", { name: "launch.prg", exact: true }).click();
+  await addMember("dialogs.vcx");
+  await addMember("completion.scx");
+  await addMember("broken.vcx");
+  await treeItem("launch.prg").click();
+  await expect(projectActions.getByRole("button", { name: "Run" })).toBeEnabled();
+  await expect(page.locator("#member-path")).toHaveText(/launch\.prg$/);
   await memberAction("Set Main");
-  await expect(members.getByRole("button", { name: /launch\.prg Main/ })).toBeVisible();
+  const mainProgram = treeItem(/launch\.prg Main/, false);
+  await expect(mainProgram).toBeVisible();
+  await expect(mainProgram.locator(".tree-label")).toHaveCSS("font-weight", "700");
+  await treeItem("notes.txt").click();
+  await expect(projectActions.getByRole("button", { name: "Run" })).toBeDisabled();
+  await treeItem("dialogs.vcx").click();
+  await expect(projectActions.getByRole("button", { name: "Run" })).toBeDisabled();
+  await mainProgram.click();
+
+  await menu("Window", /^Command Window/);
+  const loadTable = page.waitForResponse((response) => response.url().endsWith("/api/command"));
+  await command("USE customers ALIAS Clients");
+  expect((await (await loadTable).json()).error).toBeNull();
+  await commandWindow.getByRole("button", { name: "Close Command Window" }).click();
+  await menu("Project", "Modify File");
+  const codeEditor = page.getByRole("dialog", { name: "launch.prg", exact: true });
+  const sourceCode = codeEditor.getByRole("textbox", { name: "Source code" });
+  const codeStatus = page.locator("#code-status");
+  await expect(sourceCode).toBeVisible();
+  await expect(codeEditor.getByRole("button", { name: /^(Save|Find Next)$/ })).toHaveCount(0);
+  await expect(page.locator("dialog[open]:modal")).toHaveCount(0);
+  const originalCode = await sourceCode.inputValue();
+  await sourceCode.fill("READ EV");
+  await expect(codeEditor.getByRole("option", { name: /READ EVENTS/ })).toBeVisible();
+  await sourceCode.press("Tab");
+  await expect(sourceCode).toHaveValue("READ EVENTS");
+  await sourceCode.fill("LEN(");
+  await expect(codeEditor.getByText("LEN(cExpression)", { exact: true })).toBeVisible();
+  await expect(codeEditor.getByRole("link", { name: "VFP Help" })).toHaveAttribute("href", /_5wn12prd7\.htm$/);
+
+  await sourceCode.fill("LOCAL accountNumber\n? m.acc");
+  await expect(codeEditor.getByRole("option", { name: /accountNumber/ })).toBeVisible();
+  await sourceCode.press("Tab");
+  await expect(sourceCode).toHaveValue("LOCAL accountNumber\n? m.accountNumber");
+
+  await sourceCode.fill("LOCAL editor AS TextBox\n? m.editor.");
+  await sourceCode.press("PageDown");
+  await sourceCode.press("PageDown");
+  await expect(sourceCode).toHaveAttribute("aria-activedescendant", "code-choice-10");
+  await sourceCode.fill("LOCAL editor AS TextBox\n? m.editor.Valu");
+  await expect(codeEditor.getByRole("option", { name: "Value Property", exact: true })).toBeVisible();
+  await sourceCode.press("Tab");
+  await expect(sourceCode).toHaveValue("LOCAL editor AS TextBox\n? m.editor.Value");
+  await expect(codeEditor.getByRole("link", { name: "VFP Help" })).toHaveAttribute("href", /_5wn12pmef\.htm$/);
+  await sourceCode.fill("dialog = CREATEOBJECT('Form')\n? dialog.Capt");
+  await expect(codeEditor.getByRole("option", { name: "Caption Property", exact: true })).toBeVisible();
+  const classSource = "LOCAL dialog AS SampleForm\n? dialog.\nDEFINE CLASS SampleForm AS Form\n  CustomCaption = ''\nENDDEFINE";
+  await sourceCode.fill(classSource);
+  await sourceCode.evaluate((editor) => {
+    const offset = editor.value.indexOf("\nDEFINE CLASS");
+    editor.setSelectionRange(offset, offset);
+  });
+  await sourceCode.pressSequentially("Capt");
+  await expect(codeEditor.getByRole("option", { name: "Caption Property", exact: true })).toBeVisible();
+  await sourceCode.fill(classSource);
+  await sourceCode.evaluate((editor) => {
+    const offset = editor.value.indexOf("\nDEFINE CLASS");
+    editor.setSelectionRange(offset, offset);
+  });
+  await sourceCode.pressSequentially("CustomCap");
+  await expect(codeEditor.getByRole("option", { name: "CustomCaption Property", exact: true })).toBeVisible();
+  await sourceCode.fill("LOCAL customer AS CustomerD");
+  await expect(codeEditor.getByRole("option", { name: "CustomerDialog Class", exact: true })).toBeVisible();
+  await sourceCode.press("Tab");
+  await expect(sourceCode).toHaveValue("LOCAL customer AS CustomerDialog");
+
+  await sourceCode.fill("LOCAL customer AS CustomerDialog OF 'dialogs.vcx'\n? customer.inherited");
+  await expect(codeEditor.getByRole("option", { name: "inheritedflag Property", exact: true })).toBeVisible();
+  await sourceCode.fill("customer = NEWOBJECT('CustomerDialog', 'DIALOGS.VCX')\n? customer.ResetD");
+  await expect(codeEditor.getByRole("option", { name: "ResetDialog Method", exact: true })).toBeVisible();
+  await sourceCode.fill("DEFINE CLASS ProjectDialog AS CustomerDialog OF 'dialogs.vcx'\nPROCEDURE Init\n? THISFORM.Details.CustomerText.Valu");
+  await expect(codeEditor.getByRole("option", { name: "Value Property", exact: true })).toBeVisible();
+  await sourceCode.fill("DO FORM [completion.scx] NAME customer LINKED\n? customer.SaveB");
+  await expect(codeEditor.getByRole("option", { name: "SaveButton Object", exact: true })).toBeVisible();
+  await sourceCode.fill("DO FORM completion NAME customer\n? m.customer.Details.CustomerText.Valu");
+  await expect(codeEditor.getByRole("option", { name: "Value Property", exact: true })).toBeVisible();
+  await sourceCode.press("Tab");
+  await expect(sourceCode).toHaveValue("DO FORM completion NAME customer\n? m.customer.Details.CustomerText.Value");
+  await expect(codeEditor.getByRole("link", { name: "VFP Help" })).toHaveAttribute("href", /_5wn12pmef\.htm$/);
+  await sourceCode.fill("? clients.to");
+  await expect(codeEditor.getByRole("option", { name: "TOTAL Field", exact: true })).toBeVisible();
+  await expect(codeEditor.getByText("CLIENTS.TOTAL · Y(8, 4)")).toBeVisible();
+  await sourceCode.press("Tab");
+  await expect(sourceCode).toHaveValue("? clients.TOTAL");
+  await sourceCode.fill("? Clients->Na");
+  await expect(codeEditor.getByRole("option", { name: "NAME Field", exact: true })).toBeVisible();
+  await sourceCode.fill("REPLACE TO");
+  await expect(codeEditor.getByRole("option", { name: "TOTAL Field", exact: true })).toBeVisible();
+  await sourceCode.fill(originalCode.replace("'Main'", "'Edited Main'"));
+  const lineNumber = codeEditor.getByRole("spinbutton", { name: "Go to line" });
+  await expect(lineNumber).toBeHidden();
+  await menu("Edit", /^Go To Line…/);
+  await lineNumber.fill("1");
+  await lineNumber.press("Enter");
+  await expect(lineNumber).toBeHidden();
+  await sourceCode.press("Alt+Shift+F2");
+  await expect(codeStatus).toHaveText("Bookmark added on line 1.");
+  await menu("Edit", /^Go To Line…/);
+  await lineNumber.fill("4");
+  await lineNumber.press("Enter");
+  await expect(page.getByText("Line 4, Column 1")).toBeVisible();
+  await sourceCode.press("F2");
+  await expect(page.getByText("Line 1, Column 1")).toBeVisible();
+  await sourceCode.press("Control+f");
+  const find = codeEditor.getByRole("searchbox", { name: "Look for:" });
+  await expect(find).toBeFocused();
+  await find.fill("Edited Main");
+  await find.press("Enter");
+  await expect.poll(() => sourceCode.evaluate((control) =>
+    control.value.substring(control.selectionStart, control.selectionEnd))).toBe("Edited Main");
+  await find.press("Escape");
+  await expect(find).toBeHidden();
+  await menu("File", /^Save\s*(?:⌘|Ctrl\+)S$/);
+  await expect(codeStatus).toHaveText("Source saved.");
+  await sourceCode.fill((await sourceCode.inputValue()) + "\n* Saved with shortcut");
+  await expect(standard.getByRole("button", { name: "Save", exact: true })).toBeEnabled();
+  await sourceCode.press("Control+s");
+  await expect(codeStatus).toHaveText("Source saved.");
+  await codeEditor.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(codeEditor).toBeHidden();
+  await menu("Window", /^Command Window/);
+  const closeTable = page.waitForResponse((response) => response.url().endsWith("/api/command"));
+  await command("USE");
+  expect((await (await closeTable).json()).error).toBeNull();
+  await commandWindow.getByRole("button", { name: "Close Command Window" }).click();
+  await menu("Project", "Modify File");
+  const savedCode = await sourceCode.inputValue();
+  await sourceCode.fill("? Clients->Na");
+  await expect(codeEditor.getByRole("option", { name: "NAME Field", exact: true })).toHaveCount(0);
+  await sourceCode.fill(savedCode);
+  await codeEditor.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(codeEditor).toBeHidden();
+
+  // Program output and diagnostics print onto _SCREEN.
+  await menu("Window", "Clear");
   await menu("Project", "Run Project");
-  const output = page.getByRole("region", { name: "Output", exact: true });
-  await expect(output.getByText("Program Error · VFP 1307")).toBeVisible();
-  await expect(output.getByText("launch.prg · line 8")).toBeVisible();
-  await expect(output.getByText("Cannot divide by 0.", { exact: true })).toBeVisible();
-  await expect(output.locator("#output-text")).toHaveText("Main cleaned");
-  await members.getByRole("button", { name: "notes.txt", exact: true }).click();
+  await expect(screen.getByText("Program Error · VFP 1307")).toBeVisible();
+  await expect(screen.getByText("launch.prg · line 8")).toBeVisible();
+  await expect(screen.getByText("Cannot divide by 0.", { exact: true })).toBeVisible();
+  await expect(runOutput).toHaveText("Edited Main cleaned");
+  await treeItem("notes.txt").click();
   await memberAction("Exclude");
-  await expect(members.getByRole("button", { name: /notes\.txt Excluded/ })).toBeVisible();
+  const excluded = treeItem(/notes\.txt Excluded/, false);
+  await expect(excluded).toBeVisible();
+  await expect(excluded.locator("use[href='#icon-excluded']")).toHaveCount(1);
   await menu("Project", "Build…");
   const buildPlan = page.getByRole("dialog", { name: "Build Plan" });
   await expect(buildPlan.getByRole("row", { name: /launch\.prg Included · Main/ })).toBeVisible();
   await expect(buildPlan.getByRole("row", { name: /notes\.txt Excluded/ })).toBeVisible();
   await buildPlan.getByRole("button", { name: "Close" }).click();
-  await members.getByRole("button", { name: /notes\.txt Excluded/ }).click();
+  await excluded.click();
   await memberAction("Remove File");
-  await expect(members.getByRole("button", { name: /notes\.txt/ })).toBeHidden();
+  await expect(treeItem(/notes\.txt/, false)).toHaveCount(0);
   await addMember("events.prg");
-  await members.getByRole("button", { name: "events.prg", exact: true }).click();
+  await treeItem("events.prg").click();
   await memberAction("Set Main");
   await menu("Project", "Run Project");
-  await expect(output.getByRole("link", { name: "Open form 1" })).toBeVisible();
-  await expect(output.getByRole("link", { name: "Open form 2" })).toBeVisible();
-  await expect(output.locator("#output-text")).toHaveText("Before events");
+  await expect(formSession.getByRole("link", { name: "Open form 1" })).toBeVisible();
+  await expect(formSession.getByRole("link", { name: "Open form 2" })).toBeVisible();
+  await expect(runOutput).toHaveText("Before events");
   const [secondForm] = await Promise.all([
     page.waitForEvent("popup"),
-    output.getByRole("link", { name: "Open form 2" }).click(),
+    formSession.getByRole("link", { name: "Open form 2" }).click(),
   ]);
   await expect(secondForm.getByRole("heading", { name: "Events" })).toBeVisible();
   await secondForm.getByRole("button", { name: "Open another" }).click();
   await expect(secondForm.getByRole("heading", { name: "Another form opened" })).toBeVisible();
-  const newForm = output.getByRole("link", { name: "Open form 3" });
+  const newForm = formSession.getByRole("link", { name: "Open form 3" });
   await expect(newForm).toBeVisible();
   const newAddress = await newForm.getAttribute("href");
-  const clearEvents = output.getByRole("button", { name: "Clear Events" });
+  const clearEvents = formSession.getByRole("button", { name: "Clear Events" });
   await clearEvents.click();
-  await expect(output.locator("#output-text")).toHaveText(/Before events\s+Between cycles/);
+  await expect(runOutput).toHaveText(/Before events\s+Between cycles/);
   await expect(newForm).toHaveAttribute("href", newAddress);
   await expect(secondForm.getByRole("heading", { name: "Another form opened" })).toBeVisible();
   await clearEvents.click();
-  await expect(output.locator("#output-text")).toHaveText(/Before events\s+Between cycles\s+After events/);
-  await expect(output.getByRole("link", { name: "Open form 2" })).toBeHidden();
+  await expect(runOutput).toHaveText(/Before events\s+Between cycles\s+After events/);
+  await expect(page.getByRole("link", { name: "Open form 2" })).toBeHidden();
   await secondForm.close();
+  expect(pageErrors).toEqual([]);
 } finally {
   await browser.close();
 }

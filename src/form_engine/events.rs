@@ -1,44 +1,39 @@
-//! Restricted event statements in Visual FoxPro 9.0 SP2 SCX METHODS memos.
+//! Extract named procedures from Visual FoxPro 9.0 SP2 SCX METHODS memos.
 //! The parser's implementation coverage comes from synthetic inputs.
+
+use heritage_foxpro::prg::FormMethod;
 
 const MAX_SOURCE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_INSTRUCTIONS: usize = 4_096;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Instruction {
-    AddItem(String),
-    ListIndex(usize),
-    /// Ask the host to copy a restricted literal from the current control.
-    /// The target name retains its spelling from the memo.
-    CopyLiteralValue {
-        control: String,
-    },
-}
-
-/// Compile one named procedure from a METHODS memo.
-///
-/// Other procedure bodies are skipped. An empty handler returns an empty
-/// instruction list, and a missing handler returns `None`.
-pub fn handler(source: &str, event: &str) -> Result<Option<Vec<Instruction>>, String> {
-    body(source, event)?
-        .map(|lines| {
-            lines
-                .into_iter()
-                .map(|(number, line)| {
-                    statement(line).map_err(|error| format!("METHODS line {number}: {error}"))
-                })
-                .collect()
-        })
-        .transpose()
-}
-
-pub fn body<'a>(source: &'a str, event: &str) -> Result<Option<Vec<(usize, &'a str)>>, String> {
-    Ok(method(source, event)?.map(|method| method.lines))
-}
-
+#[derive(Debug)]
 pub struct Method<'a> {
     pub declaration: usize,
     pub lines: Vec<(usize, &'a str)>,
+}
+
+impl Method<'_> {
+    pub fn compile(self) -> Result<FormMethod, String> {
+        let mut script = String::new();
+        let mut line = self.declaration + 1;
+        for (number, text) in self.lines {
+            if script
+                .len()
+                .saturating_add(number - line)
+                .saturating_add(text.len())
+                >= 64 * 1024
+            {
+                return Err("form method source limit exceeded".into());
+            }
+            for _ in line..number {
+                script.push('\n');
+            }
+            script.push_str(text);
+            script.push('\n');
+            line = number + 1;
+        }
+        FormMethod::compile(script).map_err(|error| error.to_string())
+    }
 }
 
 pub fn method<'a>(source: &'a str, event: &str) -> Result<Option<Method<'a>>, String> {
@@ -112,67 +107,6 @@ pub fn method<'a>(source: &'a str, event: &str) -> Result<Option<Method<'a>>, St
     Ok(instructions)
 }
 
-fn statement(mut rest: &str) -> Result<Instruction, &'static str> {
-    const UNSUPPORTED: &str = "unsupported event statement";
-    let object = take_identifier(&mut rest).ok_or(UNSUPPORTED)?;
-    take_symbol(&mut rest, '.').ok_or(UNSUPPORTED)?;
-    let member = take_identifier(&mut rest).ok_or(UNSUPPORTED)?;
-
-    if object.eq_ignore_ascii_case("THIS") {
-        if member.eq_ignore_ascii_case("AddItem") {
-            const EXPECTED: &str = "expected THIS.AddItem with one quoted or bracketed literal";
-            take_symbol(&mut rest, '(').ok_or(EXPECTED)?;
-            let close = match rest.as_bytes().first() {
-                Some(b'\'') => '\'',
-                Some(b'"') => '"',
-                Some(b'[') => ']',
-                _ => return Err(EXPECTED),
-            };
-            let (value, suffix) = rest[1..]
-                .split_once(close)
-                .ok_or("unterminated AddItem literal")?;
-            rest = suffix.trim_ascii_start();
-            take_symbol(&mut rest, ')')
-                .filter(|_| rest.is_empty())
-                .ok_or(EXPECTED)?;
-            return Ok(Instruction::AddItem(value.to_owned()));
-        }
-        if member.eq_ignore_ascii_case("ListIndex") {
-            const EXPECTED: &str = "expected THIS.ListIndex = a positive decimal integer";
-            take_symbol(&mut rest, '=').ok_or(EXPECTED)?;
-            if rest.is_empty() || !rest.bytes().all(|byte| byte.is_ascii_digit()) {
-                return Err(EXPECTED);
-            }
-            let index = rest
-                .parse::<usize>()
-                .map_err(|_| "ListIndex is out of range")?;
-            if index == 0 {
-                return Err(EXPECTED);
-            }
-            return Ok(Instruction::ListIndex(index));
-        }
-    }
-
-    if object.eq_ignore_ascii_case("THISFORM") {
-        const EXPECTED: &str = "expected THISFORM.<control>.Value = EVAL(THIS.Value)";
-        take_symbol(&mut rest, '.').ok_or(EXPECTED)?;
-        take_keyword(&mut rest, "Value").ok_or(EXPECTED)?;
-        take_symbol(&mut rest, '=').ok_or(EXPECTED)?;
-        take_keyword(&mut rest, "EVAL").ok_or(EXPECTED)?;
-        take_symbol(&mut rest, '(').ok_or(EXPECTED)?;
-        take_keyword(&mut rest, "THIS").ok_or(EXPECTED)?;
-        take_symbol(&mut rest, '.').ok_or(EXPECTED)?;
-        take_keyword(&mut rest, "Value").ok_or(EXPECTED)?;
-        take_symbol(&mut rest, ')')
-            .filter(|_| rest.is_empty())
-            .ok_or(EXPECTED)?;
-        return Ok(Instruction::CopyLiteralValue {
-            control: member.to_owned(),
-        });
-    }
-    Err(UNSUPPORTED)
-}
-
 fn take_identifier<'a>(rest: &mut &'a str) -> Option<&'a str> {
     let first = *rest.as_bytes().first()?;
     if !(first.is_ascii_alphabetic() || first == b'_') {
@@ -185,17 +119,6 @@ fn take_identifier<'a>(rest: &mut &'a str) -> Option<&'a str> {
     let (name, suffix) = rest.split_at(end);
     *rest = suffix.trim_ascii_start();
     Some(name)
-}
-
-fn take_keyword(rest: &mut &str, keyword: &str) -> Option<()> {
-    take_identifier(rest)
-        .is_some_and(|word| word.eq_ignore_ascii_case(keyword))
-        .then_some(())
-}
-
-fn take_symbol(rest: &mut &str, symbol: char) -> Option<()> {
-    *rest = rest.strip_prefix(symbol)?.trim_ascii_start();
-    Some(())
 }
 
 #[cfg(test)]
@@ -221,23 +144,21 @@ mod tests {
             "    thisFORM._Target2.value = EvAl( this . Value )\r\n",
             "  eNdPrOc",
         );
-        assert_eq!(
-            handler(source, "InteractiveChange"),
-            Ok(Some(vec![
-                Instruction::AddItem("a\"b".into()),
-                Instruction::AddItem("café".into()),
-                Instruction::AddItem("d'\")&&".into()),
-                Instruction::AddItem(String::new()),
-                Instruction::ListIndex(2),
-                Instruction::CopyLiteralValue {
-                    control: "_Target2".into()
-                },
-            ])),
+        let selected = method(source, "InteractiveChange").unwrap().unwrap();
+        assert_eq!(selected.lines.len(), 6);
+        assert_eq!(selected.lines[1].1, "THIS.AddItem(\"café\")");
+        assert!(selected.compile().is_ok());
+        assert!(
+            method("PROCEDURE Init\nENDPROC", "Click")
+                .unwrap()
+                .is_none()
         );
-        assert_eq!(handler(source, "Click"), Ok(None));
-        assert_eq!(
-            handler("PROCEDURE Click\nENDPROC", "Click"),
-            Ok(Some(vec![]))
+        assert!(
+            method("PROCEDURE Click\nENDPROC", "Click")
+                .unwrap()
+                .unwrap()
+                .lines
+                .is_empty()
         );
     }
 
@@ -245,20 +166,16 @@ mod tests {
     fn rejects_unsupported_statements_in_the_selected_handler() {
         for line in [
             "UnsupportedCall()",
-            "THIS.AddItem('a' + 'b')",
-            "THIS.AddItem('a', 2)",
             "THIS.AddItem([unterminated)",
-            "THIS.AddItem('a') && inline comment",
-            "THIS.ListIndex = 0",
-            "THIS.ListIndex = -1",
-            "THIS.ListIndex = 1 + 2",
-            "THISFORM.Target.Value = EVAL(THIS.Value + 'x')",
             "THISFORM.Target.Value = EVAL(THIS.Value) trailing",
             "THISFORM.é.Value = EVAL(THIS.Value)",
         ] {
-            let error =
-                handler(&format!("PROCEDURE Click\r\n{line}\r\nENDPROC"), "Click").unwrap_err();
-            assert!(error.starts_with("METHODS line 2: "), "{line}: {error}");
+            let source = format!("PROCEDURE Click\r\n{line}\r\nENDPROC");
+            let selected = method(&source, "Click").unwrap().unwrap();
+            assert!(
+                FormMethod::compile(selected.lines[0].1.into()).is_err(),
+                "{line}"
+            );
         }
     }
 
@@ -277,29 +194,22 @@ mod tests {
                 "duplicate",
             ),
         ] {
-            let error = handler(source, "Click").unwrap_err();
+            let error = method(source, "Click").unwrap_err();
             assert!(error.contains(expected), "{source}: {error}");
         }
     }
 
     #[test]
-    fn enforces_source_instruction_and_index_bounds() {
+    fn enforces_source_and_instruction_bounds() {
         let oversized = " ".repeat(MAX_SOURCE_BYTES + 1);
         assert!(
-            handler(&oversized, "Click")
+            method(&oversized, "Click")
                 .unwrap_err()
                 .contains("byte limit")
         );
 
         let body = "THIS.ListIndex = 1\n".repeat(MAX_INSTRUCTIONS + 1);
-        let error = handler(&format!("PROCEDURE Click\n{body}ENDPROC"), "Click").unwrap_err();
+        let error = method(&format!("PROCEDURE Click\n{body}ENDPROC"), "Click").unwrap_err();
         assert!(error.contains("instruction limit"));
-
-        let error = handler(
-            &format!("PROCEDURE Click\nTHIS.ListIndex = {}0\nENDPROC", usize::MAX),
-            "Click",
-        )
-        .unwrap_err();
-        assert!(error.contains("out of range"));
     }
 }

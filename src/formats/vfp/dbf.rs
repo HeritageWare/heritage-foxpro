@@ -6,7 +6,9 @@
 //! preserved. Index, database, and memo sidecars are never opened.
 //! Variable-length fields and Blob storage are outside this profile.
 
+use std::borrow::Cow;
 use std::fmt;
+
 use xbase_core::records::RecordArea;
 
 const HEADER_SIZE: usize = 32;
@@ -106,7 +108,7 @@ pub enum Value<'a> {
     Logical(Option<bool>),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Table<'a> {
     pub marker: u8,
     pub code_page_mark: u8,
@@ -117,8 +119,8 @@ pub struct Table<'a> {
     /// User fields in descriptor order. The hidden null bitmap is omitted.
     pub fields: Vec<Field>,
     last_update: [u8; 3],
-    backlink: &'a [u8],
-    rows: RecordArea<'a>,
+    backlink: Cow<'a, [u8]>,
+    rows: Cow<'a, [u8]>,
     bitmap_offset: Option<usize>,
 }
 
@@ -303,8 +305,8 @@ impl<'a> Table<'a> {
             record_width,
             fields,
             last_update: [header[1], header[2], header[3]],
-            backlink: &bytes[terminator + 1..data_offset],
-            rows,
+            backlink: Cow::Borrowed(&bytes[terminator + 1..data_offset]),
+            rows: Cow::Borrowed(&bytes[data_offset..record_end]),
             bitmap_offset,
         })
     }
@@ -315,8 +317,8 @@ impl<'a> Table<'a> {
     }
 
     /// The entire backlink area, including its padding.
-    pub fn backlink(&self) -> &'a [u8] {
-        self.backlink
+    pub fn backlink(&self) -> &[u8] {
+        &self.backlink
     }
 
     /// The numeric encoding identifier for a known mark. Field bytes stay raw.
@@ -352,14 +354,60 @@ impl<'a> Table<'a> {
         })
     }
 
-    /// Iterate all physical records in file order.
-    pub fn records(&self) -> impl DoubleEndedIterator<Item = Record<'_>> {
-        self.rows.iter().map(move |bytes| Record {
+    /// Retain the parsed layout and record bytes after the input buffer is released.
+    pub(crate) fn to_owned_table(&self) -> Table<'static> {
+        self.clone().into_owned()
+    }
+
+    pub(crate) fn into_owned(self) -> Table<'static> {
+        Table {
+            backlink: Cow::Owned(self.backlink.into_owned()),
+            rows: Cow::Owned(self.rows.into_owned()),
+            ..self
+        }
+    }
+
+    pub(crate) fn storage_bytes(&self) -> usize {
+        HEADER_SIZE
+            + self.backlink.len()
+            + self.rows.len()
+            + DESCRIPTOR_SIZE * (self.fields.len() + usize::from(self.bitmap_offset.is_some()))
+            + 1
+    }
+
+    pub(crate) fn same_records(&self, other: &Self) -> bool {
+        self.code_page_mark == other.code_page_mark
+            && self.record_width == other.record_width
+            && self.fields == other.fields
+            && self.rows == other.rows
+    }
+
+    pub(crate) fn deleted_at(&self, index: usize) -> bool {
+        index < self.record_count && self.rows[index * self.record_width] == b'*'
+    }
+
+    /// Access a zero-based physical record. Deleted records are included.
+    pub fn record(&self, index: usize) -> Option<Record<'_>> {
+        (index < self.record_count).then(|| {
+            let start = index * self.record_width;
+            self.make_record(&self.rows[start..start + self.record_width])
+        })
+    }
+
+    fn make_record<'b>(&'b self, bytes: &'b [u8]) -> Record<'b> {
+        Record {
             deleted: bytes[0] == b'*',
             bytes,
             fields: &self.fields,
             bitmap_offset: self.bitmap_offset,
-        })
+        }
+    }
+
+    /// Iterate all physical records in file order.
+    pub fn records(&self) -> impl DoubleEndedIterator<Item = Record<'_>> {
+        self.rows
+            .chunks_exact(self.record_width)
+            .map(|bytes| self.make_record(bytes))
     }
 }
 

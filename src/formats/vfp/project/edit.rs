@@ -235,6 +235,12 @@ fn validate_member(name: &str, kind: u8) -> Result<(), String> {
 fn valid_kind(path: &str, kind: u8) -> bool {
     let expected = match kind {
         b'P' => "prg",
+        b'L' => "fll",
+        b'Z' => {
+            return path.rsplit_once('.').is_some_and(|(_, extension)| {
+                extension.eq_ignore_ascii_case("app") || extension.eq_ignore_ascii_case("exe")
+            });
+        }
         b'K' => "scx",
         b'Q' => "qpr",
         b'V' => "vcx",

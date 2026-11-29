@@ -23,7 +23,7 @@
     {
       "status": "partial",
       "evidence": "Synthetic",
-      "note": "One supplied, read-only work area with physical navigation and deleted-row visibility. Aliases, optional work-area arguments and additional modes remain open.",
+      "note": "The shared read-only data session supports named work areas, physical navigation and SET DELETED. Optional work-area function arguments and private data sessions remain open.",
       "topics": [
         "_5wn12pdp7",
         "_5wn12pfrb",
@@ -57,7 +57,7 @@
     {
       "status": "partial",
       "evidence": "Synthetic",
-      "note": "Read-only SELECT over DBFs with a limited projection, join, grouping and ordering profile.",
+      "note": "Read-only SELECT over DBFs uses session SET DELETED and a limited projection, join, grouping and ordering profile.",
       "topics": [
         "_5wn12penw",
         "_5wn12pepw",
@@ -78,7 +78,7 @@
     {
       "status": "partial",
       "evidence": "Synthetic browser workflow",
-      "note": "Opens existing PJX/PJT projects. Reads membership, main and exclusion flags. Listed forms can open in the designer. Project mutation and build remain pending.",
+      "note": "Creates and opens PJX/PJT projects, adds and removes supported members, sets Main and inclusion flags, and displays a Build Plan. Docking, tear-off, full hooks and artifact builds remain pending.",
       "topics": [
         "_5wn12q0q4"
       ]
@@ -96,8 +96,8 @@
     },
     {
       "status": "pending",
-      "evidence": "Code audit",
-      "note": "No project creation or project membership writer.",
+      "evidence": "Synthetic GUI creation and command audit",
+      "note": "File > New creates an empty PJX/PJT pair. The PRG CREATE PROJECT command and its NOWAIT, SAVE, NOSHOW and NOPROJECTHOOK clauses remain pending.",
       "topics": [
         "_5wn12pd3t"
       ]
@@ -327,7 +327,7 @@
         "PRG-02"
       ],
       "acceptance": "Validate TRY/CATCH/FINALLY, handler precedence, error numbers, propagation and failed-call cleanup.",
-      "baseline": "Typed diagnostics, a numeric error inventory, ON ERROR and bounded RETRY across project PRGs, structured exceptions, and scalar form Error dispatch with inheritance and explicit parent forwarding are available. A project handler remains active in interactive scalar form methods. READ EVENTS suspends active call frames and runs a group of modeless forms until CLEAR EVENTS. Dynamic modeless forms and successive event loops retain form state. Modal activation and original-runtime gates remain pending."
+      "baseline": "Typed diagnostics, a numeric error inventory, ON ERROR and bounded RETRY across project PRGs, structured exceptions, and form Error dispatch with inheritance and explicit parent calls are available. Init, InteractiveChange, Click and Error run through the PRG AST with a live receiver and cursor, and inherit the project handler. READ EVENTS suspends active call frames and runs a group of modeless forms until CLEAR EVENTS. Dynamic modeless forms and successive event loops retain form state. Modal activation and original-runtime gates remain pending."
     },
     {
       "id": "DATA-01",
@@ -342,7 +342,7 @@
       ],
       "depends": [],
       "acceptance": "Open two tables, select by alias, navigate independently, close an area and verify the active selection and boundary flags.",
-      "baseline": "Project PRGs and CLI runs scoped to a data directory can open read-only DBFs, switch work areas and preserve separate record positions."
+      "baseline": "PRG, form methods and the Command Window share bounded DBF work areas with independent physical cursors. SQL uses the session SET DELETED setting, which defaults to OFF. The integrated test is synthetic."
     },
     {
       "id": "DATA-02",
@@ -405,7 +405,7 @@
       ],
       "depends": [],
       "acceptance": "Verify predicates, NULL and comparisons, aggregate metadata, HAVING and UNION. Compare ordered rows or multisets with documented test conditions.",
-      "baseline": "Read-only SELECT supports WHERE and HAVING, including grouped fields, SUM and explicit aliases; broader operands and SQL clauses are pending."
+      "baseline": "Read-only SELECT supports WHERE and HAVING, including grouped fields, SUM and explicit aliases. It uses session deletion visibility. Broader operands and SQL clauses remain pending."
     },
     {
       "id": "SQL-02",
@@ -440,7 +440,7 @@
         "PRG-02"
       ],
       "acceptance": "Instantiate PRG/VCX classes, resolve inheritance and member overrides, and check object identity and lifecycle.",
-      "baseline": "The form loader resolves supported VCX inheritance and selected handlers."
+      "baseline": "The form loader resolves supported VCX inheritance. The PRG AST handles selected stored methods with THIS, THISFORM, parent and child receivers and live properties."
     },
     {
       "id": "IDE-01",
@@ -730,17 +730,22 @@
       "id": "IDE-09",
       "area": "Designers and IDE",
       "title": "Source editor and IntelliSense",
-      "status": "pending",
+      "status": "partial",
       "topics": [
         "_5wn12p9ip",
         "_5wn12p9je",
         "_5wn12p9me",
+        "_5wn12p9lp",
+        "_5wn12p9ka",
+        "_5wn12pc24",
+        "_5wn12q0nx",
         "_5wn12pdx1"
       ],
       "depends": [
         "PRG-02"
       ],
-      "acceptance": "Offer contextual completions for commands, fields and variables, and preserve source bytes outside edited spans."
+      "acceptance": "Edit and reopen a project source member. Preserve source bytes outside edited spans. Verify contextual completion, Help, symbols, text navigation and editor settings against the original.",
+      "baseline": "Source editing, safe save, lexical colors, document-local symbols, typed object members, indexed VCX classes, nested saved form objects, live work-area fields, Help links, Find, Go To Line and per-editor bookmarks are available."
     },
     {
       "id": "IDE-10",
@@ -846,7 +851,132 @@
       ],
       "depends": [],
       "acceptance": "Record canonical symbol and context, signature, options, workflow variants, evidence links and ownership. Preserve many-to-many links to Help topics.",
-      "baseline": "The first-batch case inventory records stable case IDs, expected behavior, evidence and linked Help topics."
+      "baseline": "The case inventory records stable case IDs, expected behavior, evidence classes and linked Help topics."
+    },
+    {
+      "id": "PRG-04",
+      "area": "Language",
+      "title": "Macro substitution, dynamic expressions and preprocessing",
+      "status": "pending",
+      "topics": [
+        "_5wn12pbvo",
+        "_5wn12pbvf",
+        "_5wn12pqgk",
+        "_5wn12pqhh",
+        "_5wn12ptx3",
+        "_5wn12ptxe",
+        "_5wn12pty3"
+      ],
+      "depends": [
+        "PRG-01",
+        "PRG-02"
+      ],
+      "acceptance": "Verify ampersand substitution and parenthesized name expressions in command and field positions. Compare EVALUATE() and EXECSCRIPT() scope and diagnostics. Verify #DEFINE, #INCLUDE and #IF expansion, nesting, include resolution and source locations."
+    },
+    {
+      "id": "DATA-05",
+      "area": "Data engine",
+      "title": "Buffering, Rushmore and CursorAdapter",
+      "status": "pending",
+      "topics": [
+        "_5wn12p7l9",
+        "_5wn12p7ll",
+        "_5wn12ptgn",
+        "_5wn12ptgb",
+        "_5wn12p8br",
+        "_5wn12ptco",
+        "_5wn12pg3o",
+        "_5wn12pg3y"
+      ],
+      "depends": [
+        "DATA-02",
+        "DATA-03",
+        "DATA-04",
+        "OBJ-01"
+      ],
+      "acceptance": "Verify buffering modes 1 through 5, optimistic and pessimistic conflict handling, TABLEUPDATE and TABLEREVERT. Match Rushmore plans and SYS(3054) output for representative filters and joins. Validate CursorAdapter fill, refresh and update contracts."
+    },
+    {
+      "id": "OBJ-02",
+      "area": "Object model",
+      "title": "Form lifecycle, data environments and window modes",
+      "status": "pending",
+      "topics": [
+        "_5wn12p991",
+        "_5wn12pg4v",
+        "_5wn12pg9w",
+        "_5wn12plwz",
+        "_5wn12pmlw",
+        "_5wn12pubn",
+        "_5wn12pjhw"
+      ],
+      "depends": [
+        "OBJ-01",
+        "DATA-01",
+        "PRG-03"
+      ],
+      "acceptance": "Verify the Load, Init, Show, Activate and GotFocus sequence (LISA-G) and shutdown ordering. Compare DataEnvironment and FormSet creation, data session selection, ShowWindow 0/1/2, modal WindowType and _SCREEN behavior."
+    },
+    {
+      "id": "SQL-03",
+      "area": "SQL",
+      "title": "Engine behavior modes, subqueries and full SQL DML and DDL",
+      "status": "pending",
+      "topics": [
+        "_5wn12pf3i",
+        "_5wn12penw",
+        "_5wn12peq9",
+        "_5wn12pdr9",
+        "_5wn12pfub",
+        "_5wn12pdbu",
+        "_5wn12pcnq"
+      ],
+      "depends": [
+        "SQL-01",
+        "SQL-02",
+        "DATA-04"
+      ],
+      "acceptance": "Compare modes 70, 80 and 90 for grouping, TOP, NULL and errors. Verify correlated and uncorrelated subqueries, INSERT from SELECT, UPDATE and DELETE with FROM, and ALTER TABLE schema and data effects."
+    },
+    {
+      "id": "IDE-12",
+      "area": "Designers and IDE",
+      "title": "ReportListener and Label Designer",
+      "status": "pending",
+      "topics": [
+        "_5wn12pgrb",
+        "_5wn12pgrn",
+        "_5wn12pfhg",
+        "_5wn12p4to",
+        "_5wn12p4y2",
+        "_5wn12py42"
+      ],
+      "depends": [
+        "IDE-04",
+        "OBJ-01"
+      ],
+      "acceptance": "Compare ReportListener callbacks and output under SET REPORTBEHAVIOR 80 and 90. Exercise multiple detail bands and aliases, and create, reopen and render LBX/LBT label definitions."
+    },
+    {
+      "id": "IDE-13",
+      "area": "Designers and IDE",
+      "title": "Data Session, Toolbox, Code References, IntelliSense Manager and Document View",
+      "status": "pending",
+      "topics": [
+        "_5wn12q0mo",
+        "_5wn12q0s3",
+        "_5wn12q0fj",
+        "_5wn12q0sq",
+        "_5wn12p9me",
+        "_5wn12pu4b",
+        "_5wn12q0nx"
+      ],
+      "depends": [
+        "DATA-01",
+        "IDE-01",
+        "IDE-09"
+      ],
+      "acceptance": "Verify live data session and alias selection, Toolbox registration, Code References search and navigation, IntelliSense Manager updates to FoxCode.dbf, and Document View outline navigation."
     }
   ]
 }

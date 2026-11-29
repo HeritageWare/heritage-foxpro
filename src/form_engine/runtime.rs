@@ -1,17 +1,18 @@
-//! Read-only form session with explicitly dispatched, bounded event handlers.
+//! Read-only form sessions backed by the shared data session and PRG executor.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::rc::Rc;
+use std::sync::{Arc, Weak};
 
-use heritage_foxpro::dbf::Value;
+use heritage_foxpro::data_session::{DataSession, RecordMove};
+use heritage_foxpro::dbf::{Table, Value};
 use heritage_foxpro::forms::Object;
-use heritage_foxpro::prg::{FormCaptions, FormErrorEvent, FormMethod};
+use heritage_foxpro::prg::{FormErrorEvent, FormHost, FormMethod, FormObject, FormValue};
 use heritage_foxpro::text::decode_windows_1252;
 
-use super::events::{Instruction, Method, body, handler, method};
-use super::navigation::{Condition, Statement, compile};
+use super::events::{Method, method};
 use crate::application::{
     forms::{LoadedBinding, LoadedForm},
     program::FormExecution,
@@ -20,6 +21,7 @@ use crate::output::write_escaped;
 
 const MAX_LIST_ITEMS: usize = 512;
 const MAX_CONTROLS: usize = 256;
+const MAX_METHOD_LOOKUP_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TRACE_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug)]
@@ -102,34 +104,21 @@ pub fn run(
     })
 }
 
-#[derive(Clone)]
-enum ClickMethod {
-    Navigation(Rc<[Statement]>),
-    Scalar(Rc<FormMethod>),
-}
-
-impl ClickMethod {
-    fn moves_record(&self) -> bool {
-        matches!(self, Self::Navigation(program) if moves_record(program))
-    }
-}
-
 pub struct Session {
+    identity: Arc<()>,
     form: Object,
     controls: Vec<Object>,
     names: HashMap<String, usize>,
-    binding: Option<LoadedBinding>,
-    record_count: Option<usize>,
-    bindings: Vec<(usize, usize)>,
-    /// Zero-based physical record number, with no record for an empty table.
-    position: Option<usize>,
+    data: DataSession,
+    bindings: Vec<(usize, String, u8)>,
+    bound_record: Option<(Weak<Table<'static>>, usize)>,
     lists: Lists,
     alias: Option<String>,
-    clicks: HashMap<usize, ClickMethod>,
-    bof: bool,
+    clicks: HashMap<usize, Rc<FormMethod>>,
     closed: bool,
     execution: Rc<RefCell<FormExecution>>,
     output: String,
+    method_lookup_left: usize,
 }
 
 impl Session {
@@ -148,22 +137,26 @@ impl Session {
         session.refresh()?;
         for name in &initializers {
             if name.eq_ignore_ascii_case(&session.form.name) {
-                let program = scalar_method(&session.form, "Init")?
+                let program = compile_method(&session.form, "Init")?
                     .ok_or("Form has no stored Init handler")?;
-                session.execute_scalar(None, "Init", &program)?;
+                session.execute_method(None, "Init", &program)?;
             } else {
                 let index = session.index(name)?;
                 session.dispatch(index, "Init")?;
             }
         }
-        let navigator_parents = if session.binding.is_some() {
+        let navigator_parents = if session.alias.is_some() {
             session.navigator_parents()
         } else {
             Vec::new()
         };
         for &index in &navigator_parents {
-            if let Some(program) = navigation(&session.controls[index], "Init")? {
-                session.execute_method(index, &program)?;
+            if !initializers
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(&session.controls[index].name))
+                && let Some(program) = compile_method(&session.controls[index], "Init")?
+            {
+                session.execute_method(Some(index), "Init", &program)?;
             }
         }
         for index in 0..session.controls.len() {
@@ -172,17 +165,17 @@ impl Session {
                 && !initializers
                     .iter()
                     .any(|name| name.eq_ignore_ascii_case(&object.name))
-                && let Ok(Some(program)) = scalar_method(object, "Init")
+                && let Ok(Some(program)) = compile_method(object, "Init")
             {
-                session.execute_scalar(Some(index), "Init", &program)?;
+                session.execute_method(Some(index), "Init", &program)?;
             }
         }
         if !initializers
             .iter()
             .any(|name| name.eq_ignore_ascii_case(&session.form.name))
-            && let Ok(Some(program)) = scalar_method(&session.form, "Init")
+            && let Ok(Some(program)) = compile_method(&session.form, "Init")
         {
-            session.execute_scalar(None, "Init", &program)?;
+            session.execute_method(None, "Init", &program)?;
         }
         session.output = session.execution.borrow().output().into_owned();
         Ok(session)
@@ -201,8 +194,8 @@ impl Session {
     }
 
     pub fn record(&self) -> Option<(usize, usize)> {
-        self.record_count
-            .map(|count| (self.position.map_or(0, |position| position + 1), count))
+        let (position, count) = self.data.cursor(self.alias.as_deref()?)?;
+        Some((position.map_or(0, |position| position + 1), count))
     }
 
     pub fn closed(&self) -> bool {
@@ -219,9 +212,9 @@ impl Session {
     }
 
     pub fn has_record_buttons(&self) -> bool {
-        self.clicks
-            .iter()
-            .any(|(&index, program)| self.parent(index).is_ok() && program.moves_record())
+        self.clicks.iter().any(|(&index, program)| {
+            self.container_parent(index).is_some() && program.moves_record()
+        })
     }
 
     pub fn output(&self) -> &str {
@@ -233,7 +226,34 @@ impl Session {
             return Err("the form has been closed".into());
         }
         self.execution.borrow_mut().begin_action();
-        let result = self.apply_action(action);
+        self.method_lookup_left = MAX_METHOD_LOOKUP_BYTES;
+        if !matches!(action, Action::Close) {
+            self.refresh()?;
+        }
+        let bound_record = self.bound_record.clone();
+        let form_properties = self.form.properties.clone();
+        let control_properties: Vec<_> = self
+            .controls
+            .iter()
+            .map(|object| object.properties.clone())
+            .collect();
+        let lists = self.lists.clone();
+        let closed = self.closed;
+        let result = self.apply_action(action).and_then(|name| {
+            if !self.closed {
+                self.refresh()?;
+            }
+            Ok(name)
+        });
+        if result.is_err() {
+            self.bound_record = bound_record;
+            self.form.properties = form_properties;
+            for (object, properties) in self.controls.iter_mut().zip(control_properties) {
+                object.properties = properties;
+            }
+            self.lists = lists;
+            self.closed = closed;
+        }
         self.output = self.execution.borrow().output().into_owned();
         result
     }
@@ -304,9 +324,8 @@ impl Session {
             let mut fields = table
                 .fields
                 .iter()
-                .enumerate()
-                .filter(|(_, item)| item.name.eq_ignore_ascii_case(field));
-            let (field_index, field) = fields
+                .filter(|item| item.name.eq_ignore_ascii_case(field));
+            let field = fields
                 .next()
                 .ok_or_else(|| format!("unknown bound field {field}"))?;
             if fields.next().is_some() {
@@ -321,7 +340,7 @@ impl Session {
                     ));
                 }
             }
-            bindings.push((index, field_index));
+            bindings.push((index, field.name.clone(), field.kind));
         }
 
         let clicks = controls
@@ -331,39 +350,34 @@ impl Session {
                 if !object.base_class.eq_ignore_ascii_case("commandbutton") {
                     return None;
                 }
-                let navigation = navigation(object, "Click").ok().flatten();
-                if navigation
-                    .as_ref()
-                    .is_some_and(|program| table.is_some() || !moves_record(program))
-                {
-                    return navigation
-                        .map(|program| (index, ClickMethod::Navigation(program.into())));
-                }
-                let program = scalar_method(object, "Click")
+                compile_method(object, "Click")
                     .ok()
                     .flatten()
-                    .map(|program| ClickMethod::Scalar(Rc::new(program)))
-                    .or_else(|| navigation.map(|program| ClickMethod::Navigation(program.into())));
-                program.map(|program| (index, program))
+                    .map(|program| (index, Rc::new(program)))
             })
             .collect();
-        let record_count = table.as_ref().map(|table| table.record_count);
-        let alias = binding.as_ref().map(|binding| binding.alias.clone());
+        let data = execution.borrow().data_session();
+        let alias = if let Some((binding, table)) = binding.as_ref().zip(table) {
+            data.bind(&binding.alias, table)?;
+            Some(binding.alias.clone())
+        } else {
+            None
+        };
         Ok(Self {
+            identity: Arc::new(()),
             form,
             controls,
             names,
-            binding,
-            record_count,
+            data,
             bindings,
-            position: record_count.filter(|count| *count > 0).map(|_| 0),
+            bound_record: None,
             lists: Lists::new(),
             alias,
             clicks,
-            bof: false,
             closed: false,
             execution,
             output: String::new(),
+            method_lookup_left: MAX_METHOD_LOOKUP_BYTES,
         })
     }
 
@@ -374,67 +388,78 @@ impl Session {
             .ok_or_else(|| format!("unknown form control {name}"))
     }
 
-    fn refresh(&mut self) -> Result<(), String> {
-        if let Some(binding) = &self.binding {
-            let table = binding.table().map_err(|error| error.to_string())?;
-            let record = self
-                .position
-                .and_then(|position| table.records().nth(position));
-            let mut values = Vec::with_capacity(self.bindings.len());
-            for &(control, field) in &self.bindings {
-                let value = record
-                    .as_ref()
-                    .map(|record| record.value(&table.fields[field]))
-                    .transpose()
-                    .map_err(|error| error.to_string())?;
-                let property = match value {
-                    Some(Value::Bytes(bytes)) if table.fields[field].kind == b'C' => {
-                        quote(&decode_windows_1252(bytes))
-                    }
-                    Some(Value::Logical(Some(value))) => if value { ".T." } else { ".F." }.into(),
-                    Some(Value::Null) => ".NULL.".into(),
-                    Some(_) => {
-                        return Err(format!(
-                            "unsupported bound value for {}",
-                            self.controls[control].name
-                        ));
-                    }
-                    None => String::new(),
-                };
-                values.push((control, property));
-            }
-            for (control, property) in values {
-                let control = &mut self.controls[control];
-                control.properties.insert("value".into(), property);
-                if control.base_class.eq_ignore_ascii_case("checkbox") {
-                    control.properties.insert("enabled".into(), ".F.".into());
-                } else {
-                    control.properties.insert("readonly".into(), ".T.".into());
+    pub fn refresh(&mut self) -> Result<(), String> {
+        let Some(alias) = &self.alias else {
+            return Ok(());
+        };
+        let (table, position) = self
+            .data
+            .record_snapshot(alias)
+            .ok_or_else(|| format!("unbound navigation alias {alias}"))?;
+        let image = Arc::downgrade(&table);
+        if self
+            .bound_record
+            .as_ref()
+            .is_some_and(|(previous, record)| *record == position && previous.ptr_eq(&image))
+        {
+            return Ok(());
+        }
+        let record = table.record(position);
+        let mut values = Vec::with_capacity(self.bindings.len());
+        for (control, name, kind) in &self.bindings {
+            let field = table
+                .fields
+                .iter()
+                .find(|field| field.kind == *kind && field.name.eq_ignore_ascii_case(name))
+                .ok_or("bound DBF layout changed")?;
+            let value = record
+                .as_ref()
+                .map(|record| record.value(field))
+                .transpose()
+                .map_err(|error| error.to_string())?;
+            let property = match value {
+                Some(Value::Bytes(bytes)) if field.kind == b'C' => {
+                    quote(&decode_windows_1252(bytes))
                 }
+                Some(Value::Logical(Some(value))) => if value { ".T." } else { ".F." }.into(),
+                Some(Value::Null) => ".NULL.".into(),
+                Some(_) => {
+                    return Err(format!(
+                        "unsupported bound value for {}",
+                        self.controls[*control].name
+                    ));
+                }
+                None => String::new(),
+            };
+            values.push(property);
+        }
+        self.bound_record = Some((image, position));
+        for ((control, _, _), property) in self.bindings.iter().zip(values) {
+            let control = &mut self.controls[*control];
+            control.properties.insert("value".into(), property);
+            if control.base_class.eq_ignore_ascii_case("checkbox") {
+                control.properties.insert("enabled".into(), ".F.".into());
+            } else {
+                control.properties.insert("readonly".into(), ".T.".into());
             }
         }
         Ok(())
     }
 
     fn navigate(&mut self, direction: Move) -> Result<(), String> {
-        let count = self
-            .record_count
+        let alias = self
+            .alias
+            .as_deref()
             .ok_or("navigation requires a bound table")?;
-        let original = self.position;
-        if let Some(position) = self.position {
-            let last = count - 1;
-            self.position = Some(match direction {
-                Move::First => 0,
-                Move::Previous => position.saturating_sub(1),
-                Move::Next => (position + 1).min(last),
-                Move::Last => last,
-            });
-        }
-        if let Err(error) = self.refresh() {
-            self.position = original;
-            return Err(error);
-        }
-        Ok(())
+        let direction = match direction {
+            Move::First => RecordMove::First,
+            Move::Previous => RecordMove::Previous,
+            Move::Next => RecordMove::Next,
+            Move::Last => RecordMove::Last,
+        };
+        self.data
+            .move_binding(alias, direction)
+            .map_err(|error| error.to_string())
     }
 
     fn select(&mut self, control: usize, choice: usize) -> Result<(), String> {
@@ -449,201 +474,68 @@ impl Session {
     }
 
     fn change(&mut self, control: usize, choice: usize) -> Result<(), String> {
-        let name = self.controls[control].name.clone();
-        let list = self.lists.get(&name).cloned();
-        let values: Vec<_> = self
-            .controls
-            .iter()
-            .map(|object| object.properties.get("value").cloned())
-            .collect();
-        self.select(control, choice)?;
-        if let Err(error) = self.dispatch(control, "InteractiveChange") {
-            for (object, value) in self.controls.iter_mut().zip(values) {
-                if let Some(value) = value {
-                    object.properties.insert("value".into(), value);
-                } else {
-                    object.properties.remove("value");
-                }
-            }
-            if let Some(list) = list {
-                self.lists.insert(name, list);
-            }
-            return Err(error);
+        let object = &self.controls[control];
+        if is_disabled(object) {
+            return Err(format!("control {} is disabled or hidden", object.name));
         }
-        Ok(())
+        self.select(control, choice)?;
+        self.dispatch(control, "InteractiveChange")
     }
 
     fn dispatch(&mut self, control: usize, event: &str) -> Result<(), String> {
         let object = &self.controls[control];
-        if is_disabled(object) && event.eq_ignore_ascii_case("InteractiveChange") {
-            return Err(format!("control {} is disabled or hidden", object.name));
-        }
-        let instructions =
-            method_sources(object).find_map(|source| handler(source, event).transpose());
-        let instructions = match instructions {
-            Some(Ok(instructions)) => instructions,
-            Some(Err(error)) => {
-                if let Ok(Some(program)) = scalar_method(object, event) {
-                    return self.execute_scalar(Some(control), event, &program);
-                }
-                return Err(format!("{}.{event}: {error}", object.name));
-            }
-            None => return Err(format!("{}.{event} has no stored handler", object.name)),
-        };
-        if !object.base_class.eq_ignore_ascii_case("combobox") && !instructions.is_empty() {
-            return Err(format!(
-                "event source {} is outside the ComboBox profile",
-                object.name
-            ));
-        }
-        for instruction in instructions {
-            match instruction {
-                Instruction::AddItem(value) => {
-                    let list = self
-                        .lists
-                        .entry(self.controls[control].name.clone())
-                        .or_default();
-                    if list.items.len() >= MAX_LIST_ITEMS {
-                        return Err("form list item limit exceeded".into());
-                    }
-                    list.items.push(value);
-                }
-                Instruction::ListIndex(index) => self.select(control, index)?,
-                Instruction::CopyLiteralValue { control: target } => {
-                    let target = self.index(&target)?;
-                    if !self.controls[target]
-                        .base_class
-                        .eq_ignore_ascii_case("checkbox")
-                        || self.bindings.iter().any(|&(index, _)| index == target)
-                    {
-                        return Err("literal change requires an unbound CheckBox".into());
-                    }
-                    let value = self.controls[control]
-                        .properties
-                        .get("value")
-                        .map_or("", |raw| literal(raw));
-                    let supported =
-                        match value.to_ascii_uppercase().as_str() {
-                            ".T." => ".T.",
-                            ".F." => ".F.",
-                            ".NULL." => ".NULL.",
-                            "0" => "0",
-                            "1" => "1",
-                            "2" => "2",
-                            _ => return Err(
-                                "form change requires a logical, null, or checkbox integer literal"
-                                    .into(),
-                            ),
-                        };
-                    self.controls[target]
-                        .properties
-                        .insert("value".into(), supported.into());
-                }
-            }
-        }
-        Ok(())
+        let program = compile_method(object, event)?
+            .ok_or_else(|| format!("{}.{event} has no stored handler", object.name))?;
+        self.execute_method(Some(control), event, &program)
     }
 
-    fn execute_scalar(
+    fn execute_method(
         &mut self,
         index: Option<usize>,
         event: &str,
         program: &FormMethod,
     ) -> Result<(), String> {
-        let object = index.map_or(&self.form, |index| &self.controls[index]);
+        if let Some(alias) = &self.alias {
+            self.data.select(alias)?;
+        }
+        let receiver = FormObject(index);
+        let object = self.object(receiver);
         let object_name = object.name.clone();
-        let handler = stored_method(object, "Error")
-            .map_err(|error| format!("{object_name}.Error: {error}"))?;
-        let mut captions = FormCaptions::new(index.is_none());
-        let result = self.execution.borrow_mut().run_method(
-            program,
-            event,
-            None,
-            handler.is_some(),
-            &mut captions,
-        );
+        let object_handler = stored_method(object, "Error")
+            .map_err(|error| format!("{object_name}.Error: {error}"))?
+            .is_some();
+        let execution = Rc::clone(&self.execution);
+        let mut execution = execution.borrow_mut();
+        let result = execution.run_method(program, event, None, object_handler, receiver, self);
         if let Err(error) = result {
-            let (Some(code), Some(handler)) = (error.code(), handler) else {
+            let Some(code) = error.code().filter(|_| object_handler) else {
                 return Err(format!(
                     "{object_name}.{event}: {}",
                     runtime_diagnostic(&error)
                 ));
             };
-            let (target, handler) =
-                self.resolve_error_method(index, handler)
-                    .map_err(|failure| {
-                        format!("{object_name}.Error could not handle VFP error {code}: {failure}")
-                    })?;
+            let handler = compile_method(self.object(receiver), "Error")
+                .map_err(|failure| format!("{object_name}.Error: {failure}"))?
+                .ok_or("missing Error handler")?;
             let args = FormErrorEvent {
                 code,
                 method: event,
                 line: error.line(),
             };
-            if target == index {
-                self.execution
-                    .borrow_mut()
-                    .run_method(&handler, "Error", Some(args), true, &mut captions)
-                    .map_err(|failure| {
-                        format!(
-                            "{object_name}.Error failed while handling VFP error {code}: {}",
-                            runtime_diagnostic(&failure)
-                        )
-                    })?;
-            } else {
-                let mut forwarded = FormCaptions::new(target.is_none());
-                self.execution
-                    .borrow_mut()
-                    .run_method(&handler, "Error", Some(args), true, &mut forwarded)
-                    .map_err(|failure| {
-                        format!(
-                            "{object_name}.Error failed while forwarding VFP error {code}: {}",
-                            runtime_diagnostic(&failure)
-                        )
-                    })?;
-                self.apply_captions(index, captions);
-                self.apply_captions(target, forwarded);
-                return Ok(());
-            }
+            execution
+                .run_method(&handler, "Error", Some(args), true, receiver, self)
+                .map_err(|failure| {
+                    format!(
+                        "{object_name}.Error failed while handling VFP error {code}: {}",
+                        runtime_diagnostic(&failure)
+                    )
+                })?;
         }
-        self.apply_captions(index, captions);
         Ok(())
     }
 
-    fn resolve_error_method<'method>(
-        &'method self,
-        mut index: Option<usize>,
-        mut handler: Method<'method>,
-    ) -> Result<(Option<usize>, FormMethod), String> {
-        for _ in 0..32 {
-            if !forwards_parent_error(&handler) {
-                return Ok((index, compile_scalar(handler)?));
-            }
-            let member = index.ok_or("the root form has no parent Error handler")?;
-            let parent = &self.controls[member].parent;
-            index = if parent.eq_ignore_ascii_case(&self.form.name) {
-                None
-            } else {
-                Some(self.index(parent)?)
-            };
-            let object = index.map_or(&self.form, |index| &self.controls[index]);
-            handler = stored_method(object, "Error")?
-                .ok_or_else(|| format!("{} has no stored Error handler", object.name))?;
-        }
-        Err("parent Error forwarding limit exceeded".into())
-    }
-
-    fn apply_captions(&mut self, index: Option<usize>, captions: FormCaptions) {
-        if let Some(value) = captions.control {
-            let target = index.map_or(&mut self.form, |index| &mut self.controls[index]);
-            target.properties.insert("caption".into(), quote(&value));
-        }
-        if let Some(value) = captions.form {
-            self.form.properties.insert("caption".into(), quote(&value));
-        }
-    }
-
     fn snapshot(&self, action: &str, output: &mut Vec<u8>) -> Result<(), String> {
-        let recno = self.position.map_or(0, |position| position + 1);
+        let recno = self.record().map_or(0, |(position, _)| position);
         if self.closed {
             return writeln!(output, "{action}\t{recno}\t<form>\tform\tclosed\t0")
                 .map_err(|error| error.to_string());
@@ -702,79 +594,25 @@ fn stored_method<'a>(object: &'a Object, event: &str) -> Result<Option<Method<'a
     Ok(None)
 }
 
-fn forwards_parent_error(handler: &Method<'_>) -> bool {
-    let [(_, declaration), (_, call)] = handler.lines.as_slice() else {
-        return false;
-    };
-    let comment = |line: &str| line.find("&&").unwrap_or(line.len());
-    let declaration = &declaration[..comment(declaration)];
-    let Some((keyword, parameters)) = declaration.split_once(char::is_whitespace) else {
-        return false;
-    };
-    if !keyword.eq_ignore_ascii_case("LPARAMETERS") && !keyword.eq_ignore_ascii_case("PARAMETERS") {
-        return false;
-    }
-    let parameters: Vec<_> = parameters.split(',').map(str::trim_ascii).collect();
-    if parameters.len() != 3
-        || parameters.iter().any(|parameter| {
-            parameter.is_empty()
-                || !parameter
-                    .bytes()
-                    .all(|ch| ch.is_ascii_alphanumeric() || ch == b'_')
-        })
-    {
-        return false;
-    }
-    let call: String = call[..comment(call)]
-        .chars()
-        .filter(|ch| !ch.is_ascii_whitespace())
-        .collect();
-    call.eq_ignore_ascii_case(&format!("THIS.Parent.Error({})", parameters.join(",")))
-}
-
-fn scalar_method(object: &Object, event: &str) -> Result<Option<FormMethod>, String> {
+fn compile_method(object: &Object, event: &str) -> Result<Option<FormMethod>, String> {
     stored_method(object, event)?
-        .map(compile_scalar)
+        .map(Method::compile)
         .transpose()
 }
 
-fn compile_scalar(method: Method<'_>) -> Result<FormMethod, String> {
-    let mut script = String::new();
-    let mut line = method.declaration + 1;
-    for (number, text) in method.lines {
-        if script
-            .len()
-            .saturating_add(number - line)
-            .saturating_add(text.len())
-            >= 64 * 1024
-        {
-            return Err("scalar form method source limit exceeded".into());
-        }
-        for _ in line..number {
-            script.push('\n');
-        }
-        script.push_str(text);
-        script.push('\n');
-        line = number + 1;
-    }
-    FormMethod::compile(script).map_err(|error| error.to_string())
-}
-
-fn navigation(object: &Object, method: &str) -> Result<Option<Vec<Statement>>, String> {
-    for source in method_sources(object) {
-        if let Some(lines) = body(source, method)? {
-            let text: Vec<_> = lines.iter().map(|&(_, line)| line).collect();
-            return compile(&text)
-                .map(Some)
-                .map_err(|error| format!("{}.{method}: {error}", object.name));
-        }
-    }
-    Ok(None)
-}
-
 impl Session {
-    fn parent(&self, object: usize) -> Result<usize, String> {
-        self.index(&self.controls[object].parent)
+    fn object(&self, object: FormObject) -> &Object {
+        object.0.map_or(&self.form, |index| &self.controls[index])
+    }
+
+    fn object_mut(&mut self, object: FormObject) -> &mut Object {
+        object
+            .0
+            .map_or(&mut self.form, |index| &mut self.controls[index])
+    }
+
+    fn container_parent(&self, index: usize) -> Option<usize> {
+        self.index(&self.controls[index].parent).ok()
     }
 
     fn navigator_parents(&self) -> Vec<usize> {
@@ -782,7 +620,7 @@ impl Session {
             .clicks
             .iter()
             .filter(|(_, program)| program.moves_record())
-            .filter_map(|(&index, _)| self.parent(index).ok())
+            .filter_map(|(&index, _)| self.container_parent(index))
             .collect();
         parents.sort_unstable();
         parents.dedup();
@@ -799,247 +637,201 @@ impl Session {
             .get(&index)
             .ok_or_else(|| format!("{} has no supported Click handler", object.name))?
             .clone();
-        let program = match program {
-            ClickMethod::Navigation(program) => program,
-            ClickMethod::Scalar(program) => {
-                return self.execute_scalar(Some(index), "Click", &program);
-            }
-        };
-        let original = (self.position, self.bof, self.closed);
-        let old_properties: Vec<_> = self
-            .controls
-            .iter()
-            .map(|object| object.properties.clone())
-            .collect();
-        if let Err(error) = self.execute_method(index, &program) {
-            (self.position, self.bof, self.closed) = original;
-            for (object, properties) in self.controls.iter_mut().zip(old_properties) {
-                object.properties = properties;
-            }
-            return Err(error);
-        }
-        Ok(())
+        self.execute_method(Some(index), "Click", &program)
+    }
+}
+
+impl FormHost for Session {
+    fn identity(&self) -> &Arc<()> {
+        &self.identity
     }
 
-    fn execute_method(&mut self, index: usize, program: &[Statement]) -> Result<(), String> {
-        self.execute_block(index, program, &mut HashMap::new(), 0, &mut 4096)?;
-        Ok(())
+    fn parent(&self, object: FormObject) -> Option<FormObject> {
+        let index = object.0?;
+        let parent = &self.controls[index].parent;
+        if parent.eq_ignore_ascii_case(&self.form.name) {
+            Some(FormObject::ROOT)
+        } else {
+            self.container_parent(index)
+                .map(|index| FormObject(Some(index)))
+        }
     }
 
-    fn execute_block(
-        &mut self,
-        index: usize,
-        program: &[Statement],
-        locals: &mut HashMap<String, usize>,
-        depth: usize,
-        fuel: &mut usize,
-    ) -> Result<bool, String> {
-        if depth >= 32 {
-            return Err("form method nesting limit exceeded".into());
-        }
-        for statement in program {
-            *fuel = fuel
-                .checked_sub(1)
-                .ok_or("form method instruction limit exceeded")?;
-            let branch = match statement {
-                Statement::If(condition, yes) => {
-                    if self.condition(index, condition, locals)? {
-                        Some(yes)
-                    } else {
-                        None
-                    }
-                }
-                Statement::IfElse(condition, yes, no) => {
-                    Some(if self.condition(index, condition, locals)? {
-                        yes
-                    } else {
-                        no
-                    })
-                }
-                Statement::Case(cases, otherwise) => {
-                    let mut branch = otherwise;
-                    for (condition, instructions) in cases {
-                        if self.condition(index, condition, locals)? {
-                            branch = instructions;
-                            break;
-                        }
-                    }
-                    Some(branch)
-                }
-                Statement::Return => return Ok(true),
-                Statement::ReleaseForm => {
-                    self.closed = true;
-                    return Ok(true);
-                }
-                Statement::ReleaseFormSet => {
-                    return Err("form sets are outside the session profile".into());
-                }
-                other => {
-                    self.execute_command(index, other, locals, depth, fuel)?;
-                    None
-                }
-            };
-            if self.closed {
-                return Ok(true);
-            }
-            if let Some(branch) = branch
-                && self.execute_block(index, branch, locals, depth + 1, fuel)?
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+    fn child(&self, object: FormObject, name: &str) -> Option<FormObject> {
+        let index = if let Some(parent) = object.0 {
+            self.index(&format!("{}.{name}", self.controls[parent].name))
+                .ok()
+        } else {
+            self.index(name).ok()
+        }?;
+        let child = FormObject(Some(index));
+        (self.parent(child) == Some(object)).then_some(child)
     }
 
-    fn execute_command(
-        &mut self,
-        index: usize,
-        statement: &Statement,
-        locals: &mut HashMap<String, usize>,
-        depth: usize,
-        fuel: &mut usize,
-    ) -> Result<(), String> {
-        match statement {
-            Statement::Call { parent, method } => {
-                let target = if *parent { self.parent(index)? } else { index };
-                let source = navigation(&self.controls[target], method)?.ok_or_else(|| {
-                    format!("missing method {method} on {}", self.controls[target].name)
-                })?;
-                self.execute_block(target, &source, &mut HashMap::new(), depth + 1, fuel)?;
-            }
-            Statement::GoTop
-            | Statement::GoBottom
-            | Statement::GoRecord(_)
-            | Statement::Skip(_) => {
-                self.move_method_pointer(statement, locals)?;
-            }
-            Statement::Refresh => self.refresh()?,
-            Statement::RequireCurrentAlias => {
-                let alias = self.control_literal(index, "skiptable");
-                if !self
-                    .alias
-                    .as_ref()
-                    .is_some_and(|current| current.eq_ignore_ascii_case(alias))
-                {
-                    return Err(format!("unbound navigation alias {alias}"));
-                }
-            }
-            Statement::LetRecno(name) => {
-                let (_, count) = self.record().ok_or("RECNO requires a bound table")?;
-                locals.insert(
-                    name.clone(),
-                    self.position.map_or(count + 1, |position| position + 1),
-                );
-            }
-            Statement::SetEnabled { child, enabled } => {
-                let parent = &self.controls[index].name;
-                let targets = if let Some(child) = child {
-                    vec![self.index(&format!("{parent}.{child}"))?]
+    fn property(&self, object: FormObject, name: &str) -> Result<FormValue, String> {
+        let object = self.object(object);
+        let name = name.to_ascii_lowercase();
+        let value = match name.as_str() {
+            "name" => FormValue::Character(object.name.as_str().into()),
+            "listindex" => FormValue::Number(
+                self.lists
+                    .get(&object.name)
+                    .and_then(|list| list.selected)
+                    .map_or(0, |index| index + 1) as f64,
+            ),
+            _ => {
+                if let Some(raw) = object.properties.get(&name) {
+                    property_value(raw)
                 } else {
-                    self.controls
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, object)| object.parent.eq_ignore_ascii_case(parent))
-                        .map(|(index, _)| index)
-                        .collect()
-                };
-                for target in targets {
-                    self.controls[target].properties.insert(
-                        "enabled".into(),
-                        if *enabled { ".T." } else { ".F." }.into(),
-                    );
+                    match name.as_str() {
+                        "enabled" | "visible" => FormValue::Logical(true),
+                        "enabledisableoninit" => FormValue::Logical(false),
+                        "caption" | "value" | "skiptable" => FormValue::Character("".into()),
+                        _ => return Err(format!("unknown form property {}.{name}", object.name)),
+                    }
                 }
             }
-            _ => return Err("unexpected form control-flow instruction".into()),
-        }
-        Ok(())
-    }
-
-    fn move_method_pointer(
-        &mut self,
-        statement: &Statement,
-        locals: &HashMap<String, usize>,
-    ) -> Result<(), String> {
-        let count = self
-            .record_count
-            .ok_or("navigation requires a bound table")?;
-        let prior_bof = self.bof;
-        self.bof = count == 0;
-        self.position = match statement {
-            Statement::GoTop => (count > 0).then_some(0),
-            Statement::GoBottom => count.checked_sub(1),
-            Statement::GoRecord(name) => {
-                let record = local(locals, name)?;
-                Some(
-                    record
-                        .checked_sub(1)
-                        .filter(|&position| position < count)
-                        .ok_or("GO record is out of range")?,
-                )
-            }
-            Statement::Skip(1) => self
-                .position
-                .and_then(|position| (position + 1 < count).then_some(position + 1)),
-            Statement::Skip(-1) => {
-                self.bof = prior_bof || self.position == Some(0) || count == 0;
-                self.position
-                    .map(|position| position.saturating_sub(1))
-                    .or_else(|| count.checked_sub(1))
-            }
-            _ => return Err("unsupported navigation operation".into()),
         };
+        Ok(value)
+    }
+
+    fn set_property(
+        &mut self,
+        object: FormObject,
+        name: &str,
+        value: FormValue,
+    ) -> Result<(), String> {
+        let name = name.to_ascii_lowercase();
+        match name.as_str() {
+            "listindex" => {
+                let index = object.0.ok_or("ListIndex requires a list control")?;
+                let FormValue::Number(choice) = value else {
+                    return Err("ListIndex requires a numeric index".into());
+                };
+                if choice.fract() != 0.0 || !(0.0..=MAX_LIST_ITEMS as f64).contains(&choice) {
+                    return Err("ListIndex is out of range".into());
+                }
+                if choice == 0.0 {
+                    let object = &mut self.controls[index];
+                    let list = self
+                        .lists
+                        .get_mut(&object.name)
+                        .ok_or("ListIndex requires a list control")?;
+                    list.selected = None;
+                    object.properties.insert("value".into(), quote(""));
+                    return Ok(());
+                }
+                return self.select(index, choice as usize);
+            }
+            "enabled" | "visible" if !matches!(value, FormValue::Logical(_)) => {
+                return Err(format!("{name} requires a logical value"));
+            }
+            "value"
+                if object.0.is_some_and(|index| {
+                    self.bindings
+                        .iter()
+                        .any(|(control, _, _)| *control == index)
+                }) =>
+            {
+                return Err("cannot write a read-only ControlSource".into());
+            }
+            "caption" | "value" | "enabled" | "visible" => {}
+            _ => return Err(format!("unsupported writable form property {name}")),
+        }
+        if name == "value"
+            && self
+                .object(object)
+                .base_class
+                .eq_ignore_ascii_case("checkbox")
+            && !matches!(
+                value,
+                FormValue::Logical(_) | FormValue::Null | FormValue::Number(0.0 | 1.0 | 2.0)
+            )
+        {
+            return Err("CheckBox.Value requires a logical, null, or checkbox integer".into());
+        }
+        self.object_mut(object)
+            .properties
+            .insert(name, property_literal(value));
         Ok(())
     }
 
-    fn control_literal(&self, index: usize, property: &str) -> &str {
-        self.controls[index]
-            .properties
-            .get(property)
-            .map_or("", |raw| literal(raw))
+    fn method(&mut self, object: FormObject, name: &str) -> Result<Option<FormMethod>, String> {
+        let bytes = method_sources(self.object(object)).map(str::len).sum();
+        self.method_lookup_left = self
+            .method_lookup_left
+            .checked_sub(bytes)
+            .ok_or("form method lookup work limit exceeded")?;
+        compile_method(self.object(object), name)
     }
 
-    fn condition(
-        &self,
-        index: usize,
-        condition: &Condition,
-        locals: &HashMap<String, usize>,
+    fn native_method(
+        &mut self,
+        object: FormObject,
+        name: &str,
+        args: &[FormValue],
     ) -> Result<bool, String> {
-        Ok(match condition {
-            Condition::Eof => {
-                self.record_count.ok_or("EOF requires a bound table")?;
-                self.position.is_none()
+        match (name, args) {
+            ("ADDITEM", [FormValue::Character(value)]) => {
+                let control = self.object(object);
+                if !matches!(
+                    control.base_class.to_ascii_lowercase().as_str(),
+                    "combobox" | "listbox"
+                ) {
+                    return Err("AddItem requires a list control".into());
+                }
+                let list = self.lists.entry(control.name.clone()).or_default();
+                if list.items.len() >= MAX_LIST_ITEMS {
+                    return Err("form list item limit exceeded".into());
+                }
+                list.items.push(value.to_string());
             }
-            Condition::Bof => self.bof,
-            Condition::LocalEquals(a, b) => local(locals, a)? == local(locals, b)?,
-            Condition::ParentExists => false, // The current form is a top-level Form.
-            Condition::HasActiveForm => !self.closed,
-            Condition::HasSkipTable => !self.control_literal(index, "skiptable").trim().is_empty(),
-            Condition::EnabledOnInit => self
-                .control_literal(index, "enabledisableoninit")
-                .eq_ignore_ascii_case(".T."),
-        })
+            ("REFRESH", []) => self.refresh()?,
+            ("RELEASE", []) if object == FormObject::ROOT => self.closed = true,
+            ("SETALL", [FormValue::Character(property), FormValue::Logical(enabled)])
+                if property.eq_ignore_ascii_case("enabled") =>
+            {
+                for index in 0..self.controls.len() {
+                    let child = FormObject(Some(index));
+                    if self.parent(child) == Some(object) {
+                        self.set_property(child, "Enabled", FormValue::Logical(*enabled))?;
+                    }
+                }
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn released(&self) -> bool {
+        self.closed
     }
 }
 
-fn local(locals: &HashMap<String, usize>, name: &str) -> Result<usize, String> {
-    locals
-        .get(name)
-        .copied()
-        .ok_or_else(|| format!("undefined record variable {name}"))
+fn property_value(raw: &str) -> FormValue {
+    match raw.to_ascii_uppercase().as_str() {
+        ".T." => FormValue::Logical(true),
+        ".F." => FormValue::Logical(false),
+        ".NULL." => FormValue::Null,
+        _ => raw
+            .parse::<f64>()
+            .ok()
+            .filter(|number| number.is_finite())
+            .map_or_else(
+                || FormValue::Character(literal(raw).into()),
+                FormValue::Number,
+            ),
+    }
 }
 
-fn moves_record(program: &[Statement]) -> bool {
-    program.iter().any(|statement| match statement {
-        Statement::GoTop | Statement::GoBottom | Statement::GoRecord(_) | Statement::Skip(_) => {
-            true
-        }
-        Statement::If(_, body) => moves_record(body),
-        Statement::IfElse(_, yes, no) => moves_record(yes) || moves_record(no),
-        Statement::Case(cases, other) => {
-            moves_record(other) || cases.iter().any(|(_, body)| moves_record(body))
-        }
-        _ => false,
-    })
+fn property_literal(value: FormValue) -> String {
+    match value {
+        FormValue::Character(value) => quote(&value),
+        FormValue::Number(value) => value.to_string(),
+        FormValue::Logical(true) => ".T.".into(),
+        FormValue::Logical(false) => ".F.".into(),
+        FormValue::Null => ".NULL.".into(),
+    }
 }
 
 fn is_disabled(control: &Object) -> bool {

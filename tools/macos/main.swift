@@ -208,8 +208,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
     private func mayDiscardDesign() -> Bool {
         guard designerDirty else { return true }
         let alert = NSAlert()
-        alert.messageText = "Discard unsaved form changes?"
-        alert.informativeText = "Save the form in the Form Designer to keep your changes."
+        alert.messageText = "Discard unsaved changes?"
+        alert.informativeText = "Save your changes in the active editor to keep them."
         alert.addButton(withTitle: "Keep Editing")
         alert.addButton(withTitle: "Discard Changes")
         return alert.runModal() == .alertSecondButtonReturn

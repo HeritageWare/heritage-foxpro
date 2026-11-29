@@ -6,4 +6,4 @@ pub mod sql;
 pub mod text;
 
 pub use formats::vfp::{dbf, forms, project};
-pub use runtime::prg;
+pub use runtime::{data_session, prg};

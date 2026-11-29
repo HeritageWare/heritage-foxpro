@@ -32,6 +32,14 @@ The same scenario floats the Standard toolbar, docks it on all four edges, check
 
 The target is Visual FoxPro 9.0 SP2. This is a documentation-derived workflow test against synthetic inputs in the shared browser workspace. Original-runtime interoperability and the native macOS host require separate evidence. [Select, Move, and Resize Form Controls](https://www.vfphelp.com/vfp9/_5wn12p3y3.htm) · [Save Forms](https://www.vfphelp.com/vfp9/_5wn12p47a.htm)
 
+## Source editor
+
+The browser scenario opens a PRG from the Project Manager, verifies highlighting, IntelliSense completion and contextual Help, finds text, saves through the File menu, and executes the edited source. The HTTP integration test verifies Windows-1252, mixed line-ending and UTF-8 BOM preservation and detects a concurrent disk edit. [Editor profile](editor.md)
+
+The browser also verifies documented members of typed objects and inferred constructors, inherited members of a document class, and field completion from a synthetic DBF opened in the Command Window. The HTTP work-area test checks alias changes, selection, record pointer persistence, failure and closure, and verifies the DBF is unchanged. [Editor profile](editor.md)
+
+The completion workflow exercises project VCX class names, explicit library resolution, inherited properties and methods, and nested SCX controls. The HTTP test verifies that property values and method bodies stay out of the completion response and a missing sidecar does not prevent source editing. The synthetic class and form fixtures are independently authored for HeritageWare. [Editor profile](editor.md)
+
 ## PRG diagnostics
 
 Synthetic tests cover mapped error numbers, explicit numeric and custom `ERROR` statements, `ERROR()` outside an active handler, nested program propagation, procedural handler context and retry across external PRGs, structured exception precedence, cleanup, output retention, and local or inherited form Error dispatch through the CLI and loopback form server. The project-to-form integration test also covers startup handler transfer, precedence, retry, replacement, clearing and reopening. The browser scenario searches **Coverage → Errors** and verifies the numeric diagnostics and Help links in the Command Window. [Error contract and milestones](coverage/errors.md)
@@ -48,18 +56,18 @@ The read-only checks cover deleted-row visibility, physical positions, null flag
 
 `dbf rows --deleted on` hides deleted rows while preserving physical record numbers. The default includes all records.
 
-A PRG run with `--table` gets one preopened read-only work area. It supports `RECCOUNT()`, `FCOUNT()`, `CPDBF()`, `SET DELETED ON/OFF`, `COUNT TO`, `GO TOP`, `GO BOTTOM`, `SKIP`, `RECNO()`, `BOF()`, `EOF()`, and `DELETED()`. `SKIP` accepts numeric expressions that truncate toward zero to a signed 32-bit offset. Zero preserves the cursor and its boundary flags. The runtime bounds cumulative record scanning for `SKIP` with deleted records hidden. The navigation regressions cover both traversal boundaries, visibility, and tables with zero visible rows.
+A PRG run with `--table` gets one preopened read-only work area. It supports `RECCOUNT()`, `FCOUNT()`, `CPDBF()`, `SET DELETED ON/OFF`, `COUNT TO`, `GO TOP`, `GO BOTTOM`, `GO n`, `SKIP`, `RECNO()`, `BOF()`, `EOF()`, and `DELETED()`. `SKIP` accepts numeric expressions that truncate toward zero to a signed 32-bit offset. Zero preserves the cursor and its boundary flags. The runtime bounds cumulative record scanning for `SKIP` with deleted records hidden. The navigation regressions cover both traversal boundaries, visibility, and tables with zero visible rows.
 
-A project PRG or `run --data-dir <directory>` can open scoped, read-only tables with `USE`, allocate a separate work area with `IN 0`, select by number or alias, and close the selected table with bare `USE`. Each area maintains its record pointer. Field binding, locking and full data-session persistence remain pending.
+A project PRG or `run --data-dir <directory>` can open scoped, read-only tables with `USE`, allocate a separate work area with `IN 0`, select by number or alias, and close the selected table with bare `USE`. Each area maintains its physical record pointer. The IDE integration test opens a cursor in a startup PRG, moves it from a Click method that also updates controls, and reads the same cursor from the Command Window. It checks SQL with `SET DELETED OFF` before the Click and `ON` afterward. Private data sessions and table locking remain pending.
 
 Same-source `FUNCTION` and `PROCEDURE` calls support bounded nesting, scalar arguments and local frames. `DO ... WITH` can pass bare memory variables by reference. Explicit `PRIVATE` and `PUBLIC` declarations and external procedure lookup remain pending.
 
 `run --file-dir <directory>` explicitly enables `FOPEN`, `FCREATE`, `FREAD`, `FWRITE`, `FSEEK`, `FCLOSE`, and `FERROR` for that directory. The tests exercise exact byte transfers, scope enforcement, and handle lifecycle. The profile uses bounded regular files, CP1252 byte mapping and portable error results. Legacy file attributes, sharing and the full error-number mapping remain pending.
 
-The strict `text::CodePage` API validates CP437, CP850 and Windows-1252 conversions. Existing readers keep their current encoding profiles. `CPCONVERT()` and VFP collation remain pending.
+The strict `text::CodePage` API and scoped `CPCONVERT()` validate CP437, CP850 and Windows-1252 conversions. VFP collation remains pending.
 
 The CLI reads regular files up to 1 MiB for PRG scripts and 128 MiB for DBFs. Usage errors exit with status 2. Execution and input errors exit with status 1.
 
 ## SQL checks
 
-The SQL integration tests build independently authored DBF bytes in memory and execute the SELECT through the Rust library. The CLI supports the same planner and executor with read-only file inputs. Test ordered results in row order and unordered results as multisets, retaining duplicate rows. Compare nullability and fixed-width character bytes separately from display formatting. See the [SQL profile](sql.md).
+The SQL integration tests build independently authored DBF bytes in memory and execute the SELECT through the Rust library. The CLI supports the same planner and executor with read-only file inputs. Most cases run with the default `SET DELETED OFF`. The outer join covers both settings, and the HTML export case explicitly uses `--deleted on`. Test ordered results in row order and unordered results as multisets, retaining duplicate rows. Compare nullability and fixed-width character bytes separately from display formatting. See the [SQL profile](sql.md).

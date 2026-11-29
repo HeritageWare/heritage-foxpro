@@ -15,7 +15,15 @@ const MAX_PARAMETERS: usize = 26;
 const MAX_AREA_NUMBER: u16 = 32_767;
 
 pub(in crate::runtime::prg) fn parse(source: &str) -> Result<Program, Error> {
-    let lines = lex(source)?;
+    parse_source(source, false)
+}
+
+pub(in crate::runtime::prg) fn parse_method(source: &str) -> Result<Program, Error> {
+    parse_source(source, true)
+}
+
+fn parse_source(source: &str, form_method: bool) -> Result<Program, Error> {
+    let lines = lex(source, form_method)?;
     let routine_names = lines
         .iter()
         .filter_map(|line| match line.as_slice() {
@@ -320,7 +328,7 @@ impl Parser<'_> {
                     } else if cursor.take_word("BOTTOM") {
                         Command::GoBottom
                     } else {
-                        return Err(cursor.error("expected GO TOP or GO BOTTOM"));
+                        Command::GoRecord(cursor.expression(0)?)
                     }
                 }
                 Some("SKIP") if !cursor.starts_assignment() => {
@@ -335,22 +343,14 @@ impl Parser<'_> {
                 Some("USE") if !cursor.starts_assignment() => cursor.use_command()?,
                 Some("SELECT") if !cursor.starts_assignment() => {
                     cursor.next += 1;
-                    Command::SelectArea(cursor.area()?)
-                }
-                Some("THIS" | "THISFORM")
-                    if matches!(
-                        cursor.tokens.get(1).map(|token| &token.value),
-                        Some(Token::Dot)
-                    ) =>
-                {
-                    let form = cursor.take_word("THISFORM");
-                    cursor.next += usize::from(!form) + 1;
-                    if !cursor.take_word("CAPTION") || !cursor.take_symbol(Op::Equal) {
-                        return Err(
-                            cursor.error("expected THIS.Caption or THISFORM.Caption assignment")
-                        );
+                    if matches!(cursor.peek(), Some(Token::LeftParen)) {
+                        Command::SelectAlias(cursor.expression(0)?)
+                    } else {
+                        Command::SelectArea(cursor.area()?)
                     }
-                    Command::SetCaption(form, cursor.expression(0)?)
+                }
+                Some("THIS" | "THISFORM" | "THISFORMSET" | "_VFP") if cursor.starts_member() => {
+                    cursor.member_statement()?
                 }
                 _ => match cursor.peek() {
                     Some(Token::Print(newline)) => {
@@ -638,7 +638,7 @@ impl<'a> Cursor<'a> {
             let parenthesized = matches!(self.peek(), Some(Token::LeftParen));
             let expression = self.expression(0)?;
             arguments.push(match expression.kind {
-                ExprKind::Variable(name) if !parenthesized => {
+                ExprKind::Variable(name) | ExprKind::MemoryVariable(name) if !parenthesized => {
                     Argument::Reference(name, expression.line)
                 }
                 _ => Argument::Value(expression),
@@ -668,6 +668,7 @@ impl<'a> Cursor<'a> {
             }
             _ if self.word() == Some("DO") => self.do_command()?,
             _ if self.take_word("RETRY") => Command::Retry,
+            _ if self.starts_member() => self.member_statement()?,
             _ if self.starts_assignment() => {
                 let name = self.variable(true)?;
                 self.take_symbol(Op::Equal);
@@ -774,6 +775,54 @@ impl<'a> Cursor<'a> {
         Ok(Command::Use { path, area, alias })
     }
 
+    fn starts_member(&self) -> bool {
+        matches!(
+            self.tokens.get(self.next + 1).map(|token| &token.value),
+            Some(Token::Dot)
+        )
+    }
+
+    fn member_statement(&mut self) -> Result<Command, Error> {
+        let line = self.line();
+        let root = self.variable(false)?;
+        let target = self.members(Expr {
+            line,
+            kind: ExprKind::Variable(root),
+        })?;
+        match target.kind {
+            ExprKind::Property(object, name) if self.take_symbol(Op::Equal) => {
+                Ok(Command::SetProperty(*object, name, self.expression(0)?))
+            }
+            ExprKind::Property(object, name) => Ok(Command::CallMember(*object, name, Vec::new())),
+            ExprKind::MemberCall(object, name, args) => {
+                Ok(Command::CallMember(*object, name, args))
+            }
+            _ => Err(self.error("expected an object property or method")),
+        }
+    }
+
+    fn members(&mut self, mut left: Expr) -> Result<Expr, Error> {
+        while matches!(self.peek(), Some(Token::Dot)) {
+            self.next += 1;
+            let name = self.variable(false)?;
+            let line = left.line;
+            let kind = if matches!(self.peek(), Some(Token::LeftParen)) {
+                self.next += 1;
+                let args = if matches!(self.peek(), Some(Token::RightParen)) {
+                    Vec::new()
+                } else {
+                    self.expressions()?
+                };
+                self.close_paren()?;
+                ExprKind::MemberCall(Box::new(left), name, args)
+            } else {
+                ExprKind::Property(Box::new(left), name)
+            };
+            left = Expr { line, kind };
+        }
+        Ok(left)
+    }
+
     fn expressions(&mut self) -> Result<Vec<Expr>, Error> {
         let mut items = vec![self.expression(0)?];
         while self.comma() {
@@ -843,21 +892,15 @@ impl<'a> Cursor<'a> {
                     } else {
                         return Err(Error::new(line, format!("unsupported function {name}")));
                     }
+                } else if qualified {
+                    ExprKind::MemoryVariable(name)
                 } else {
                     ExprKind::Variable(name)
                 }
             }
             _ => return Err(self.error("expected expression")),
         };
-        let mut left = Expr { line, kind };
-        while matches!(self.peek(), Some(Token::Dot)) {
-            self.next += 1;
-            let property = self.variable(false)?;
-            left = Expr {
-                line,
-                kind: ExprKind::Property(Box::new(left), property),
-            };
-        }
+        let mut left = self.members(Expr { line, kind })?;
         while let Some(op) = self.binary_op() {
             let precedence = op.precedence().expect("binary operator has precedence");
             if precedence < minimum {
