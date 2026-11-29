@@ -259,6 +259,8 @@ impl Objects {
                 ),
                 ("CAPTION".into(), Value::Character("Heritage FoxPro".into())),
                 ("STATUSBAR".into(), Value::Logical(true)),
+                ("AUTOYIELD".into(), Value::Logical(true)),
+                ("STARTMODE".into(), Value::Number(0.0)),
                 (
                     "DEFAULTFILEPATH".into(),
                     Value::Character(workspace.to_string_lossy().into_owned().into()),
@@ -396,7 +398,7 @@ impl Runtime<'_, '_, '_> {
         Ok(Some(match name {
             "_TALLY" | "_MLINE" => Value::Number(0.0),
             "_PAGENO" => Value::Number(1.0),
-            "_SCREEN" | "_VFP" => {
+            "_SCREEN" | "_VFP" | "APPLICATION" => {
                 let workspace = self
                     .workspace_root()
                     .unwrap_or_else(|| std::path::Path::new("."))
@@ -731,7 +733,15 @@ impl Runtime<'_, '_, '_> {
                 .class_libraries
                 .iter()
                 .rev()
-                .find_map(|(_, source)| self.objects.find(source, name, false))
+                .map(|(_, source)| source)
+                .chain(
+                    self.standard
+                        .procedures
+                        .iter()
+                        .rev()
+                        .map(|(_, frame)| &frame.name),
+                )
+                .find_map(|source| self.objects.find(source, name, false))
         });
         if let Some(definition) = definition {
             return self.resolve_definition(definition, depth, line).map(Some);

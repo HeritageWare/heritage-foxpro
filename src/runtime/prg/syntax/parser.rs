@@ -168,6 +168,81 @@ fn identifier(value: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+pub(in crate::runtime::prg) fn parse_sql_command(
+    source: &str,
+) -> Result<(crate::sql::Select, Option<Expr>), String> {
+    use crate::sql::{Destination, Select};
+
+    match Select::parse(source) {
+        Ok(query) => {
+            let target = match &query.options().destination {
+                Some(Destination::Array(name)) if name.contains('.') => {
+                    Some(parse_expression(name, &HashSet::new()).map_err(|err| err.to_string())?)
+                }
+                _ => None,
+            };
+            Ok((query, target))
+        }
+        Err(original) => {
+            let operand = sql_array_operand(source).ok_or_else(|| original.to_string())?;
+            let mut end = sql_word_len(operand);
+            while let Some(tail) = operand[end..].trim_ascii_start().strip_prefix('.') {
+                let tail = tail.trim_ascii_start();
+                let width = sql_word_len(tail);
+                if width == 0 {
+                    return Err(original.to_string());
+                }
+                end = operand.len() - tail.len() + width;
+            }
+            let target = parse_expression(&operand[..end], &HashSet::new())
+                .ok()
+                .filter(|expr| matches!(expr.kind, ExprKind::Property(..)))
+                .ok_or_else(|| original.to_string())?;
+            // The SQL engine sees an ordinary destination. PRG resolves the live receiver.
+            let prefix = &source[..source.len() - operand.len()];
+            let rewritten = format!("{prefix}__prg_array{}", &operand[end..]);
+            let query = Select::parse(&rewritten).map_err(|err| err.to_string())?;
+            Ok((query, Some(target)))
+        }
+    }
+}
+
+fn sql_array_operand(mut rest: &str) -> Option<&str> {
+    let mut depth = 0usize;
+    while let Some(first) = rest.chars().next() {
+        if let Some(width) = super::super::preprocessor::quoted(rest) {
+            rest = &rest[width..];
+            continue;
+        }
+        let width = sql_word_len(rest);
+        if width > 0 {
+            let (word, tail) = rest.split_at(width);
+            if depth == 0 && word.eq_ignore_ascii_case("INTO") {
+                let (kind, operand) = command_head(tail);
+                if kind.eq_ignore_ascii_case("ARRAY") {
+                    return Some(operand.trim_ascii_end());
+                }
+            }
+            rest = tail;
+            continue;
+        }
+        match first {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        rest = &rest[first.len_utf8()..];
+    }
+    None
+}
+
+fn sql_word_len(source: &str) -> usize {
+    source
+        .bytes()
+        .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+        .count()
+}
+
 fn declared_name(tail: &str) -> Result<String, String> {
     let (name, rest) = dll_function(tail).ok_or("expected DECLARE [type] function IN library")?;
     let (library, rest) = super::super::preprocessor::quoted(rest).map_or_else(
@@ -262,9 +337,20 @@ pub(in crate::runtime::prg) fn parse_standard_command(
                     .rsplit_once(char::is_whitespace)
                     .filter(|(_, flag)| flag.eq_ignore_ascii_case("ADDITIVE"));
                 let path = additive.map_or(operand, |(path, _)| path.trim_end());
+                let path = if path.starts_with('(') {
+                    parse_expression(path, &HashSet::from([String::new()]))
+                        .map_err(|error| error.message().to_owned())?
+                } else {
+                    Expr {
+                        line: 1,
+                        kind: ExprKind::Literal(super::Value::Character(
+                            path.trim_matches(['"', '\'', '[', ']']).into(),
+                        )),
+                    }
+                };
                 StandardCommand::SetLibrary {
                     class: setting == "CLASSLIB",
-                    path: path.trim_matches(['"', '\'', '[', ']']).to_owned(),
+                    path,
                     additive: additive.is_some(),
                 }
             } else if matches!(setting.as_str(), "MESSAGE" | "LIBRARY" | "FILTER") {
@@ -422,7 +508,7 @@ pub(in crate::runtime::prg) fn parse_standard_command(
             let [tokens] = lines.as_slice() else {
                 return Err("expected one session command".into());
             };
-            let routines = HashSet::new();
+            let routines = HashSet::from([String::new()]);
             let mut cursor = Cursor::new(tokens, &routines);
             let command = cursor
                 .session_command()
@@ -631,6 +717,7 @@ impl Parser<'_> {
             if cursor.word() == Some("ENDDEFINE") && !cursor.starts_assignment() {
                 break;
             }
+            let visibility = cursor.class_visibility();
             if matches!(cursor.word(), Some("PROCEDURE" | "FUNCTION"))
                 && !cursor.starts_assignment()
             {
@@ -643,6 +730,7 @@ impl Parser<'_> {
                 }
                 continue;
             }
+            let member_start = cursor.next;
             if cursor.take_word("ADD") && !matches!(cursor.peek(), Some(Token::Symbol(Op::Equal))) {
                 if !cursor.take_word("OBJECT") {
                     return Err(cursor.error("expected ADD OBJECT"));
@@ -668,8 +756,16 @@ impl Parser<'_> {
                     definition: None,
                 });
             } else {
-                cursor.next = 0;
-                properties.push(cursor.property()?);
+                cursor.next = member_start;
+                if visibility
+                    && tokens
+                        .get(member_start + 1)
+                        .is_none_or(|token| matches!(token.value, Token::Comma))
+                {
+                    cursor.names(false)?;
+                } else {
+                    properties.push(cursor.property()?);
+                }
             }
             cursor.finish()?;
             self.next += 1;
@@ -691,6 +787,9 @@ impl Parser<'_> {
     fn routine(&mut self, class_method: bool) -> Result<(String, Routine, usize), Error> {
         let mut cursor = Cursor::new(&self.lines[self.next], self.routine_names);
         let line = cursor.line();
+        if class_method {
+            cursor.class_visibility();
+        }
         let terminator = if cursor.take_word("PROCEDURE") {
             "ENDPROC"
         } else if cursor.take_word("FUNCTION") {
@@ -1267,6 +1366,15 @@ impl<'a> Cursor<'a> {
         )
     }
 
+    fn class_visibility(&mut self) -> bool {
+        if matches!(self.word(), Some("PROTECTED" | "HIDDEN")) && !self.starts_assignment() {
+            self.next += 1;
+            true
+        } else {
+            false
+        }
+    }
+
     fn starts_call_statement(&self, allow_external: bool) -> bool {
         let Some(name) = self.word() else {
             return false;
@@ -1454,20 +1562,37 @@ impl<'a> Cursor<'a> {
             }
             "RELEASE" => {
                 let target = self.word().unwrap_or_default();
-                if matches!(
-                    target,
-                    "CLASSLIB" | "PROCEDURE" | "WINDOWS" | "THISFORM" | "THISFORMSET"
-                ) && !matches!(
-                    self.tokens.get(self.next + 1).map(|token| &token.value),
-                    Some(Token::Comma)
-                ) {
+                let operand = self.tokens.get(self.next + 1).map(|token| &token.value);
+                if let Some(class) = super::release_library_class(target)
+                    && operand.is_some_and(|token| !matches!(token, Token::Comma))
+                {
+                    self.next += 1;
+                    let mut paths = Vec::new();
+                    loop {
+                        paths.push(if matches!(self.peek(), Some(Token::LeftParen)) {
+                            self.open_paren()?;
+                            let path = self.expression(0)?;
+                            self.close_paren()?;
+                            path
+                        } else {
+                            Expr {
+                                line: self.line(),
+                                kind: ExprKind::Literal(Value::Character(self.filename()?.into())),
+                            }
+                        });
+                        if !self.comma() {
+                            break;
+                        }
+                    }
+                    StandardCommand::ReleaseLibraries { class, paths }
+                } else if matches!(target, "WINDOWS" | "THISFORM" | "THISFORMSET")
+                    && !matches!(operand, Some(Token::Comma))
+                {
                     let target = self.variable(false)?;
-                    let name = if self.peek().is_some() {
-                        self.filename()?
-                    } else {
-                        String::new()
-                    };
-                    StandardCommand::Session(SessionCommand::Release(target, name))
+                    if self.peek().is_some() {
+                        self.filename()?;
+                    }
+                    StandardCommand::Session(SessionCommand::Release(target))
                 } else {
                     StandardCommand::ReleaseVariables(NameSelection::Names(self.names(true)?))
                 }
@@ -1724,8 +1849,7 @@ impl<'a> Cursor<'a> {
                     Command::Dynamic(source.clone())
                 }
                 Some(Token::Sql(source)) => {
-                    let query = crate::sql::Select::parse(source)
-                        .map_err(|err| self.error(err.to_string()))?;
+                    let (query, _) = parse_sql_command(source).map_err(|err| self.error(err))?;
                     if !matches!(
                         query.options().destination,
                         Some(

@@ -3,6 +3,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use super::form_method::FormReference;
+use super::objects::ObjectId;
 use super::stdlib::arrays::{self, ArrayError, ArrayValue, VfpArray};
 use super::stdlib::commands::{DateFormat, Hours, SetEnvironment, TextDelimiters, TextMergeEngine};
 use super::stdlib::filesys::{self, CastType, FileSearch, Value as FileValue};
@@ -14,6 +16,13 @@ use super::{Error, Runtime, decode_windows_1252, encode_windows_1252};
 pub(super) const MAX_LIVE_CELLS: usize = 1_000_000;
 
 type Library = (usize, usize);
+
+#[derive(PartialEq)]
+pub(super) enum ArrayOperand<'a> {
+    Memory(&'a str),
+    Object(ObjectId, &'a str),
+    Form(FormReference, &'a str),
+}
 
 fn math_arity(name: &str) -> Option<Library> {
     Some(match name {
@@ -44,7 +53,7 @@ fn array_arity(name: &str) -> Option<Library> {
         "ASORT" => (1, 5),
         "ACOPY" | "AMEMBERS" => (2, 5),
         "ALINES" => (2, 26),
-        "ADIR" => (1, 4),
+        "ADIR" | "AFONT" => (1, 4),
         _ => return None,
     })
 }
@@ -336,11 +345,31 @@ impl Runtime<'_, '_, '_> {
         if math_arity(name).is_some() {
             let fail =
                 |error: math_date::MathDateError| Error::new(line, format!("{name}: {error}"));
-            let args = values
+            let mut args = values
                 .into_iter()
                 .map(MathDateValue::try_from)
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(fail)?;
+            if name == "DTOC" {
+                let blank = MathDateValue::Date(VfpDate::BLANK);
+                match &args[0] {
+                    MathDateValue::Logical(false) => args[0] = blank,
+                    MathDateValue::Character(text) => match text.trim_ascii() {
+                        "" | "{}" => args[0] = blank,
+                        text if let Some(date) = text
+                            .strip_prefix("{^")
+                            .and_then(|text| text.strip_suffix('}')) =>
+                        {
+                            let date = super::date_literal(date)
+                                .and_then(VfpDate::from_prg_bytes)
+                                .ok_or_else(|| fail(math_date::MathDateError::ArgumentValue))?;
+                            args[0] = MathDateValue::Date(date);
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
             self.update_calendar();
             return math_date::eval_math_date_function(name, &args, &mut self.standard.calendar)
                 .and_then(Value::try_from)
@@ -794,7 +823,16 @@ impl Runtime<'_, '_, '_> {
                 None => character("."),
             },
             16 if len <= 2 => self.program_info(true, args.optional(1)?),
-            1271 if len == 2 => Value::Logical(false),
+            1271 if len == 2 => match (&args.values[1], &self.form_method) {
+                (Value::FormObject(_, identity), Some(form))
+                    if Arc::ptr_eq(identity, form.host.identity()) =>
+                {
+                    form.host
+                        .source_path()
+                        .map_or(Value::Logical(false), character)
+                }
+                _ => Value::Logical(false),
+            },
             1272 if len == 2 => character(""),
             2004 if len == 1 => self.home(1),
             15 if len == 3 => character(decode_windows_1252(&filesys::sys_15(
@@ -819,6 +857,7 @@ impl Runtime<'_, '_, '_> {
                         .map_err(io)?,
                 )
             }
+            2002 if len <= 2 => character(""),
             2003 if len == 1 => {
                 if self.workspace_root().is_some() {
                     path_value(filesys::sys_2003(&self.file_workspace(args.line)?).map_err(io)?)
@@ -891,6 +930,74 @@ impl Runtime<'_, '_, '_> {
             return Err(Error::new(line, format!("{name} is not an array")));
         };
         apply(Arc::make_mut(array)).map_err(|error| array_error(line, error))
+    }
+
+    pub(super) fn array_operand<'a>(
+        &mut self,
+        expr: &'a Expr,
+        line: usize,
+    ) -> Result<ArrayOperand<'a>, Error> {
+        match &expr.kind {
+            ExprKind::Variable(name) | ExprKind::MemoryVariable(name) => Ok(ArrayOperand::Memory(
+                expr.explicit_reference().unwrap_or(name),
+            )),
+            ExprKind::Property(receiver, name) => match self.eval(receiver)? {
+                Value::Object(id) => Ok(ArrayOperand::Object(id, name)),
+                Value::FormObject(object, identity) => {
+                    self.check_receiver(object, &identity, line)?;
+                    Ok(ArrayOperand::Form(FormReference(object, identity), name))
+                }
+                _ => Err(array_error(line, ArrayError::InvalidArgument)),
+            },
+            _ => Err(array_error(line, ArrayError::InvalidArgument)),
+        }
+    }
+
+    fn read_array_operand(
+        &mut self,
+        operand: &ArrayOperand<'_>,
+        line: usize,
+    ) -> Result<Arc<VfpArray>, Error> {
+        match operand {
+            ArrayOperand::Memory(name) => self.array(name, line),
+            ArrayOperand::Form(reference, name) => self.form_array_operand(reference, name, line),
+            ArrayOperand::Object(id, name) => match self.objects.get(*id, name, line)? {
+                Value::Array(array) => Ok(array),
+                _ => Err(array_error(line, ArrayError::InvalidArgument)),
+            },
+        }
+    }
+
+    fn mutate_array_operand<T>(
+        &mut self,
+        operand: &ArrayOperand<'_>,
+        line: usize,
+        apply: impl FnOnce(&mut VfpArray) -> Result<T, ArrayError>,
+    ) -> Result<T, Error> {
+        let array = match operand {
+            ArrayOperand::Memory(name) => return self.with_array_mut(name, line, apply),
+            ArrayOperand::Form(reference, name) => self.form_array_mut(reference, name, line)?,
+            ArrayOperand::Object(id, name) => self.objects.object_array_mut(*id, name, line)?,
+        };
+        apply(Arc::make_mut(array)).map_err(|error| array_error(line, error))
+    }
+
+    pub(super) fn store_array_operand(
+        &mut self,
+        operand: ArrayOperand<'_>,
+        values: Arc<VfpArray>,
+        line: usize,
+    ) -> Result<(), Error> {
+        match operand {
+            ArrayOperand::Memory(name) => self.store(name, Value::Array(values)),
+            ArrayOperand::Form(reference, name) => {
+                self.store_form_array(reference, name, values, false, line)?;
+            }
+            ArrayOperand::Object(id, name) => {
+                self.objects.set(id, name, Value::Array(values), line)?
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn indices(
@@ -1043,22 +1150,10 @@ impl Runtime<'_, '_, '_> {
         if name == "ALEN"
             && !matches!(
                 expressions[0].kind,
-                ExprKind::Variable(_) | ExprKind::MemoryVariable(_)
+                ExprKind::Variable(_) | ExprKind::MemoryVariable(_) | ExprKind::Property(..)
             )
         {
-            let operand = if let ExprKind::Property(receiver, name) = &expressions[0].kind {
-                match self.eval(receiver)? {
-                    Value::FormObject(object, identity) => {
-                        let object = self.check_receiver(object, &identity, line)?;
-                        self.form_array_operand(object, name, line)?
-                    }
-                    Value::Object(id) => self.objects.get(id, name, line)?,
-                    _ => return Err(array_error(line, ArrayError::InvalidArgument)),
-                }
-            } else {
-                self.eval(&expressions[0])?
-            };
-            let Value::Array(array) = operand else {
+            let Value::Array(array) = self.eval(&expressions[0])? else {
                 return Err(array_error(line, ArrayError::InvalidArgument));
             };
             let values = self.evaluate_arguments(&expressions[1..])?;
@@ -1070,9 +1165,9 @@ impl Runtime<'_, '_, '_> {
                 .map_err(|error| array_error(line, error))?;
             return Ok(Value::Number(len as f64));
         }
-        let array_name = array_operand(&expressions[0], line)?;
+        let operand = self.array_operand(&expressions[0], line)?;
         if name == "ACOPY" {
-            let destination = array_operand(&expressions[1], line)?;
+            let destination = self.array_operand(&expressions[1], line)?;
             let values = self.evaluate_arguments(&expressions[2..])?;
             let args = Args {
                 values: &values,
@@ -1081,16 +1176,22 @@ impl Runtime<'_, '_, '_> {
             let first = args.optional(0)?;
             let count = args.optional(1)?;
             let to = args.optional(2)?;
-            let result = if array_name == destination {
-                self.with_array_mut(array_name, line, |array| {
+            let result = if operand == destination {
+                self.mutate_array_operand(&operand, line, |array| {
                     arrays::acopy_within(array, first, count, to)
                 })?
             } else {
-                let array = self.array(array_name, line)?;
-                let mut output = self.array(destination, line).ok().map(Arc::unwrap_or_clone);
+                let array = self.read_array_operand(&operand, line)?;
+                let existing = match &destination {
+                    ArrayOperand::Form(reference, name) => {
+                        self.form_array(reference, name).cloned()
+                    }
+                    _ => self.read_array_operand(&destination, line).ok(),
+                };
+                let mut output = existing.map(Arc::unwrap_or_clone);
                 let result = arrays::acopy(&array, &mut output, first, count, to);
                 if let Some(output) = output {
-                    self.store(destination, Value::Array(output.into()));
+                    self.store_array_operand(destination, output.into(), line)?;
                 }
                 result.map_err(|err| array_error(line, err))?
             };
@@ -1119,6 +1220,7 @@ impl Runtime<'_, '_, '_> {
                 arrays::alines(text, flags, &delimiters).map_err(error)?
             }
             "AFIELDS" => self.field_metadata(&args)?,
+            "AFONT" => font_metadata(&args)?,
             "AUSED" => {
                 let data = self.data.lock();
                 let mut areas = data
@@ -1150,25 +1252,29 @@ impl Runtime<'_, '_, '_> {
                 })
             }))
             .map_err(error)?,
-            _ => return self.array_operation(name, array_name, args),
+            _ => return self.array_operation(name, &operand, args),
         };
         let rows = if let Some(array) = metadata {
             let rows = arrays::alen(&array, Some(1)).map_err(error)?;
             if arrays::alen(&array, None).map_err(error)? > MAX_LIVE_CELLS {
                 return Err(array_error(line, ArrayError::OutOfMemory));
             }
-            self.store(array_name, Value::Array(array.into()));
+            self.store_array_operand(operand, array.into(), line)?;
             rows
         } else {
             0
         };
-        Ok(Value::Number(rows as f64))
+        Ok(if name == "AFONT" {
+            Value::Logical(rows > 0)
+        } else {
+            Value::Number(rows as f64)
+        })
     }
 
     fn array_operation(
         &mut self,
         name: &str,
-        array_name: &str,
+        operand: &ArrayOperand<'_>,
         args: Args<'_>,
     ) -> Result<Value, Error> {
         let line = args.line;
@@ -1182,7 +1288,7 @@ impl Runtime<'_, '_, '_> {
                     args.optional(3)?,
                 );
                 return self
-                    .with_array_mut(array_name, line, |array| {
+                    .mutate_array_operand(operand, line, |array| {
                         arrays::asort(array, start, count, order, flags)
                     })
                     .map(|result| Value::Number(f64::from(result)));
@@ -1195,11 +1301,11 @@ impl Runtime<'_, '_, '_> {
                 };
                 let (index, axis) = (args.integer(0)?, args.optional(1)?);
                 return self
-                    .with_array_mut(array_name, line, |array| operation(array, index, axis))
+                    .mutate_array_operand(operand, line, |array| operation(array, index, axis))
                     .map(|result| Value::Number(f64::from(result)));
             }
             _ => {
-                let array = self.array(array_name, line)?;
+                let array = self.read_array_operand(operand, line)?;
                 match name {
                     "ALEN" => arrays::alen(&array, args.optional(0)?),
                     "AELEMENT" => arrays::aelement(&array, args.integer(0)?, args.optional(1)?),
@@ -1318,10 +1424,7 @@ impl Runtime<'_, '_, '_> {
         arrays::adir(&entries).map_err(|error| array_error(args.line, error))
     }
 
-    fn member_metadata(&self, args: &Args<'_>) -> Result<Option<VfpArray>, Error> {
-        let Value::Object(id) = args.values[0] else {
-            return Err(args.invalid());
-        };
+    fn member_metadata(&mut self, args: &Args<'_>) -> Result<Option<VfpArray>, Error> {
         let contents = match args.optional::<u8>(1)?.unwrap_or(0) {
             0 => arrays::MemberContents::Properties,
             1 => arrays::MemberContents::Typed,
@@ -1329,7 +1432,13 @@ impl Runtime<'_, '_, '_> {
             3 => arrays::MemberContents::Signatures,
             _ => return Err(args.invalid()),
         };
-        let members = self.objects.members(id, args.line)?;
+        let members = match &args.values[0] {
+            Value::Object(id) => self.objects.members(*id, args.line)?,
+            Value::FormObject(object, identity) => {
+                self.form_member_metadata(&FormReference(*object, Arc::clone(identity)), args.line)?
+            }
+            _ => return Err(args.invalid()),
+        };
         let metadata = members
             .iter()
             .map(|(name, kind)| arrays::MemberDescriptor {
@@ -1341,15 +1450,6 @@ impl Runtime<'_, '_, '_> {
             })
             .collect::<Vec<_>>();
         arrays::amembers(&metadata, contents).map_err(|error| array_error(args.line, error))
-    }
-}
-
-fn array_operand(expr: &Expr, line: usize) -> Result<&str, Error> {
-    match &expr.kind {
-        ExprKind::Variable(name) | ExprKind::MemoryVariable(name) => {
-            Ok(expr.explicit_reference().unwrap_or(name))
-        }
-        _ => Err(array_error(line, ArrayError::InvalidArgument)),
     }
 }
 
@@ -1378,6 +1478,41 @@ pub(super) fn array_cell(
     }
     .map_err(|error| array_error(line, error))?;
     Ok(from_array_value(value))
+}
+
+fn font_metadata(args: &Args<'_>) -> Result<Option<VfpArray>, Error> {
+    const FONT_NAMES: [&str; 5] = [
+        "Arial",
+        "Courier New",
+        "MS Sans Serif",
+        "Tahoma",
+        "Times New Roman",
+    ];
+    const FONT_SIZES: [f64; 9] = [8.0, 9.0, 10.0, 11.0, 12.0, 14.0, 16.0, 18.0, 24.0];
+
+    let values = if args.values.is_empty() {
+        FONT_NAMES
+            .into_iter()
+            .map(ArrayValue::from)
+            .collect::<Vec<_>>()
+    } else {
+        if args.values[1..]
+            .iter()
+            .any(|value| !matches!(value, Value::Number(_)))
+        {
+            return Err(args.invalid());
+        }
+        if args.text(0)?.is_empty() {
+            return Ok(None);
+        }
+        FONT_SIZES.into_iter().map(ArrayValue::Number).collect()
+    };
+    let fail = |error| array_error(args.line, error);
+    let mut array = VfpArray::new(values.len(), 0).map_err(fail)?;
+    for (index, value) in values.into_iter().enumerate() {
+        array.set_1d(index + 1, value).map_err(fail)?;
+    }
+    Ok(Some(array))
 }
 
 pub(super) fn set_array_cell(

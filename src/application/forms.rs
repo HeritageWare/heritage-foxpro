@@ -5,6 +5,7 @@ use std::error::Error;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use heritage_foxpro::{
     dbf,
@@ -39,6 +40,7 @@ pub(crate) struct TableBinding {
 pub(crate) struct LoadedForm {
     pub form: Object,
     pub formset: Option<Object>,
+    pub source_path: Option<String>,
     pub controls: Vec<Object>,
     pub bindings: Vec<LoadedBinding>,
     pub initial_alias: Option<String>,
@@ -50,7 +52,7 @@ pub(crate) struct LoadedBinding {
     pub alias: String,
     pub path: Option<String>,
     pub(crate) bytes: Vec<u8>,
-    pub memo: Vec<u8>,
+    pub memo: Option<Arc<[u8]>>,
 }
 
 impl LoadedBinding {
@@ -107,7 +109,7 @@ pub(crate) fn load(input: FormSource, live: bool) -> Result<LoadedForm, Box<dyn 
         .find_map(|environment| stored_text(environment, "initialselectedalias"))
         .or_else(|| stored_text(&form, "dataenvironment.initialselectedalias"))
         .map(str::to_owned);
-    let bindings = load_bindings(bindings, input.binding, root, workspace)?;
+    let bindings = load_bindings(bindings, input.binding, root)?;
 
     let form_path = object_path(&form);
     let form_paths: HashMap<_, _> = formset
@@ -160,7 +162,7 @@ pub(crate) fn load(input: FormSource, live: bool) -> Result<LoadedForm, Box<dyn 
     tree.add_class_children(&form_path, layers);
     tree.collect(&form_path, &form.name, None, 0)?;
     if live && let Some(set) = &formset {
-        tree.collect(&set.name, &form.name, None, 0)?;
+        tree.collect(&set.name, &set.name, None, 0)?;
     }
     if let Some(root) = workspace {
         load_pictures(root, &form_file, &mut tree.controls);
@@ -168,6 +170,7 @@ pub(crate) fn load(input: FormSource, live: bool) -> Result<LoadedForm, Box<dyn 
     Ok(LoadedForm {
         form,
         formset,
+        source_path: Some(input.path.to_string_lossy().into_owned()),
         controls: tree.controls,
         bindings,
         initial_alias,
@@ -238,7 +241,6 @@ fn load_bindings(
     mut bindings: Vec<TableBinding>,
     explicit: Option<TableBinding>,
     root: Option<&Path>,
-    workspace: Option<&Path>,
 ) -> Result<Vec<LoadedBinding>, Box<dyn Error>> {
     let mut budget = 2 * MAX_FORM_BYTES;
     if let Some(explicit) = explicit {
@@ -251,20 +253,20 @@ fn load_bindings(
             let path = scoped_path(&binding.path, root)?;
             let bytes = read_input(&path, MAX_FORM_BYTES.min(budget))?;
             budget -= bytes.len();
-            let memo_path = workspace
-                .and_then(|root| scoped_sidecar(root, &path, "fpt"))
-                .or_else(|| {
-                    if root.is_some() {
-                        return None;
-                    }
-                    let path = path.canonicalize().ok()?;
-                    scoped_sidecar(path.parent()?, &path, "fpt")
-                });
+            let sidecar = |root: &Path, path: &Path| {
+                scoped_sidecar(root, path, "fpt").or_else(|| scoped_sidecar(root, path, "dbt"))
+            };
+            let memo_path = if let Some(root) = root {
+                sidecar(root, &path)
+            } else {
+                let path = path.canonicalize()?;
+                path.parent().and_then(|root| sidecar(root, &path))
+            };
             let memo = memo_path
                 .map(|path| read_input(&path, MAX_FORM_BYTES.min(budget)))
                 .transpose()?
-                .unwrap_or_default();
-            budget -= memo.len();
+                .map(Arc::<[u8]>::from);
+            budget -= memo.as_ref().map_or(0, |memo| memo.len());
             Ok(LoadedBinding {
                 alias: binding.alias,
                 path: root
@@ -331,6 +333,10 @@ pub(crate) struct DynamicClasses {
 }
 
 impl DynamicClasses {
+    pub(crate) fn form_workspace(&self) -> Option<(&Path, &Path)> {
+        Some((self.root.as_deref()?, self.form_file.parent()?))
+    }
+
     pub(crate) fn instantiate(
         &mut self,
         parent: &Object,
@@ -383,6 +389,7 @@ impl DynamicClasses {
             base_class: base_class.into(),
             name: name.into(),
             parent: parent.name.clone(),
+            include_file: String::new(),
             properties: Default::default(),
             methods: String::new(),
             inherited_methods: Vec::new(),
@@ -592,6 +599,7 @@ impl<'a> ControlTree<'a> {
                     base_class: class.into(),
                     name,
                     parent: path.into(),
+                    include_file: String::new(),
                     properties,
                     methods: String::new(),
                     inherited_methods: Vec::new(),
@@ -624,15 +632,22 @@ impl<'a> ControlTree<'a> {
                     .iter_mut()
                     .find(|(child, _)| child.name.eq_ignore_ascii_case(&object.name))
                 {
-                    child.inherit_properties(object);
-                    if !object.methods.is_empty() {
-                        child.inherited_methods.push(object.methods.clone());
-                    }
+                    inherit_object(child, object);
                 } else {
                     children.push((object.clone(), library));
                 }
             }
         }
+    }
+}
+
+fn inherit_object(object: &mut Object, definition: &Object) {
+    object.inherit_properties(definition);
+    if object.include_file.is_empty() {
+        object.include_file.clone_from(&definition.include_file);
+    }
+    if !definition.methods.is_empty() {
+        object.inherited_methods.push(definition.methods.clone());
     }
 }
 
@@ -808,10 +823,7 @@ impl Libraries<'_> {
             }
         }
         for (_, definition) in &layers {
-            if !definition.methods.is_empty() {
-                object.inherited_methods.push(definition.methods.clone());
-            }
-            object.inherit_properties(definition);
+            inherit_object(object, definition);
         }
         if let Some((_, definition)) = layers.first() {
             object
@@ -1300,6 +1312,7 @@ fn resolve_data_file<'a>(
 mod tests {
     use super::*;
     use crate::application::designer::Designer;
+    use crate::application::program::FormExecution;
     use crate::form_engine::runtime::Session;
     use heritage_foxpro::prg::{FormHost, FormObject, FormValue};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1345,6 +1358,7 @@ mod tests {
                 ("METHODS", b'M', 4, 0),
                 ("RESERVED3", b'M', 4, 0),
                 ("RESERVED1", b'M', 4, 0),
+                ("RESERVED8", b'M', 4, 0),
             ];
             let (bytes, memo) = dbf::create(&fields).unwrap();
             let mut editor = dbf::Editor::new(bytes).unwrap();
@@ -1370,6 +1384,76 @@ mod tests {
             fs::write(path.with_extension(extension), memo).unwrap();
             path
         }
+    }
+
+    #[test]
+    fn uses_form_and_class_headers_in_stored_methods() {
+        let workspace = Workspace::new();
+        workspace.file(
+            "include/parent.h",
+            b"#IFDEF FORM_CAPTION\n#DEFINE INCLUDE_STATE 'Repeated'\n#ELSE\n#DEFINE INCLUDE_STATE 'First'\n#ENDIF\n#DEFINE FORM_CAPTION 'Inherited'\n",
+        );
+        workspace.file("screens/control.h", b"#DEFINE CONTROL_CAPTION 'Control'\n");
+        workspace.objects(
+            "screens/formbase.vcx",
+            &[[
+                "form",
+                "",
+                "form",
+                "FormBase",
+                "",
+                "",
+                "",
+                "",
+                "Class",
+                " ..\\include\\parent.h ",
+            ]],
+        );
+        let path = workspace.objects(
+            "screens/demo.scx",
+            &[
+                [
+                    "FormBase", "formbase.vcx", "form", "Demo", "", "",
+                    "PROCEDURE Init\nTHIS.Caption = FORM_CAPTION\nENDPROC",
+                    "", "", "",
+                ],
+                [
+                    "label", "", "label", "Inherited", "Demo", "",
+                    "PROCEDURE Init\nTHIS.Caption = FORM_CAPTION\nENDPROC",
+                    "", "", "",
+                ],
+                [
+                    "label", "", "label", "OwnHeader", "Demo", "",
+                    "PROCEDURE Init\nTHIS.Caption = CONTROL_CAPTION\nENDPROC",
+                    "", "", "control.h",
+                ],
+                [
+                    "label", "", "label", "Explicit", "Demo", "",
+                    "PROCEDURE Init\n#iNcLuDe [../INCLUDE/PARENT.H] && existing include\nTHIS.Caption = INCLUDE_STATE\nENDPROC",
+                    "", "", "",
+                ],
+            ],
+        );
+        let prepared = load(
+            project_source(&workspace.0, &path, true, &[]).unwrap(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(prepared.form.include_file, "..\\include\\parent.h");
+        let session = Session::open(
+            prepared,
+            std::rc::Rc::new(std::cell::RefCell::new(FormExecution::with_workspace(
+                Default::default(),
+                &workspace.0,
+                path.parent().unwrap(),
+            ))),
+        )
+        .unwrap();
+        assert_eq!(session.source_path_str(), path.to_str());
+        assert_eq!(session.form().properties["caption"], "\"Inherited\"");
+        assert_eq!(session.controls()[0].properties["caption"], "\"Inherited\"");
+        assert_eq!(session.controls()[1].properties["caption"], "\"Control\"");
+        assert_eq!(session.controls()[2].properties["caption"], "\"First\"");
     }
 
     #[test]
@@ -1523,18 +1607,30 @@ mod tests {
     }
 
     #[test]
-    fn live_formset_exposes_both_forms_and_inherited_controls_on_sibling_forms() {
+    fn live_formset_exposes_sibling_controls_and_declared_properties() {
         let workspace = Workspace::new();
         let library = workspace.objects(
             "layout.vcx",
             &[
-                ["form", "", "form", "SideForm", "", "", ""],
+                [
+                    "form",
+                    "",
+                    "form",
+                    "SideForm",
+                    "",
+                    "CurrentColor = 12",
+                    "",
+                    "currentcolor\nlReady",
+                    "Class",
+                ],
                 [
                     "olecontrol",
                     "foreign.ocx",
                     "olecontrol",
                     "Tree",
                     "SideForm",
+                    "",
+                    "",
                     "",
                     "",
                 ],
@@ -1551,8 +1647,9 @@ mod tests {
                     "",
                     "",
                     "PROCEDURE RightPane.Note.Init\nTHIS.Text = 'from FormSet'\nENDPROC",
+                    "",
                 ],
-                ["form", "", "form", "LeftPane", "Suite", "", ""],
+                ["form", "", "form", "LeftPane", "Suite", "", "PROCEDURE Init\n? THISFORMSET.RightPane.CurrentColor, THISFORMSET.RightPane.lReady\nTHISFORMSET.RightPane.CurrentColor = 24\nTHISFORMSET.RightPane.lReady = .T.\nENDPROC", ""],
                 [
                     "SideForm",
                     "layout.vcx",
@@ -1561,6 +1658,7 @@ mod tests {
                     "sUiTe",
                     "Left = 45",
                     "",
+                    "lActive",
                 ],
                 [
                     "textbox",
@@ -1570,20 +1668,43 @@ mod tests {
                     "rightpane",
                     "Left = 10",
                     "",
+                    "",
                 ],
-                ["textbox", "", "textbox", "Note", "Suite.LeftPane", "", ""],
+                ["textbox", "", "textbox", "Note", "Suite.LeftPane", "", "", ""],
             ],
         );
         let source = project_source(&workspace.0, &path, true, &[]).unwrap();
         assert_eq!(source.libraries, [library]);
-        let session = Session::open(
+        let mut session = Session::open(
             load(source, true).unwrap(),
             std::rc::Rc::new(std::cell::RefCell::new(Default::default())),
         )
         .unwrap();
         let root = FormObject::ROOT;
-        let sibling = session.child(root, "rightpane").unwrap();
-        assert_eq!(session.child(root, "leftpane"), Some(root));
+        let set = session.parent(root).unwrap();
+        let sibling = session.child(set, "rightpane").unwrap();
+        assert_eq!(session.output(), "\r\n12 .F.");
+        assert!(matches!(
+            session.property(sibling, "currentcolor"),
+            Ok(FormValue::Number(24.0))
+        ));
+        assert!(matches!(
+            session.property(sibling, "lReady"),
+            Ok(FormValue::Logical(true))
+        ));
+        assert!(matches!(
+            session.property(sibling, "lActive"),
+            Ok(FormValue::Logical(false))
+        ));
+        session
+            .set_property(sibling, "lActive", FormValue::Logical(true))
+            .unwrap();
+        assert!(matches!(
+            session.property(sibling, "lActive"),
+            Ok(FormValue::Logical(true))
+        ));
+        assert_eq!(session.child(set, "leftpane"), Some(root));
+        assert_eq!(session.parent(sibling), Some(set));
         let note = session.child(sibling, "Note").unwrap();
         assert_ne!(session.child(root, "Note"), Some(note));
         assert_eq!(session.parent(note), Some(sibling));
@@ -1754,6 +1875,70 @@ mod tests {
         .unwrap();
         assert_eq!(prepared.initial_alias.as_deref(), Some("Orders"));
         assert_eq!(prepared.bindings.len(), 3);
+    }
+
+    #[test]
+    fn dataenvironment_reads_mixed_case_memo_sidecars_in_load() {
+        for extension in ["FPT", "DbT"] {
+            let workspace = Workspace::new();
+            let (table, memo) = dbf::create(&[("SOURCE", b'M', 4, 0)]).unwrap();
+            let mut memo = memo.unwrap();
+            let mut editor = dbf::Editor::new(table).unwrap();
+            let row = editor.append_blank().unwrap();
+            let pointer = dbf::append_memo(&mut memo, b"caf\xe9").unwrap();
+            editor.set(row, "SOURCE", &pointer, false).unwrap();
+            workspace.file("Data/Note.DBF", &editor.finish());
+            workspace.file(&format!("Data/NOTE.{extension}"), &memo);
+            let path = workspace.objects(
+                "screens/demo.scx",
+                &[
+                    [
+                        "form",
+                        "",
+                        "form",
+                        "Demo",
+                        "",
+                        "",
+                        "PROCEDURE Load\nTHIS.Caption = Notes.Source + ':' + THIS.Note.Value\nENDPROC",
+                    ],
+                    [
+                        "editbox",
+                        "",
+                        "editbox",
+                        "Note",
+                        "Demo",
+                        "ControlSource = Notes.Source",
+                        "",
+                    ],
+                    [
+                        "dataenvironment",
+                        "",
+                        "dataenvironment",
+                        "DataEnvironment",
+                        "",
+                        "",
+                        "",
+                    ],
+                    [
+                        "cursor",
+                        "",
+                        "cursor",
+                        "Notes",
+                        "DataEnvironment",
+                        "Alias = Notes\nCursorSource = ..\\data\\note.dbf",
+                        "",
+                    ],
+                ],
+            );
+            let prepared = load(
+                project_source(&workspace.0, &path, true, &[]).unwrap(),
+                true,
+            )
+            .unwrap();
+            assert_eq!(prepared.bindings[0].memo.as_deref(), Some(memo.as_slice()));
+            let session = Session::open(prepared, Default::default()).unwrap();
+            assert_eq!(session.form().properties["caption"], "\"café:café\"");
+        }
     }
 
     #[test]

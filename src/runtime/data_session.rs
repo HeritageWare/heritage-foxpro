@@ -106,6 +106,7 @@ pub struct FormBinding {
     previous_area: u16,
     area: u16,
     opened: Option<Arc<Table<'static>>>,
+    attached_memo: Option<Arc<[u8]>>,
 }
 
 impl DataSession {
@@ -284,17 +285,43 @@ impl DataSession {
         table: Table<'_>,
         path: Option<String>,
     ) -> Result<FormBinding, String> {
+        self.bind_for_form_with_memo(alias, table, path, None)
+    }
+
+    /// Open a read-only form binding using a memo sidecar loaded by the form host.
+    pub fn bind_for_form_with_memo(
+        &self,
+        alias: &str,
+        table: Table<'_>,
+        path: Option<String>,
+        memo: Option<Arc<[u8]>>,
+    ) -> Result<FormBinding, String> {
+        if let Some(memo) = memo.as_deref() {
+            table.validate_memo(memo)?;
+        }
         let mut data = self.lock();
         let previous_area = data.active;
         if let Some(area) = data.alias_number(alias) {
-            if !data.areas[&area].table.same_records(&table) {
+            let current = &data.areas[&area];
+            let current_memo = current.memo();
+            if !current.table.same_records(&table)
+                || !current_memo.is_empty()
+                    && memo.as_deref().is_some_and(|memo| memo != current_memo)
+            {
                 return Err(format!("table alias {alias} is already in use"));
+            }
+            let attached_memo = memo.filter(|memo| current_memo.is_empty() && !memo.is_empty());
+            if let Some(memo) = &attached_memo {
+                data.validate_insert(area, Some(alias), &table, memo.len())?;
+                data.areas.get_mut(&area).expect("known binding").form_memo =
+                    Some(Arc::clone(memo));
             }
             data.active = area;
             return Ok(FormBinding {
                 previous_area,
                 area,
                 opened: None,
+                attached_memo,
             });
         }
         let area = if data.areas.contains_key(&previous_area) {
@@ -302,13 +329,15 @@ impl DataSession {
         } else {
             previous_area
         };
-        let bound = data.insert(area, Some(alias.to_ascii_uppercase()), table, path)?;
+        let bound =
+            data.insert_with_memo(area, Some(alias.to_ascii_uppercase()), table, path, memo)?;
         let opened = Some(Arc::clone(&bound.table));
         data.active = area;
         Ok(FormBinding {
             previous_area,
             area,
             opened,
+            attached_memo: None,
         })
     }
 
@@ -321,6 +350,15 @@ impl DataSession {
                 .is_some_and(|area| Arc::ptr_eq(&opened, &area.table))
         {
             data.areas.remove(&binding.area);
+        }
+        if let Some(attached) = binding.attached_memo
+            && let Some(area) = data.areas.get_mut(&binding.area)
+            && area
+                .form_memo
+                .as_ref()
+                .is_some_and(|memo| Arc::ptr_eq(memo, &attached))
+        {
+            area.form_memo = None;
         }
         if data.active == binding.area {
             data.active = binding.previous_area;
@@ -418,9 +456,26 @@ impl State {
         table: Table<'_>,
         path: Option<String>,
     ) -> Result<&WorkArea, String> {
-        self.validate_insert(number, alias.as_deref(), &table)?;
+        self.insert_with_memo(number, alias, table, path, None)
+    }
+
+    fn insert_with_memo(
+        &mut self,
+        number: u16,
+        alias: Option<String>,
+        table: Table<'_>,
+        path: Option<String>,
+        memo: Option<Arc<[u8]>>,
+    ) -> Result<&WorkArea, String> {
+        self.validate_insert(
+            number,
+            alias.as_deref(),
+            &table,
+            memo.as_ref().map_or(0, |memo| memo.len()),
+        )?;
         let mut area = WorkArea::new(alias, table.into_owned(), self.deleted);
         area.path = path;
+        area.form_memo = memo.filter(|memo| !memo.is_empty());
         area.open_order = self.next_open_order;
         self.next_open_order = self
             .next_open_order
@@ -435,6 +490,7 @@ impl State {
         number: u16,
         alias: Option<&str>,
         table: &Table<'_>,
+        form_memo_bytes: usize,
     ) -> Result<(), String> {
         if self.areas.len() == MAX_OPEN_AREAS && !self.areas.contains_key(&number) {
             return Err("open work area limit exceeded".into());
@@ -457,11 +513,19 @@ impl State {
             .areas
             .iter()
             .filter(|&(&open, _)| open != number)
-            .map(|(_, area)| (area.table.record_count, area.table.storage_bytes()))
+            .map(|(_, area)| {
+                (
+                    area.table.record_count,
+                    area.table.storage_bytes() + area.form_memo_bytes(),
+                )
+            })
             .fold(
-                (table.record_count, table.storage_bytes()),
+                (
+                    table.record_count,
+                    table.storage_bytes().saturating_add(form_memo_bytes),
+                ),
                 |(records, bytes), (area_records, area_bytes)| {
-                    (records + area_records, bytes + area_bytes)
+                    (records + area_records, bytes.saturating_add(area_bytes))
                 },
             );
         if records > MAX_LOADED_RECORDS {
@@ -507,7 +571,7 @@ impl State {
                 .is_some_and(|disk| disk.path == expected.path);
             let current = if same { &table } else { &area.table };
             records += current.record_count;
-            size += current.storage_bytes();
+            size += current.storage_bytes() + area.form_memo_bytes();
         }
         if records > MAX_LOADED_RECORDS || size > MAX_TABLE_INPUT_BYTES {
             return Err("open table storage limit exceeded".into());
@@ -607,6 +671,7 @@ pub(super) struct WorkArea {
     pub(super) database: Option<std::path::PathBuf>,
     pub(super) table: Arc<Table<'static>>,
     pub(super) disk: Option<DiskTable>,
+    form_memo: Option<Arc<[u8]>>,
     pub(super) buffering: u8,
     pub(super) buffered: Option<Buffer>,
     pub(super) found: bool,
@@ -630,6 +695,7 @@ impl WorkArea {
             database: None,
             table: Arc::new(table),
             disk: None,
+            form_memo: None,
             buffering: 1,
             buffered: None,
             found: false,
@@ -644,6 +710,18 @@ impl WorkArea {
         };
         area.go_top(deleted);
         area
+    }
+
+    pub(super) fn memo(&self) -> &[u8] {
+        self.disk
+            .as_ref()
+            .and_then(|disk| disk.memo.as_deref())
+            .or(self.form_memo.as_deref())
+            .unwrap_or_default()
+    }
+
+    fn form_memo_bytes(&self) -> usize {
+        self.form_memo.as_ref().map_or(0, |memo| memo.len())
     }
 
     pub(super) fn replace_image(

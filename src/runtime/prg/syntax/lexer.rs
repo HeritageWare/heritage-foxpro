@@ -38,6 +38,8 @@ enum Raw {
     Standard,
 }
 
+const BLANK_DATE: [u8; 8] = *b"        ";
+
 pub(in crate::runtime::prg) fn starts_text(code: &str) -> bool {
     let mut tokens = code.splitn(2, |c: char| c.is_ascii_whitespace());
     tokens
@@ -80,10 +82,11 @@ fn lex_with_commands(
     let mut text_block: Option<(usize, String)> = None;
     let mut brackets = 0usize;
     let source = source.strip_prefix('\u{feff}').unwrap_or(source);
-    let physical_lines = source
+    let mut physical_lines = source
         .split('\n')
-        .flat_map(|line| line.strip_suffix('\r').unwrap_or(line).split('\r'));
-    for (index, physical) in physical_lines.enumerate() {
+        .flat_map(|line| line.strip_suffix('\r').unwrap_or(line).split('\r'))
+        .enumerate();
+    while let Some((index, physical)) = physical_lines.next() {
         let line = index + 1;
         let mut rest = physical.trim_ascii_start();
         if let Some((opening, text)) = &mut text_block {
@@ -155,7 +158,9 @@ fn lex_with_commands(
                         | "COPY" | "ZAP" | "ASSERT" | "WAIT" | "CLOSE" | "CLOS" | "PUSH"
                         | "POP" | "RELEASE" => true,
                         "CD" | "CHDIR" | "MD" | "MKDIR" | "RD" | "RMDIR" => true,
-                        "DECLARE" => super::parser::dll_declaration(tail),
+                        "DECLARE" => {
+                            dll_declaration(tail, physical_lines.clone().map(|(_, line)| line))
+                        }
                         "APPEND" => matches!(operand.as_str(), "FROM" | "GENERAL"),
                         "ON" => operand == "KEY",
                         "CREATE" => operand == "CURSOR",
@@ -274,15 +279,60 @@ fn lex_with_commands(
     Ok(lines)
 }
 
+fn dll_declaration<'a>(tail: &str, lines: impl Iterator<Item = &'a str>) -> bool {
+    let Some(first) = tail.strip_suffix(';') else {
+        return super::parser::dll_declaration(tail);
+    };
+    if super::parser::dll_declaration(first) {
+        return true;
+    }
+    let mut declaration = first.to_owned();
+    for line in lines {
+        let line = line.trim_ascii_start();
+        if line.is_empty() || line.starts_with("&&") || line.starts_with('*') {
+            continue;
+        }
+        let code = line[..preprocessor::code_end(line)].trim_ascii_end();
+        let continued = code.strip_suffix(';');
+        declaration.push(' ');
+        declaration.push_str(continued.unwrap_or(code));
+        if super::parser::dll_declaration(&declaration) {
+            return true;
+        }
+        if continued.is_none() {
+            break;
+        }
+    }
+    false
+}
+
 fn command_path<'a>(tokens: &[Located<Token<'_>>], rest: &'a str) -> Option<&'a str> {
-    let operand = rest
-        .split(|c: char| c.is_ascii_whitespace() || matches!(c, ';' | '&' | '('))
-        .next()?;
     let keyword = |token: &Located<Token<'_>>, expected: &str| matches!(&token.value, Token::Word(word) if word == expected);
     let tokens = match tokens {
         [on, error, tail @ ..] if keyword(on, "ON") && keyword(error, "ERROR") => tail,
         _ => tokens,
     };
+    let release_path = match tokens {
+        [verb, target, paths @ ..]
+            if keyword(verb, "RELEASE")
+                && matches!(&target.value, Token::Word(word) if super::release_library_class(word).is_some())
+                && !matches!(paths.first().map(|token| &token.value), Some(Token::Comma)) =>
+        {
+            paths.is_empty()
+                || matches!(paths.last().map(|token| &token.value), Some(Token::Comma))
+                    && paths.iter().fold(0_i32, |depth, token| match token.value {
+                        Token::LeftParen | Token::LeftBracket => depth + 1,
+                        Token::RightParen | Token::RightBracket => depth - 1,
+                        _ => depth,
+                    }) == 0
+        }
+        _ => false,
+    };
+    let operand = rest
+        .split(|c: char| {
+            c.is_ascii_whitespace() || matches!(c, ';' | '&' | '(') || release_path && c == ','
+        })
+        .next()?;
     let expecting_path = match tokens {
         [define, class, _, as_word, _, of]
             if keyword(define, "DEFINE")
@@ -296,12 +346,6 @@ fn command_path<'a>(tokens: &[Located<Token<'_>>], rest: &'a str) -> Option<&'a 
             .iter()
             .any(|word| operand.eq_ignore_ascii_case(word)),
         [verb, table] if keyword(verb, "CREATE") && keyword(table, "TABLE") => true,
-        [verb, target]
-            if keyword(verb, "RELEASE")
-                && (keyword(target, "CLASSLIB") || keyword(target, "PROCEDURE")) =>
-        {
-            true
-        }
         [verb, database]
             if (keyword(verb, "OPEN") || keyword(verb, "MODIFY"))
                 && (keyword(database, "DATABASE")
@@ -387,7 +431,7 @@ fn command_path<'a>(tokens: &[Located<Token<'_>>], rest: &'a str) -> Option<&'a 
                     .iter()
                     .any(|ext| operand[2..].eq_ignore_ascii_case(ext))
     };
-    (expecting_path
+    ((expecting_path || release_path)
         && !is_expression
         && !operand.is_empty()
         && operand
@@ -401,6 +445,9 @@ fn lex_token(rest: &str, line: usize, form_method: bool) -> Result<(Token<'_>, u
     let first = bytes[0];
     if let Some((name, width)) = preprocessor::macro_name(rest) {
         return Ok((Token::Macro(name), width));
+    }
+    if rest.starts_with("{}") {
+        return Ok((Token::Value(Value::Date(BLANK_DATE)), 2));
     }
     if let Some(date) = rest.strip_prefix("{^") {
         let end = date
@@ -484,8 +531,8 @@ fn lex_token(rest: &str, line: usize, form_method: bool) -> Result<(Token<'_>, u
         [b'*', b'*', ..] => Some((Token::Symbol(Op::Power), 2)),
         [b'=', b'=', ..] => Some((Token::Symbol(Op::ExactEqual), 2)),
         [b'<', b'>', ..] | [b'!', b'=', ..] => Some((Token::Symbol(Op::NotEqual), 2)),
-        [b'<', b'=', ..] => Some((Token::Symbol(Op::LessEqual), 2)),
-        [b'>', b'=', ..] => Some((Token::Symbol(Op::GreaterEqual), 2)),
+        [b'<', b'=', ..] | [b'=', b'<', ..] => Some((Token::Symbol(Op::LessEqual), 2)),
+        [b'>', b'=', ..] | [b'=', b'>', ..] => Some((Token::Symbol(Op::GreaterEqual), 2)),
         _ => None,
     } {
         return Ok((token, width));
@@ -558,6 +605,7 @@ impl Token<'_> {
             Self::Value(Value::Logical(true)) => ".T.",
             Self::Value(Value::Logical(false)) => ".F.",
             Self::Value(Value::Null) => ".NULL.",
+            Self::Value(Value::Date(BLANK_DATE)) => "{}",
             Self::Value(Value::Date(date)) => {
                 return format!(
                     "{{^{}-{}-{}}}",

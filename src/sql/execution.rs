@@ -4,8 +4,9 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use super::parser::*;
-use super::{Column, QueryTables, Relation, Value};
+use super::{Column, QueryTables, Relation, Value, VariableLookup};
 use crate::data_session::EngineBehavior;
+use crate::prg::stdlib::arrays::ArrayValue;
 use crate::prg::stdlib::{filesys, math_date, strings, xml_cursor};
 use crate::text::{decode_windows_1252, encode_windows_1252};
 
@@ -20,6 +21,7 @@ pub(super) fn execute(
     query: &Query,
     catalog: &QueryTables,
     behavior: EngineBehavior,
+    variables: Option<&VariableLookup<'_>>,
 ) -> Result<Relation, String> {
     let mut budget = Budget(MAX_WORK);
     if query.unions.is_empty() {
@@ -28,15 +30,16 @@ pub(super) fn execute(
             catalog,
             &query.order_by,
             behavior,
+            variables,
             &mut budget,
         )?;
         resolve_null_columns(&mut relation.columns);
         return Ok(relation);
     }
 
-    let mut relation = execute_core(&query.first, catalog, &[], behavior, &mut budget)?;
+    let mut relation = execute_core(&query.first, catalog, &[], behavior, variables, &mut budget)?;
     for (all, operand) in &query.unions {
-        let right = execute_core(operand, catalog, &[], behavior, &mut budget)?;
+        let right = execute_core(operand, catalog, &[], behavior, variables, &mut budget)?;
         if relation.columns.len() != right.columns.len() {
             return Err("SQL UNION column counts differ".into());
         }
@@ -70,7 +73,7 @@ pub(super) fn execute(
             .collect::<Vec<_>>();
         let order = bind_order(&query.order_by, &fields, &relation.columns, &mut |expr| {
             bind_expression(expr, &mut |atom| match atom {
-                Scalar::Column(column) => bind_source_column(&fields, column),
+                Scalar::Column(column) => Ok(source_column(&fields, resolve(&fields, column)?)),
                 _ => Err("SQL UNION ORDER BY requires result columns".into()),
             })
         })?;
@@ -117,6 +120,7 @@ fn execute_core(
     catalog: &QueryTables,
     order_by: &[Order],
     behavior: EngineBehavior,
+    variables: Option<&VariableLookup<'_>>,
     budget: &mut Budget,
 ) -> Result<Relation, String> {
     if let Some(top) = query.top {
@@ -131,7 +135,7 @@ fn execute_core(
     let mut input = source_rows(&query.from, catalog, budget)?;
     if let Some(predicate) = &query.predicate {
         let predicate = bind_predicate(predicate, &mut |atom| match atom {
-            Scalar::Column(column) => bind_source_column(&input.fields, column),
+            Scalar::Column(column) => bind_column(&input.fields, column, variables, |_| Ok(())),
             _ => Err("SQL WHERE does not permit aggregates".into()),
         })
         .map_err(|error| format!("SQL WHERE: {error}"))?;
@@ -153,17 +157,16 @@ fn execute_core(
         })
         .collect::<Result<Vec<_>, String>>()?;
     let group: HashSet<_> = group_keys.iter().copied().collect();
-    let mut sums = Vec::new();
+    let mut aggregates = Vec::new();
     let mut projected_sources = HashSet::new();
     let (items, mut columns, aliases) = projections(
         &query.select,
         &input.fields,
+        variables,
         !group.is_empty(),
-        &mut sums,
+        &mut aggregates,
         &mut projected_sources,
     )?;
-    let projected_sums = sums.len();
-
     let mut ordered_sources = HashSet::new();
     let order = bind_order(order_by, &input.fields, &columns, &mut |expr| {
         bind_expression(expr, &mut |atom| match atom {
@@ -174,17 +177,22 @@ fn execute_core(
                         column: columns[index].clone(),
                     });
                 }
-                let index = resolve(&input.fields, column)?;
-                ordered_sources.insert(index);
-                Ok(source_column(&input.fields, index))
+                bind_column(&input.fields, column, variables, |index| {
+                    ordered_sources.insert(index);
+                    Ok(())
+                })
             }
-            Scalar::Aggregate(expr) => {
-                bind_aggregate(expr, &input.fields, &mut sums, !group.is_empty())
-            }
+            Scalar::Aggregate(expr) => bind_aggregate(
+                expr,
+                &input.fields,
+                variables,
+                &mut aggregates,
+                !group.is_empty(),
+            ),
             _ => unreachable!("scalar atom"),
         })
     })?;
-    let grouped = !group.is_empty() || !sums.is_empty();
+    let grouped = !group.is_empty() || !aggregates.is_empty();
     if grouped && behavior != EngineBehavior::V70 {
         for index in projected_sources.into_iter().chain(ordered_sources) {
             require_grouped(&input.fields, &group, index)?;
@@ -203,7 +211,7 @@ fn execute_core(
                     if group.is_empty() {
                         return Err("SQL HAVING with an aggregate requires GROUP BY".into());
                     }
-                    bind_aggregate(expr, &input.fields, &mut sums, true)
+                    bind_aggregate(expr, &input.fields, variables, &mut aggregates, true)
                 }
                 Scalar::Column(column) => {
                     if column.table.is_none()
@@ -214,11 +222,12 @@ fn execute_core(
                             column: columns[index].clone(),
                         });
                     }
-                    let index = resolve(&input.fields, column)?;
-                    if grouped && behavior != EngineBehavior::V70 {
-                        require_grouped(&input.fields, &group, index)?;
-                    }
-                    Ok(source_column(&input.fields, index))
+                    bind_column(&input.fields, column, variables, |index| {
+                        if grouped && behavior != EngineBehavior::V70 {
+                            require_grouped(&input.fields, &group, index)?;
+                        }
+                        Ok(())
+                    })
                 }
                 _ => unreachable!("scalar atom"),
             })
@@ -226,16 +235,19 @@ fn execute_core(
         .transpose()?;
 
     let mut result = if grouped {
-        let width = items.len() + group_keys.len() + sums.len() - projected_sums;
+        let width = (items.len() + order.len()).max(group_keys.len() + aggregates.len());
         let groups = if input.rows.is_empty() && behavior != EngineBehavior::V90 {
             Vec::new()
         } else {
-            aggregate(&input.rows, &sums, width, &group_keys, budget)?
+            aggregate(&input.rows, &aggregates, width, &group_keys, budget)?
         };
         select_rows(
-            groups
-                .into_iter()
-                .map(|group| (group.first.map(|i| input.rows[i].as_slice()), group.sums)),
+            groups.into_iter().map(|group| {
+                (
+                    group.first.map(|i| input.rows[i].as_slice()),
+                    group.aggregates,
+                )
+            }),
             &items,
             &order,
             having.as_ref(),
@@ -298,7 +310,9 @@ fn execute_core(
                 .into_iter()
                 .zip(&mut columns)
                 .map(|(value, column)| {
-                    if let Value::Text(bytes) = value.as_ref() {
+                    if column.kind != b'T'
+                        && let Value::Text(bytes) = value.as_ref()
+                    {
                         column.width = column.width.max(bytes.len());
                     }
                     value.into_owned()
@@ -397,6 +411,10 @@ struct Input<'a> {
 }
 
 fn resolve(fields: &[Field<'_>], column: &ColumnRef) -> Result<usize, String> {
+    resolve_index(fields, column)?.ok_or_else(|| unknown_column(column))
+}
+
+fn resolve_index(fields: &[Field<'_>], column: &ColumnRef) -> Result<Option<usize>, String> {
     let mut matches = fields.iter().enumerate().filter(|(_, field)| {
         field.column.name == column.name
             && column
@@ -408,13 +426,15 @@ fn resolve(fields: &[Field<'_>], column: &ColumnRef) -> Result<usize, String> {
     if matches.next().is_some() {
         return Err(format!("ambiguous SQL column {}", column.name));
     }
-    first.map(|(i, _)| i).ok_or_else(|| {
-        let name = match &column.table {
-            Some(table) => format!("{table}.{}", column.name),
-            None => column.name.clone(),
-        };
-        format!("unknown SQL column {name}")
-    })
+    Ok(first.map(|(i, _)| i))
+}
+
+fn unknown_column(column: &ColumnRef) -> String {
+    let name = match &column.table {
+        Some(table) => format!("{table}.{}", column.name),
+        None => column.name.clone(),
+    };
+    format!("unknown SQL column {name}")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -423,6 +443,7 @@ enum ComparisonType {
     Number,
     Logical,
     Date,
+    DateTime,
 }
 
 fn comparison_type(column: &Column) -> Result<ComparisonType, String> {
@@ -431,6 +452,7 @@ fn comparison_type(column: &Column) -> Result<ComparisonType, String> {
         b'F' | b'I' | b'N' | b'Y' => Ok(ComparisonType::Number),
         b'L' => Ok(ComparisonType::Logical),
         b'D' => Ok(ComparisonType::Date),
+        b'T' => Ok(ComparisonType::DateTime),
         _ => Err(format!("unsupported SQL comparison for {}", column.name)),
     }
 }
@@ -467,8 +489,8 @@ type BoundPredicate<'a> = Predicate<Expr<'a>>;
 
 enum BoundScalar<'a> {
     Column(usize),
-    Literal(&'a Value),
-    Sum(usize, bool),
+    Literal(Cow<'a, Value>),
+    Aggregate(usize, AggregateFunction, u8),
     Function(Function, Vec<Expr<'a>>, u8),
     Cast(Expr<'a>, Cast),
     Predicate(BoundPredicate<'a>),
@@ -569,11 +591,64 @@ fn source_column<'a>(fields: &[Field<'_>], index: usize) -> TypedScalar<'a> {
     TypedScalar::new(BoundScalar::Column(index), fields[index].column.clone())
 }
 
-fn bind_source_column<'a>(
+fn bind_column<'a>(
     fields: &[Field<'_>],
     column: &ColumnRef,
+    variables: Option<&VariableLookup<'_>>,
+    source: impl FnOnce(usize) -> Result<(), String>,
 ) -> Result<TypedScalar<'a>, String> {
-    Ok(source_column(fields, resolve(fields, column)?))
+    let explicit_memory = variables.is_some() && column.table.as_deref() == Some("M");
+    if !explicit_memory && let Some(index) = resolve_index(fields, column)? {
+        source(index)?;
+        return Ok(source_column(fields, index));
+    }
+    if (explicit_memory || column.table.is_none())
+        && let Some(value) = variables.and_then(|lookup| lookup(&column.name))
+        && let Some(literal) = bind_memory_variable(&column.name, value)?
+    {
+        return Ok(literal);
+    }
+    Err(unknown_column(column))
+}
+
+fn bind_memory_variable<'a>(
+    name: &str,
+    value: ArrayValue,
+) -> Result<Option<TypedScalar<'a>>, String> {
+    let value = match value {
+        ArrayValue::Character(text) => Value::Text(
+            encode_windows_1252(&text)
+                .ok_or_else(|| format!("SQL memory variable {name} requires Windows-1252"))?,
+        ),
+        ArrayValue::Number(number) => {
+            let units = (number * DECIMAL_UNIT as f64).round();
+            if !(i128::MIN as f64..-(i128::MIN as f64)).contains(&units) {
+                return Err(format!(
+                    "SQL memory variable {name} is out of numeric range"
+                ));
+            }
+            Value::Number(units as i128)
+        }
+        ArrayValue::Currency(units) => Value::Currency(units),
+        ArrayValue::Logical(flag) => Value::Logical(flag),
+        ArrayValue::Date(bytes) => Value::Date(bytes),
+        ArrayValue::DateTime(bytes) => {
+            let mut text = bytes.to_vec();
+            text.extend_from_slice(if bytes == [b' '; 14] { b"   " } else { b"000" });
+            return Ok(Some(TypedScalar::new(
+                BoundScalar::Literal(Cow::Owned(Value::Text(text))),
+                definition(name, b'T', 8, 0, false),
+            )));
+        }
+        ArrayValue::Null => Value::Null,
+        _ => return Ok(None),
+    };
+    let mut column = literal_column(&value);
+    column.name = name.into();
+    Ok(Some(TypedScalar::new(
+        BoundScalar::Literal(Cow::Owned(value)),
+        column,
+    )))
 }
 
 fn literal_column(value: &Value) -> Column {
@@ -594,9 +669,10 @@ fn bind_expression<'a>(
 ) -> Result<TypedScalar<'a>, String> {
     Ok(match expression {
         Scalar::Column(_) | Scalar::Aggregate(_) => bind(expression)?,
-        Scalar::Literal(value) => {
-            TypedScalar::new(BoundScalar::Literal(value), literal_column(value))
-        }
+        Scalar::Literal(value) => TypedScalar::new(
+            BoundScalar::Literal(Cow::Borrowed(value)),
+            literal_column(value),
+        ),
         Scalar::Cast(value, target) => {
             let value = bind_expression(value, bind)?;
             TypedScalar::new(
@@ -792,7 +868,10 @@ fn scalar_definition(name: &str, args: &[TypedScalar<'_>]) -> Result<Column, Str
 }
 
 fn literal_width(arg: &TypedScalar<'_>, min: usize, max: usize) -> Option<usize> {
-    let BoundScalar::Literal(Value::Number(units)) = arg.expr.as_ref() else {
+    let BoundScalar::Literal(value) = arg.expr.as_ref() else {
+        return None;
+    };
+    let Value::Number(units) = value.as_ref() else {
         return None;
     };
     let width = (*units / DECIMAL_UNIT).clamp(min as i128, max as i128) as usize;
@@ -887,7 +966,7 @@ impl BoundScalar<'_> {
     fn read<'row>(
         &'row self,
         row: Option<&[&'row Value]>,
-        sums: &[Option<i128>],
+        aggregates: &[AggregateValue<'row>],
         budget: &mut Budget,
     ) -> Result<Cow<'row, Value>, String> {
         budget.spend(1)?;
@@ -895,19 +974,21 @@ impl BoundScalar<'_> {
             Self::Column(index) => {
                 Cow::Borrowed(row.ok_or("SQL column has no source row")?[*index])
             }
-            Self::Literal(value) => Cow::Borrowed(value),
-            Self::Sum(index, currency) => Cow::Owned(sum_value(sums[*index], *currency)?),
+            Self::Literal(value) => Cow::Borrowed(value.as_ref()),
+            Self::Aggregate(index, function, kind) => {
+                aggregates[*index].read(*function, *kind, budget)?
+            }
             Self::Cast(value, target) => {
-                let value = value.read(row, sums, budget)?;
+                let value = value.read(row, aggregates, budget)?;
                 Cow::Owned(cast_value(value.as_ref(), *target, budget)?)
             }
             Self::Predicate(predicate) => Cow::Owned(
                 predicate
-                    .evaluate(row, sums, budget)?
+                    .evaluate(row, aggregates, budget)?
                     .map_or(Value::Null, Value::Logical),
             ),
             Self::Function(function, args, kind) => {
-                eval_function(*function, *kind, args, row, sums, budget)?
+                eval_function(*function, *kind, args, row, aggregates, budget)?
             }
         })
     }
@@ -918,14 +999,14 @@ fn eval_function<'row>(
     kind: u8,
     args: &'row [Expr<'_>],
     row: Option<&[&'row Value]>,
-    sums: &[Option<i128>],
+    aggregates: &[AggregateValue<'row>],
     budget: &mut Budget,
 ) -> Result<Cow<'row, Value>, String> {
     let value = match function {
         Function::Nvl => {
-            let first = args[0].read(row, sums, budget)?;
+            let first = args[0].read(row, aggregates, budget)?;
             if matches!(first.as_ref(), Value::Null) {
-                args[1].read(row, sums, budget)?
+                args[1].read(row, aggregates, budget)?
             } else {
                 first
             }
@@ -934,28 +1015,28 @@ fn eval_function<'row>(
             let (pairs, default) = args.as_chunks::<2>();
             let mut selected = default.first();
             for [test, value] in pairs {
-                let test = test.read(row, sums, budget)?;
+                let test = test.read(row, aggregates, budget)?;
                 if matches!(test.as_ref(), Value::Logical(true)) {
                     selected = Some(value);
                     break;
                 }
             }
             match selected {
-                Some(value) => value.read(row, sums, budget)?,
+                Some(value) => value.read(row, aggregates, budget)?,
                 None => Cow::Borrowed(&Value::Null),
             }
         }
         Function::String("IIF") => {
-            let test = args[0].read(row, sums, budget)?;
+            let test = args[0].read(row, aggregates, budget)?;
             let branch = if matches!(test.as_ref(), Value::Logical(true)) {
                 &args[1]
             } else {
                 &args[2]
             };
-            branch.read(row, sums, budget)?
+            branch.read(row, aggregates, budget)?
         }
         Function::Empty => {
-            let value = args[0].read(row, sums, budget)?;
+            let value = args[0].read(row, aggregates, budget)?;
             let empty = match value.as_ref() {
                 Value::Text(bytes) => {
                     budget.spend(bytes.len())?;
@@ -974,7 +1055,7 @@ fn eval_function<'row>(
         Function::String(name) => {
             let args = args
                 .iter()
-                .map(|arg| arg.read(row, sums, budget))
+                .map(|arg| arg.read(row, aggregates, budget))
                 .collect::<Result<Vec<_>, String>>()?;
             Cow::Owned(eval_scalar_function(name, &args, budget)?)
         }
@@ -1111,29 +1192,29 @@ fn text_result(text: &str, budget: &mut Budget) -> Result<Value, String> {
 }
 
 impl BoundPredicate<'_> {
-    fn evaluate(
+    fn evaluate<'row>(
         &self,
-        row: Option<&[&Value]>,
-        sums: &[Option<i128>],
+        row: Option<&[&'row Value]>,
+        aggregates: &[AggregateValue<'row>],
         budget: &mut Budget,
     ) -> Result<Option<bool>, String> {
         budget.spend(1)?;
         match self {
-            Self::And(terms) => Self::evaluate_terms(terms, false, row, sums, budget),
-            Self::Or(terms) => Self::evaluate_terms(terms, true, row, sums, budget),
-            Self::Not(term) => Ok(term.evaluate(row, sums, budget)?.map(|value| !value)),
-            Self::Logical(value) => match value.read(row, sums, budget)?.as_ref() {
+            Self::And(terms) => Self::evaluate_terms(terms, false, row, aggregates, budget),
+            Self::Or(terms) => Self::evaluate_terms(terms, true, row, aggregates, budget),
+            Self::Not(term) => Ok(term.evaluate(row, aggregates, budget)?.map(|value| !value)),
+            Self::Logical(value) => match value.read(row, aggregates, budget)?.as_ref() {
                 Value::Logical(value) => Ok(Some(*value)),
                 Value::Null => Ok(None),
                 _ => Err("SQL predicate requires a logical expression".into()),
             },
             Self::IsNull(value) => Ok(Some(matches!(
-                value.read(row, sums, budget)?.as_ref(),
+                value.read(row, aggregates, budget)?.as_ref(),
                 Value::Null
             ))),
             Self::Compare(op, left, right) => {
-                let left = left.read(row, sums, budget)?;
-                let right = right.read(row, sums, budget)?;
+                let left = left.read(row, aggregates, budget)?;
+                let right = right.read(row, aggregates, budget)?;
                 Ok(
                     compare_values(&left, &right, budget)?.map(|order| match op {
                         Comparison::Equal => order.is_eq(),
@@ -1146,8 +1227,8 @@ impl BoundPredicate<'_> {
                 )
             }
             Self::Like(left, right) => {
-                let left = left.read(row, sums, budget)?;
-                let right = right.read(row, sums, budget)?;
+                let left = left.read(row, aggregates, budget)?;
+                let right = right.read(row, aggregates, budget)?;
                 match (left.as_ref(), right.as_ref()) {
                     (Value::Text(text), Value::Text(pattern)) => {
                         let text = trim_padding(text);
@@ -1173,13 +1254,13 @@ impl BoundPredicate<'_> {
                 }
             }
             Self::Between(value, lower, upper) => {
-                let value = value.read(row, sums, budget)?;
-                let lower = lower.read(row, sums, budget)?;
+                let value = value.read(row, aggregates, budget)?;
+                let lower = lower.read(row, aggregates, budget)?;
                 let lower = compare_values(&value, &lower, budget)?.map(Ordering::is_ge);
                 if lower == Some(false) {
                     return Ok(lower);
                 }
-                let upper = upper.read(row, sums, budget)?;
+                let upper = upper.read(row, aggregates, budget)?;
                 let upper = compare_values(&value, &upper, budget)?.map(Ordering::is_le);
                 Ok(if upper == Some(false) {
                     upper
@@ -1188,10 +1269,10 @@ impl BoundPredicate<'_> {
                 })
             }
             Self::In(value, list) => {
-                let value = value.read(row, sums, budget)?;
+                let value = value.read(row, aggregates, budget)?;
                 let mut unknown = matches!(value.as_ref(), Value::Null);
                 for item in list {
-                    let item = item.read(row, sums, budget)?;
+                    let item = item.read(row, aggregates, budget)?;
                     match compare_values(&value, &item, budget)? {
                         Some(Ordering::Equal) => return Ok(Some(true)),
                         None => unknown = true,
@@ -1203,16 +1284,16 @@ impl BoundPredicate<'_> {
         }
     }
 
-    fn evaluate_terms(
+    fn evaluate_terms<'row>(
         terms: &[Self],
         decisive: bool,
-        row: Option<&[&Value]>,
-        sums: &[Option<i128>],
+        row: Option<&[&'row Value]>,
+        aggregates: &[AggregateValue<'row>],
         budget: &mut Budget,
     ) -> Result<Option<bool>, String> {
         let mut unknown = false;
         for term in terms {
-            let value = term.evaluate(row, sums, budget)?;
+            let value = term.evaluate(row, aggregates, budget)?;
             if value == Some(decisive) {
                 return Ok(value);
             }
@@ -1504,73 +1585,124 @@ fn join<'a>(
     Ok(Input { fields, rows })
 }
 
-enum NumberPlan {
-    Column(usize),
-    Count(Option<usize>),
-    Multiply(Box<Self>, Box<Self>),
+struct AggregatePlan<'a> {
+    function: AggregateFunction,
+    factors: Vec<Expr<'a>>,
 }
 
-impl NumberPlan {
-    fn bind(expr: &NumberExpr, fields: &[Field<'_>]) -> Result<(Self, bool, bool), String> {
-        match expr {
-            NumberExpr::Count(column) => Ok((
-                Self::Count(
-                    column
-                        .as_ref()
-                        .map(|column| resolve(fields, column))
-                        .transpose()?,
-                ),
-                false,
-                false,
-            )),
-            NumberExpr::Column(column) => {
-                let index = resolve(fields, column)?;
-                let field = &fields[index].column;
-                if !matches!(field.kind, b'I' | b'N' | b'F' | b'Y') {
-                    return Err(format!(
-                        "SQL SUM requires a numeric field, got {}",
-                        field.name
-                    ));
-                }
-                Ok((Self::Column(index), field.kind == b'Y', field.nullable))
+enum AggregateValue<'a> {
+    Count(usize),
+    Total { units: i128, count: usize },
+    Extreme(Cow<'a, Value>),
+}
+
+impl AggregatePlan<'_> {
+    fn initial(&self) -> AggregateValue<'_> {
+        match self.function {
+            AggregateFunction::Count => AggregateValue::Count(0),
+            AggregateFunction::Sum | AggregateFunction::Avg => {
+                AggregateValue::Total { units: 0, count: 0 }
             }
-            NumberExpr::Multiply(left, right) => {
-                let (left, left_currency, left_nullable) = Self::bind(left, fields)?;
-                let (right, right_currency, right_nullable) = Self::bind(right, fields)?;
-                Ok((
-                    Self::Multiply(Box::new(left), Box::new(right)),
-                    left_currency || right_currency,
-                    left_nullable || right_nullable,
-                ))
+            AggregateFunction::Min | AggregateFunction::Max => {
+                AggregateValue::Extreme(Cow::Borrowed(&Value::Null))
             }
         }
     }
 
-    fn evaluate(&self, row: &[&Value], budget: &mut Budget) -> Result<Option<i128>, String> {
+    fn accumulate<'row>(
+        &'row self,
+        state: &mut AggregateValue<'row>,
+        row: &[&'row Value],
+        budget: &mut Budget,
+    ) -> Result<(), String> {
         budget.spend(1)?;
-        match self {
-            Self::Count(column) => Ok(Some(
-                if column.is_none_or(|index| !matches!(row[index], Value::Null)) {
-                    DECIMAL_UNIT
-                } else {
-                    0
+        let Some((first, factors)) = self.factors.split_first() else {
+            let AggregateValue::Count(count) = state else {
+                unreachable!("only COUNT(*) has no operand");
+            };
+            *count += 1;
+            return Ok(());
+        };
+        let mut value = first.read(Some(row), &[], budget)?;
+        for factor in factors {
+            let next = factor.read(Some(row), &[], budget)?;
+            value = Cow::Owned(
+                match (aggregate_number(&value)?, aggregate_number(&next)?) {
+                    (Some(left), Some(right)) => {
+                        Value::Number(multiply(left, right).ok_or("SQL multiplication overflow")?)
+                    }
+                    _ => Value::Null,
                 },
-            )),
-            Self::Column(index) => match row[*index] {
-                Value::Null => Ok(None),
-                Value::Currency(value) => Ok(Some(i128::from(*value))),
-                Value::Number(value) => Ok(Some(*value)),
-                _ => Err("SQL SUM requires a numeric value".into()),
-            },
-            Self::Multiply(left, right) => {
-                match (left.evaluate(row, budget)?, right.evaluate(row, budget)?) {
-                    (Some(left), Some(right)) => multiply(left, right)
-                        .map(Some)
-                        .ok_or_else(|| "SQL multiplication overflow".into()),
-                    _ => Ok(None),
+            );
+        }
+        if matches!(value.as_ref(), Value::Null) {
+            return Ok(());
+        }
+        match state {
+            AggregateValue::Count(count) => *count += 1,
+            AggregateValue::Total { units, count } => {
+                let value = aggregate_number(&value)?.expect("NULL was skipped");
+                *units = units
+                    .checked_add(value)
+                    .ok_or_else(|| format!("SQL {} overflow", self.function.name()))?;
+                *count += 1;
+            }
+            AggregateValue::Extreme(best) => {
+                let wanted = if matches!(self.function, AggregateFunction::Min) {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                };
+                if compare_values(&value, best, budget)?.is_none_or(|order| order == wanted) {
+                    *best = value;
                 }
             }
         }
+        Ok(())
+    }
+}
+
+impl<'a> AggregateValue<'a> {
+    fn read(
+        &self,
+        function: AggregateFunction,
+        kind: u8,
+        budget: &mut Budget,
+    ) -> Result<Cow<'a, Value>, String> {
+        let units = match self {
+            Self::Count(count) => *count as i128 * DECIMAL_UNIT,
+            Self::Total { count: 0, .. } => return Ok(Cow::Borrowed(&Value::Null)),
+            Self::Total { units, count } if matches!(function, AggregateFunction::Avg) => {
+                round_scaled(*units, *count as i128)?
+            }
+            Self::Total { units, .. } => *units,
+            Self::Extreme(value) => {
+                if let (b'Y', Value::Number(units)) = (kind, value.as_ref()) {
+                    *units
+                } else {
+                    if let Cow::Owned(Value::Text(bytes)) = value {
+                        budget.spend(bytes.len())?;
+                    }
+                    return Ok(value.clone());
+                }
+            }
+        };
+        Ok(Cow::Owned(if kind == b'Y' {
+            let units = i64::try_from(units)
+                .map_err(|_| format!("SQL Currency {} overflow", function.name()))?;
+            Value::Currency(units)
+        } else {
+            Value::Number(units)
+        }))
+    }
+}
+
+fn aggregate_number(value: &Value) -> Result<Option<i128>, String> {
+    match value {
+        Value::Number(units) => Ok(Some(*units)),
+        Value::Currency(units) => Ok(Some(i128::from(*units))),
+        Value::Null => Ok(None),
+        _ => Err("SQL aggregate requires a numeric value".into()),
     }
 }
 
@@ -1594,25 +1726,61 @@ fn multiply(left: i128, right: i128) -> Option<i128> {
 }
 
 fn bind_aggregate<'a>(
-    expr: &NumberExpr,
+    aggregate: &'a Aggregate,
     fields: &[Field<'_>],
-    sums: &mut Vec<NumberPlan>,
+    variables: Option<&VariableLookup<'_>>,
+    aggregates: &mut Vec<AggregatePlan<'a>>,
     explicit_group: bool,
 ) -> Result<TypedScalar<'a>, String> {
-    let (expr, currency, nullable) = NumberPlan::bind(expr, fields)?;
-    let count = matches!(expr, NumberPlan::Count(_));
-    let index = sums.len();
+    let function = aggregate.function;
+    let name = function.name();
+    let factors = aggregate
+        .factors
+        .iter()
+        .map(|factor| {
+            bind_expression(factor, &mut |atom| match atom {
+                Scalar::Column(column) => bind_column(fields, column, variables, |_| Ok(())),
+                _ => Err("SQL does not permit nested aggregates".into()),
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let product = factors.len() > 1;
+    let numeric_total = matches!(function, AggregateFunction::Sum | AggregateFunction::Avg);
+    if product || numeric_total {
+        for factor in &factors {
+            expect_type(
+                &factor.column,
+                ComparisonType::Number,
+                &format!(
+                    "SQL {name} requires a numeric field, got {}",
+                    factor.column.name
+                ),
+            )?;
+        }
+    }
+    let nullable = !explicit_group || factors.iter().any(|factor| factor.column.nullable);
+    let column = if matches!(function, AggregateFunction::Count) {
+        definition(name, b'N', 20, 0, false)
+    } else if product || numeric_total {
+        let currency = factors.iter().any(|factor| factor.column.kind == b'Y');
+        let (kind, width) = if currency { (b'Y', 8) } else { (b'N', 20) };
+        definition(name, kind, width, 4, nullable)
+    } else {
+        let mut column = factors[0].column.clone();
+        optional_type(&column)?;
+        column.name = name.into();
+        column.nullable = nullable;
+        column
+    };
+    let index = aggregates.len();
     check_shape(0, index + 1)?;
-    sums.push(expr);
+    aggregates.push(AggregatePlan {
+        function,
+        factors: factors.into_iter().map(|factor| factor.expr).collect(),
+    });
     Ok(TypedScalar::new(
-        BoundScalar::Sum(index, currency),
-        definition(
-            if count { "COUNT" } else { "SUM" },
-            if currency { b'Y' } else { b'N' },
-            if currency { 8 } else { 20 },
-            if count { 0 } else { 4 },
-            !count && (nullable || !explicit_group),
-        ),
+        BoundScalar::Aggregate(index, function, column.kind),
+        column,
     ))
 }
 
@@ -1621,8 +1789,9 @@ type Projections<'a> = (Vec<Expr<'a>>, Vec<Column>, HashMap<&'a str, usize>);
 fn projections<'a>(
     select: &'a [Projection],
     fields: &[Field<'_>],
+    variables: Option<&VariableLookup<'_>>,
     explicit_group: bool,
-    sums: &mut Vec<NumberPlan>,
+    aggregates: &mut Vec<AggregatePlan<'a>>,
     sources: &mut HashSet<usize>,
 ) -> Result<Projections<'a>, String> {
     let mut items = Vec::new();
@@ -1632,12 +1801,13 @@ fn projections<'a>(
         match projection {
             Projection::Expression(expr, alias) => {
                 let item = bind_expression(expr, &mut |atom| match atom {
-                    Scalar::Column(column) => {
-                        let index = resolve(fields, column)?;
+                    Scalar::Column(column) => bind_column(fields, column, variables, |index| {
                         sources.insert(index);
-                        Ok(source_column(fields, index))
+                        Ok(())
+                    }),
+                    Scalar::Aggregate(expr) => {
+                        bind_aggregate(expr, fields, variables, aggregates, explicit_group)
                     }
-                    Scalar::Aggregate(expr) => bind_aggregate(expr, fields, sums, explicit_group),
                     _ => unreachable!("scalar atom"),
                 })?;
                 optional_type(&item.column)?;
@@ -1731,31 +1901,27 @@ fn require_grouped(
     }
 }
 
-struct Group {
+struct Group<'a> {
     first: Option<usize>,
-    sums: Vec<Option<i128>>,
+    aggregates: Vec<AggregateValue<'a>>,
 }
 
-fn aggregate(
-    rows: &[Row<'_>],
-    sums: &[NumberPlan],
+fn aggregate<'a>(
+    rows: &[Row<'a>],
+    aggregates: &'a [AggregatePlan<'a>],
     width: usize,
     keys: &[usize],
     budget: &mut Budget,
-) -> Result<Vec<Group>, String> {
+) -> Result<Vec<Group<'a>>, String> {
     check_shape(0, width)?;
     let mut groups = Vec::new();
-    let initialize = || {
-        sums.iter()
-            .map(|plan| matches!(plan, NumberPlan::Count(_)).then_some(0))
-            .collect()
-    };
+    let initialize = || aggregates.iter().map(AggregatePlan::initial).collect();
 
     // With no explicit GROUP BY, even an empty input has one aggregate row.
     if keys.is_empty() {
         groups.push(Group {
             first: (!rows.is_empty()).then_some(0),
-            sums: initialize(),
+            aggregates: initialize(),
         });
     }
     let mut indices = HashMap::new();
@@ -1775,20 +1941,14 @@ fn aggregate(
                     entry.insert(index);
                     groups.push(Group {
                         first: Some(i),
-                        sums: initialize(),
+                        aggregates: initialize(),
                     });
                     index
                 }
             }
         };
-        for (sum, expr) in groups[index].sums.iter_mut().zip(sums) {
-            if let Some(value) = expr.evaluate(row, budget)? {
-                *sum = Some(
-                    sum.unwrap_or(0)
-                        .checked_add(value)
-                        .ok_or("SQL SUM overflow")?,
-                );
-            }
+        for (state, plan) in groups[index].aggregates.iter_mut().zip(aggregates) {
+            plan.accumulate(state, row, budget)?;
         }
     }
     Ok(groups)
@@ -1881,7 +2041,7 @@ fn sort_key<'a>(value: Cow<'a, Value>, budget: &mut Budget) -> Result<SortKey<'a
 fn sort_keys<'a>(
     order: &'a [SortOrder<'_>],
     source: Option<&[&'a Value]>,
-    sums: &[Option<i128>],
+    aggregates: &[AggregateValue<'a>],
     values: &[Cow<'a, Value>],
     budget: &mut Budget,
 ) -> Result<Vec<SortKey<'a>>, String> {
@@ -1893,7 +2053,7 @@ fn sort_keys<'a>(
                     Some(value) => value.clone(),
                     None => Cow::Borrowed(source.ok_or("SQL ORDER BY has no source row")?[*index]),
                 },
-                SortExpression::Scalar(expr) => expr.read(source, sums, budget)?,
+                SortExpression::Scalar(expr) => expr.read(source, aggregates, budget)?,
             };
             sort_key(value, budget)
         })
@@ -1901,7 +2061,7 @@ fn sort_keys<'a>(
 }
 
 fn select_rows<'a, 'r>(
-    input: impl Iterator<Item = (Option<&'r [&'a Value]>, Vec<Option<i128>>)>,
+    input: impl Iterator<Item = (Option<&'r [&'a Value]>, Vec<AggregateValue<'a>>)>,
     items: &'a [Expr<'_>],
     order: &'a [SortOrder<'_>],
     having: Option<&BoundPredicate<'_>>,
@@ -1912,31 +2072,21 @@ where
 {
     let width = items.len() + order.len();
     let mut rows = Vec::new();
-    for (source, sums) in input {
+    for (source, aggregates) in input {
         if let Some(predicate) = having
-            && predicate.evaluate(source, &sums, budget)? != Some(true)
+            && predicate.evaluate(source, &aggregates, budget)? != Some(true)
         {
             continue;
         }
         check_shape(rows.len() + 1, width)?;
         let values = items
             .iter()
-            .map(|item| item.read(source, &sums, budget))
+            .map(|item| item.read(source, &aggregates, budget))
             .collect::<Result<Vec<_>, _>>()?;
-        let keys = sort_keys(order, source, &sums, &values, budget)?;
+        let keys = sort_keys(order, source, &aggregates, &values, budget)?;
         rows.push(OutputRow { values, keys });
     }
     Ok(rows)
-}
-
-fn sum_value(sum: Option<i128>, currency: bool) -> Result<Value, String> {
-    Ok(match sum {
-        Some(value) if currency => {
-            Value::Currency(i64::try_from(value).map_err(|_| "SQL Currency SUM overflow")?)
-        }
-        Some(value) => Value::Number(value),
-        None => Value::Null,
-    })
 }
 
 fn compare_keys(left: &[SortKey<'_>], right: &[SortKey<'_>], order: &[SortOrder<'_>]) -> Ordering {
@@ -2078,7 +2228,10 @@ mod tests {
             builtin(
                 "ROUND",
                 vec![
-                    Scalar::Aggregate(NumberExpr::Count(None)),
+                    Scalar::Aggregate(Aggregate {
+                        function: AggregateFunction::Count,
+                        factors: Vec::new(),
+                    }),
                     Scalar::Literal(number(0)),
                 ],
             ),
@@ -2088,7 +2241,7 @@ mod tests {
             key: OrderKey::Expression(builtin("ABS", vec![val])),
             descending: true,
         }];
-        let result = execute(&query, &catalog, EngineBehavior::V90).unwrap();
+        let result = execute(&query, &catalog, EngineBehavior::V90, None).unwrap();
         assert_eq!(result.rows, vec![vec![text(" 10")], vec![text(" 2")]]);
         assert_eq!(result.columns[0].width, 3);
         assert!(result.to_dbf().is_ok());
@@ -2113,7 +2266,7 @@ mod tests {
         let right = text_table(&[Value::Null, Value::Text(b"A   ".to_vec())]);
         let catalog = QueryTables([("L".into(), (None, left)), ("R".into(), (None, right))].into());
         let query = parse("SELECT * FROM l FULL JOIN r ON r.k=l.k ORDER BY 1,2").unwrap();
-        let result = execute(&query, &catalog, EngineBehavior::V90).unwrap();
+        let result = execute(&query, &catalog, EngineBehavior::V90, None).unwrap();
         assert_eq!(result.columns[0].name, "K_A");
         assert_eq!(result.columns[1].name, "K_B");
         assert_eq!(
@@ -2148,7 +2301,9 @@ mod tests {
         let catalog = QueryTables([("T".into(), (None, table))].into());
         let query = parse("SELECT TOP 1 k FROM t ORDER BY 1,id DESC").unwrap();
         assert_eq!(
-            execute(&query, &catalog, EngineBehavior::V90).unwrap().rows,
+            execute(&query, &catalog, EngineBehavior::V90, None)
+                .unwrap()
+                .rows,
             [vec![Value::Text(b"A   ".to_vec())]]
         );
     }

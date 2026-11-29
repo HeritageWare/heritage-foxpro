@@ -9,7 +9,12 @@ use std::sync::Arc;
 use heritage_foxpro::data_session::{DataSession, FormBinding, RecordMove};
 use heritage_foxpro::dbf::{Field, Record, Table, Value};
 use heritage_foxpro::forms::{self, Object};
-use heritage_foxpro::prg::{FormErrorEvent, FormHost, FormMethod, FormObject, FormValue};
+use heritage_foxpro::prg::stdlib::math_date::{
+    DateFormat, MathDateContext, MathDateValue, VfpDate, eval_math_date_function,
+};
+use heritage_foxpro::prg::{
+    FormErrorEvent, FormHost, FormMethod, FormObject, FormProperty, FormValue,
+};
 use heritage_foxpro::text::decode_windows_1252;
 
 use super::controls_catalog::{
@@ -35,6 +40,7 @@ const MAX_CELL_BYTES: usize = 512;
 const MAX_CONTROL_TEXT_BYTES: usize = 64 * 1024;
 const MAX_METHOD_LOOKUP_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TRACE_BYTES: usize = 8 * 1024 * 1024;
+const FORMSET: FormObject = FormObject(Some(usize::MAX));
 
 #[derive(Debug)]
 pub enum Action {
@@ -154,7 +160,13 @@ pub fn run(
     actions: &[Action],
     trace: Option<&mut dyn Write>,
 ) -> Result<RunResult, String> {
-    let mut session = Session::open(prepared, Rc::new(RefCell::new(FormExecution::default())))?;
+    let execution = prepared
+        .classes
+        .form_workspace()
+        .map_or_else(FormExecution::default, |(root, directory)| {
+            FormExecution::with_workspace(DataSession::default(), root, directory)
+        });
+    let mut session = Session::open(prepared, Rc::new(RefCell::new(execution)))?;
     let mut rows = Vec::new();
     if trace.is_some() {
         rows.extend_from_slice(b"action\trecno\tcontrol\tclass\tvalue\titems\n");
@@ -198,6 +210,7 @@ pub struct Session {
     identity: Arc<()>,
     form: Object,
     formset: Option<Object>,
+    source_path: Option<String>,
     controls: Vec<Object>,
     // FormObject handles survive renames, reordering, and removal of other controls.
     control_ids: Vec<usize>,
@@ -210,7 +223,7 @@ pub struct Session {
     names: HashMap<String, usize>,
     data: DataSession,
     bindings: BTreeMap<usize, Binding>,
-    memos: HashMap<String, Vec<u8>>,
+    memos: HashMap<String, Arc<[u8]>>,
     memory_reads: Option<Rc<FormMethod>>,
     memory_transfer: bool,
     pending_memory: BTreeMap<usize, FormValue>,
@@ -244,14 +257,16 @@ impl Session {
         let LoadedForm {
             form,
             formset,
+            source_path,
             controls,
             bindings,
             initial_alias,
             initializers,
             classes,
         } = prepared;
-        let (mut session, opened) = Self::new(form, controls, bindings, initial_alias, execution)?;
-        session.formset = formset;
+        let (mut session, opened) =
+            Self::new(form, formset, controls, bindings, initial_alias, execution)?;
+        session.source_path = source_path;
         session.classes = classes;
         session.prepare_clicks();
         session.execution.borrow_mut().begin_action();
@@ -270,6 +285,9 @@ impl Session {
 
     fn open_lifecycle(&mut self, required: &[String]) -> Result<bool, String> {
         self.refresh()?;
+        if self.formset.is_some() && (!self.lifecycle(FORMSET, "Load")? || self.release_requested) {
+            return Ok(false);
+        }
         if !self.lifecycle(FormObject::ROOT, "Load")? || self.release_requested {
             return Ok(false);
         }
@@ -292,6 +310,9 @@ impl Session {
             }
         }
         if !self.lifecycle(FormObject::ROOT, "Init")? || self.release_requested {
+            return Ok(false);
+        }
+        if self.formset.is_some() && (!self.lifecycle(FORMSET, "Init")? || self.release_requested) {
             return Ok(false);
         }
         for event in ["Show", "Activate", "GotFocus"] {
@@ -365,6 +386,10 @@ impl Session {
                 }
             }
             self.lifecycle(FormObject::ROOT, "Unload")?;
+            if self.formset.is_some() {
+                self.lifecycle(FORMSET, "Destroy")?;
+                self.lifecycle(FORMSET, "Unload")?;
+            }
             Ok(())
         })();
         self.closing = false;
@@ -378,6 +403,11 @@ impl Session {
 
     pub fn form(&self) -> &Object {
         &self.form
+    }
+
+    #[allow(dead_code)] // Used by the PRG form source path hook.
+    pub(crate) fn source_path_str(&self) -> Option<&str> {
+        self.source_path.as_deref()
     }
 
     pub fn controls(&self) -> &[Object] {
@@ -441,7 +471,12 @@ impl Session {
             self.refresh()?;
         }
         let form_name = self.form.name.clone();
+        let form_parent = self.form.parent.clone();
         let form_properties = self.form.properties.clone();
+        let formset_state = self
+            .formset
+            .as_ref()
+            .map(|set| (set.name.clone(), set.properties.clone()));
         let control_properties: Vec<_> = self
             .controls
             .iter()
@@ -471,7 +506,13 @@ impl Session {
         if result.is_err() {
             self.pending_memory.clear();
             self.form.name = form_name;
+            self.form.parent = form_parent;
             self.form.properties = form_properties;
+            if let Some((name, properties)) = formset_state {
+                let set = self.object_mut(FORMSET);
+                set.name = name;
+                set.properties = properties;
+            }
             if let Some(controls) = tree_undo {
                 self.controls = controls;
                 self.control_ids = control_ids;
@@ -577,7 +618,8 @@ impl Session {
 
     fn new(
         form: Object,
-        controls: Vec<Object>,
+        formset: Option<Object>,
+        mut controls: Vec<Object>,
         cursors: Vec<LoadedBinding>,
         initial_alias: Option<String>,
         execution: Rc<RefCell<FormExecution>>,
@@ -585,6 +627,7 @@ impl Session {
         if controls.len() > MAX_CONTROLS {
             return Err("form session control limit exceeded".into());
         }
+        initialize_control_dates(&mut controls)?;
         let alias = initial_alias
             .and_then(|initial| {
                 cursors
@@ -652,7 +695,12 @@ impl Session {
         let mut opened = Vec::new();
         let result = (|| {
             for (cursor, (_, table)) in cursors.iter().zip(tables) {
-                opened.push(data.bind_for_form(&cursor.alias, table, cursor.path.clone())?);
+                opened.push(data.bind_for_form_with_memo(
+                    &cursor.alias,
+                    table,
+                    cursor.path.clone(),
+                    cursor.memo.clone(),
+                )?);
             }
             if let Some(alias) = &alias {
                 data.select(alias)?;
@@ -667,11 +715,12 @@ impl Session {
         }
         let memos = cursors
             .into_iter()
-            .map(|cursor| (cursor.alias.to_ascii_lowercase(), cursor.memo))
+            .filter_map(|cursor| Some((cursor.alias.to_ascii_lowercase(), cursor.memo?)))
             .collect();
         let control_ids: Vec<_> = (0..controls.len()).collect();
         let next_control_id = controls.len();
         let custom = std::iter::once((None, &form))
+            .chain(formset.as_ref().map(|set| (FORMSET.0, set)))
             .chain(
                 controls
                     .iter()
@@ -686,7 +735,8 @@ impl Session {
         let mut session = Self {
             identity: Arc::new(()),
             form,
-            formset: None,
+            formset,
+            source_path: None,
             controls,
             control_ids,
             tree_undo: None,
@@ -805,7 +855,7 @@ impl Session {
     fn memo(&self, alias: &str) -> &[u8] {
         self.memos
             .get(&alias.to_ascii_lowercase())
-            .map_or(&[], Vec::as_slice)
+            .map_or(&[], AsRef::as_ref)
     }
 
     fn field_bound(&self, index: usize) -> bool {
@@ -1170,15 +1220,15 @@ impl Session {
         let mut object = receiver;
         while let Some(parent) = self.parent(object) {
             let name = &self.object(receiver).name;
-            let relative = if parent == FormObject::ROOT {
-                name.as_str()
+            let path = if parent == FORMSET && object == FormObject::ROOT && receiver != object {
+                format!("{}.{name}.{event}", self.form.name)
+            } else if parent == FormObject::ROOT || parent == FORMSET {
+                format!("{name}.{event}")
+            } else if let Some(relative) = name.get(self.object(parent).name.len() + 1..) {
+                format!("{relative}.{event}")
             } else {
-                let Some(relative) = name.get(self.object(parent).name.len() + 1..) else {
-                    break;
-                };
-                relative
+                break;
             };
-            let path = format!("{relative}.{event}");
             if forms::method_identifier(&path) {
                 paths.push((parent, path));
             }
@@ -1191,26 +1241,10 @@ impl Session {
         &self,
         receiver: FormObject,
         event: &str,
-    ) -> Result<Option<Method<'_>>, String> {
-        let paths = self.event_paths(receiver, event);
-        for (object, path) in paths {
+    ) -> Result<Option<(Method<'_>, FormObject)>, String> {
+        for (object, path) in self.event_paths(receiver, event) {
             if let Some(method) = stored_method(self.object(object), &path)? {
-                return Ok(Some(method));
-            }
-        }
-        if let Some(formset) = &self.formset {
-            let name = &self.object(receiver).name;
-            let head = name.split('.').next().unwrap_or(name);
-            let sibling = self
-                .index(head)
-                .is_ok_and(|index| self.controls[index].base_class.eq_ignore_ascii_case("form"));
-            let path = if receiver == FormObject::ROOT || sibling {
-                format!("{name}.{event}")
-            } else {
-                format!("{}.{name}.{event}", self.form.name)
-            };
-            if forms::method_identifier(&path) {
-                return stored_method(formset, &path);
+                return Ok(Some((method, object)));
             }
         }
         Ok(None)
@@ -1222,8 +1256,24 @@ impl Session {
         event: &str,
     ) -> Result<Option<FormMethod>, String> {
         self.stored_event(receiver, event)?
-            .map(Method::compile)
+            .map(|(method, owner)| {
+                method.compile(
+                    self.method_include_file(receiver, owner),
+                    self.formset.is_some(),
+                )
+            })
             .transpose()
+    }
+
+    fn method_include_file(&self, receiver: FormObject, owner: FormObject) -> &str {
+        [receiver, owner]
+            .into_iter()
+            .chain(std::iter::successors(self.parent(receiver), |&object| {
+                self.parent(object)
+            }))
+            .map(|object| self.object(object).include_file.as_str())
+            .find(|path| !path.is_empty())
+            .unwrap_or_default()
     }
 
     fn execute_method(
@@ -1358,7 +1408,9 @@ impl Session {
     }
 
     fn contains(&self, object: FormObject) -> bool {
-        object == FormObject::ROOT || self.control_index(object).is_some()
+        object == FormObject::ROOT
+            || object == FORMSET && self.formset.is_some()
+            || self.control_index(object).is_some()
     }
 
     fn require_object(&self, object: FormObject) -> Result<(), String> {
@@ -1368,15 +1420,18 @@ impl Session {
     }
 
     fn object(&self, object: FormObject) -> &Object {
-        object.0.map_or(&self.form, |_| {
-            &self.controls[self.control_index(object).expect("live control")]
-        })
+        match object {
+            FormObject::ROOT => &self.form,
+            FORMSET => self.formset.as_ref().expect("live FormSet"),
+            _ => &self.controls[self.control_index(object).expect("live control")],
+        }
     }
 
     fn object_mut(&mut self, object: FormObject) -> &mut Object {
-        match object.0 {
-            None => &mut self.form,
-            Some(_) => {
+        match object {
+            FormObject::ROOT => &mut self.form,
+            FORMSET => self.formset.as_mut().expect("live FormSet"),
+            _ => {
                 let index = self.control_index(object).expect("live control");
                 &mut self.controls[index]
             }
@@ -1407,13 +1462,18 @@ impl Session {
         parent: FormObject,
         collection: ChildCollection,
     ) -> impl Iterator<Item = FormObject> + '_ {
-        self.controls
-            .iter()
-            .enumerate()
-            .filter(move |(index, control)| {
-                self.parent_of_index(*index) == Some(parent) && collection.includes(control)
-            })
-            .map(|(index, _)| self.receiver(Some(index)))
+        (parent == FORMSET && self.formset.is_some() && collection.includes(&self.form))
+            .then_some(FormObject::ROOT)
+            .into_iter()
+            .chain(
+                self.controls
+                    .iter()
+                    .enumerate()
+                    .filter(move |(index, control)| {
+                        self.parent_of_index(*index) == Some(parent) && collection.includes(control)
+                    })
+                    .map(|(index, _)| self.receiver(Some(index))),
+            )
     }
 
     fn descendants(&self, parent: FormObject) -> Vec<FormObject> {
@@ -1441,6 +1501,19 @@ impl Session {
         }
     }
 
+    fn set_visibility(&mut self, object: FormObject, visible: bool) -> Result<(), String> {
+        if object == FORMSET {
+            let forms: Vec<_> = self
+                .children(object)
+                .filter(|&child| self.object(child).base_class.eq_ignore_ascii_case("form"))
+                .collect();
+            for form in forms {
+                self.set_property(form, "visible", FormValue::Logical(visible))?;
+            }
+        }
+        self.set_property(object, "visible", FormValue::Logical(visible))
+    }
+
     fn set_geometry<'a>(
         &mut self,
         receiver: FormObject,
@@ -1449,7 +1522,7 @@ impl Session {
         let original = geometry(self.object(receiver));
         let parent = self
             .parent(receiver)
-            .filter(|&parent| parent != FormObject::ROOT);
+            .filter(|&parent| !matches!(parent, FormObject::ROOT | FORMSET));
         let updates = values
             .into_iter()
             .map(|(name, value)| {
@@ -1481,7 +1554,7 @@ impl Session {
             return Err(format!("invalid control name {name}"));
         }
         let old = self.object(object).name.clone();
-        if object == FormObject::ROOT {
+        if matches!(object, FormObject::ROOT | FORMSET) {
             if self.names.contains_key(&name.to_ascii_lowercase()) {
                 return Err(format!("duplicate control {name}"));
             }
@@ -1491,7 +1564,10 @@ impl Session {
                     control.parent = name.into();
                 }
             }
-            self.form.name = name.into();
+            self.object_mut(object).name = name.into();
+            if object == FORMSET {
+                self.form.parent = name.into();
+            }
             return Ok(());
         }
         let new = old
@@ -1792,6 +1868,9 @@ impl Session {
             .children(parent)
             .find(|&child| local_name(self.object(child)).eq_ignore_ascii_case(name))
             .ok_or_else(|| format!("unknown child control {name}"))?;
+        if child == FormObject::ROOT {
+            return Err("cannot remove the primary form".into());
+        }
         let removed: std::collections::HashSet<_> = std::iter::once(child)
             .chain(self.descendants(child))
             .filter_map(|object| object.0)
@@ -2000,11 +2079,15 @@ impl Session {
     }
 
     fn parent_of_index(&self, index: usize) -> Option<FormObject> {
-        if self.controls[index]
-            .parent
-            .eq_ignore_ascii_case(&self.form.name)
-        {
+        let parent = &self.controls[index].parent;
+        if parent.eq_ignore_ascii_case(&self.form.name) {
             Some(FormObject::ROOT)
+        } else if self
+            .formset
+            .as_ref()
+            .is_some_and(|set| parent.eq_ignore_ascii_case(&set.name))
+        {
+            Some(FORMSET)
         } else {
             self.container_parent(index)
                 .map(|index| self.receiver(Some(index)))
@@ -2231,12 +2314,20 @@ impl FormHost for Session {
         Some(self.data.clone())
     }
 
+    fn source_path(&self) -> Option<&str> {
+        self.source_path_str()
+    }
+
     fn identity(&self) -> &Arc<()> {
         &self.identity
     }
 
     fn parent(&self, object: FormObject) -> Option<FormObject> {
-        self.parent_of_index(self.control_index(object)?)
+        if object == FormObject::ROOT {
+            self.formset.as_ref().map(|_| FORMSET)
+        } else {
+            self.parent_of_index(self.control_index(object)?)
+        }
     }
 
     fn child(&self, object: FormObject, name: &str) -> Option<FormObject> {
@@ -2248,7 +2339,10 @@ impl FormHost for Session {
         if object == FormObject::ROOT && name == "activecontrol" {
             return self.focus.filter(|&focus| focus != object);
         }
-        let index = if object == FormObject::ROOT {
+        if object == FORMSET && self.form.name.eq_ignore_ascii_case(&name) {
+            return Some(FormObject::ROOT);
+        }
+        let index = if matches!(object, FormObject::ROOT | FORMSET) {
             self.index(&name).ok()
         } else {
             let parent = self.control_index(object)?;
@@ -2262,12 +2356,6 @@ impl FormHost for Session {
             }
         }
         let target = self.object(object);
-        if object == FormObject::ROOT
-            && self.formset.is_some()
-            && name.eq_ignore_ascii_case(&target.name)
-        {
-            return Some(object);
-        }
         if is_ole_control(&target.base_class)
             && matches!(name.as_str(), "listimages" | "nodes" | "object")
         {
@@ -2346,7 +2434,7 @@ impl FormHost for Session {
             "left" | "top" if standard_member(object, &name) => {
                 let offset = self
                     .parent(receiver)
-                    .filter(|&parent| parent != FormObject::ROOT)
+                    .filter(|&parent| !matches!(parent, FormObject::ROOT | FORMSET))
                     .and_then(|parent| integer_property(self.object(parent), &name))
                     .unwrap_or(0);
                 FormValue::Number(f64::from(
@@ -2371,6 +2459,21 @@ impl FormHost for Session {
             }
             _ => return self.property_fallback(object, &name),
         })
+    }
+
+    fn typed_property(&self, object: FormObject, name: &str) -> Result<FormProperty, String> {
+        self.require_object(object)?;
+        let target = self.object(object);
+        if name.eq_ignore_ascii_case("value")
+            && is_text_editor(&target.base_class)
+            && let Some(date) = target
+                .properties
+                .get("value")
+                .and_then(|raw| saved_date(raw))
+        {
+            return Ok(FormProperty::Date(date));
+        }
+        self.property(object, name).map(FormProperty::Scalar)
     }
 
     fn set_property(
@@ -2583,14 +2686,14 @@ impl FormHost for Session {
                 }
                 self.refresh()?;
             }
-            ("SHOW", []) => self.set_property(object, "visible", FormValue::Logical(true))?,
+            ("SHOW", []) => self.set_visibility(object, true)?,
             ("SHOW", [style]) if matches!(form_integer(style), Some(0 | 1)) => {
-                if object == FormObject::ROOT {
-                    self.set_property(object, "windowtype", style.clone())?;
+                if matches!(object, FormObject::ROOT | FORMSET) {
+                    self.set_property(FormObject::ROOT, "windowtype", style.clone())?;
                 }
-                self.set_property(object, "visible", FormValue::Logical(true))?;
+                self.set_visibility(object, true)?;
             }
-            ("HIDE", []) => self.set_property(object, "visible", FormValue::Logical(false))?,
+            ("HIDE", []) => self.set_visibility(object, false)?,
             ("MOVE", [_, ..]) if args.len() <= 4 => {
                 self.set_geometry(
                     object,
@@ -2646,7 +2749,9 @@ impl FormHost for Session {
             ("AUTOFIT", []) if !ole => self.autofit(object)?,
             ("ACTIVATECELL", [row, column]) if !ole => self.activate_cell(object, row, column)?,
             ("DOSCROLL", [direction]) if !ole => self.scroll(object, direction)?,
-            ("RELEASE", []) if object == FormObject::ROOT => self.release_requested = !self.closing,
+            ("RELEASE", []) if matches!(object, FormObject::ROOT | FORMSET) => {
+                self.release_requested = !self.closing;
+            }
             _ if ole => {}
             (
                 "SETALL" | "SHOW" | "MOVE" | "ZORDER" | "ADDPROPERTY" | "ADDOBJECT" | "NEWOBJECT"
@@ -2799,7 +2904,10 @@ fn text_property<'a>(object: &'a Object, property: &str) -> &'a str {
 fn editor_text(object: &Object) -> FormValue {
     let raw = ["displayvalue", "text", "value"]
         .into_iter()
-        .find_map(|name| object.properties.get(name));
+        .find_map(|name| object.properties.get(name).map(String::as_str));
+    if let Some(text) = raw.and_then(formatted_date) {
+        return FormValue::Character(text);
+    }
     let text = match raw {
         Some(raw) if raw.eq_ignore_ascii_case(".NULL.") => "",
         Some(raw) => literal(raw),
@@ -2807,6 +2915,34 @@ fn editor_text(object: &Object) -> FormValue {
         None => "",
     };
     FormValue::Character(text.into())
+}
+
+fn initialize_control_dates(controls: &mut [Object]) -> Result<(), String> {
+    let mut values = controls
+        .iter_mut()
+        .filter(|control| control.base_class.eq_ignore_ascii_case("textbox"))
+        .filter_map(|control| control.properties.get_mut("value"))
+        .filter(|value| {
+            value
+                .trim_ascii()
+                .strip_prefix('(')
+                .and_then(|raw| raw.strip_suffix(')'))
+                .is_some_and(|raw| raw.trim_ascii().eq_ignore_ascii_case("DATE()"))
+        });
+    let Some(first) = values.next() else {
+        return Ok(());
+    };
+    let MathDateValue::Date(date) =
+        eval_math_date_function("DATE", &[], &mut MathDateContext::default())
+            .map_err(|error| error.to_string())?
+    else {
+        return Err("DATE() did not return a date".into());
+    };
+    let literal = format!("{{^{:04}-{:02}-{:02}}}", date.year, date.month, date.day);
+    for value in std::iter::once(first).chain(values) {
+        value.clone_from(&literal);
+    }
+    Ok(())
 }
 
 fn store_control_value(object: &mut Object, value: String) {
@@ -2863,8 +2999,51 @@ fn stored_property_value(name: &str, raw: &str) -> FormValue {
         && let Some(rgb) = rgb_value(raw)
     {
         FormValue::Number(rgb)
+    } else if name == "value"
+        && let Some(text) = formatted_date(raw)
+    {
+        FormValue::Character(text)
     } else {
         property_value(raw)
+    }
+}
+
+fn saved_date(raw: &str) -> Option<VfpDate> {
+    let raw = raw.trim_ascii();
+    let raw = raw
+        .strip_prefix('(')
+        .and_then(|text| text.strip_suffix(')'))
+        .map_or(raw, str::trim_ascii);
+    let text = raw.strip_prefix('{')?.strip_suffix('}')?.trim_ascii();
+    if text.is_empty() {
+        return Some(VfpDate::BLANK);
+    }
+    let mut context = MathDateContext::default();
+    let text = if let Some(iso) = text.strip_prefix('^') {
+        context.date_format = DateFormat::Ymd;
+        iso
+    } else {
+        text
+    };
+    match eval_math_date_function(
+        "CTOD",
+        &[MathDateValue::Character(text.into())],
+        &mut context,
+    ) {
+        Ok(MathDateValue::Date(date)) if !date.is_blank() => Some(date),
+        _ => None,
+    }
+}
+
+fn formatted_date(raw: &str) -> Option<Arc<str>> {
+    let date = saved_date(raw)?;
+    match eval_math_date_function(
+        "DTOC",
+        &[MathDateValue::Date(date)],
+        &mut MathDateContext::default(),
+    ) {
+        Ok(MathDateValue::Character(text)) => Some(text),
+        _ => None,
     }
 }
 
@@ -2961,6 +3140,7 @@ mod tests {
             base_class: class.into(),
             name: name.into(),
             parent: parent.into(),
+            include_file: String::new(),
             properties: BTreeMap::new(),
             methods: events
                 .iter()
@@ -2975,6 +3155,7 @@ mod tests {
             LoadedForm {
                 form,
                 formset: None,
+                source_path: None,
                 controls,
                 bindings: Vec::new(),
                 initial_alias: None,
@@ -2993,6 +3174,92 @@ mod tests {
                 .map(|(key, value)| ((*key).into(), (*value).into())),
         );
         object
+    }
+
+    #[test]
+    fn textbox_saved_dates_reach_dtoc_as_typed_values() {
+        let form = object("Demo", "form", "", &[]);
+        let init = [("Init", "? '[' + DTOC(THIS.Value) + ']'")];
+        let controls = [
+            ("EmptyDate", "{}"),
+            ("IsoDate", "{^1996-01-02}"),
+            ("LegacyDate", "{01/02/96}"),
+        ]
+        .into_iter()
+        .map(|(name, date)| properties(object(name, "textbox", "Demo", &init), &[("value", date)]))
+        .collect();
+        let session = open(form, controls);
+        assert_eq!(session.source_path_str(), None);
+        assert_eq!(
+            session.output(),
+            "\r\n[  /  /  ]\r\n[01/02/96]\r\n[01/02/96]"
+        );
+        let iso_date = session.child(FormObject::ROOT, "IsoDate").unwrap();
+        assert!(matches!(
+            session.property(iso_date, "Text"),
+            Ok(FormValue::Character(text)) if &*text == "01/02/96"
+        ));
+    }
+
+    #[test]
+    fn textbox_date_values_are_typed_in_init_and_interactive_change() {
+        let mut session = open(
+            object("Demo", "form", "", &[]),
+            [
+                ("Today", " (dAtE()) "),
+                ("Blank", "{}"),
+                ("GroupedBlank", "({})"),
+                ("LeapDay", "{^2024-02-29}"),
+            ]
+            .into_iter()
+            .map(|(name, value)| {
+                properties(
+                    object(
+                        name,
+                        "textbox",
+                        "Demo",
+                        &[
+                            ("Init", "THIS.Formatted = DTOC(THIS.Value)"),
+                            ("InteractiveChange", "THIS.Formatted = DTOC(THIS.Value, 1)"),
+                        ],
+                    ),
+                    &[("value", value), ("formatted", "''")],
+                )
+            })
+            .collect(),
+        );
+
+        for (index, name, expected) in [
+            (0, "Today", None),
+            (1, "Blank", Some(VfpDate::BLANK)),
+            (2, "GroupedBlank", Some(VfpDate::BLANK)),
+            (3, "LeapDay", VfpDate::new(2024, 2, 29)),
+        ] {
+            let receiver = session.child(FormObject::ROOT, name).unwrap();
+            let FormProperty::Date(date) = session.typed_property(receiver, "Value").unwrap()
+            else {
+                panic!("{name}.Value should be a date");
+            };
+            assert_eq!(date, expected.unwrap_or(date));
+            if expected.is_none() {
+                assert!(!date.is_blank());
+            }
+            let mut context = MathDateContext::default();
+            let args = [MathDateValue::Date(date), MathDateValue::Number(1.0)];
+            let MathDateValue::Character(formatted) =
+                eval_math_date_function("DTOC", &args[..1], &mut context).unwrap()
+            else {
+                panic!("expected formatted date");
+            };
+            assert!(
+                matches!(session.property(receiver, "Formatted"), Ok(FormValue::Character(text)) if text == formatted)
+            );
+            session.dispatch(index, "InteractiveChange").unwrap();
+            let bytes = date.to_prg_bytes().unwrap();
+            assert!(
+                matches!(session.property(receiver, "Formatted"), Ok(FormValue::Character(text)) if text.as_bytes() == bytes)
+            );
+        }
     }
 
     #[test]
@@ -3416,7 +3683,7 @@ mod tests {
             alias: alias.into(),
             path: None,
             bytes: editor.finish(),
-            memo,
+            memo: Some(memo.into()),
         }
     }
 
@@ -3430,6 +3697,7 @@ mod tests {
             LoadedForm {
                 form,
                 formset: None,
+                source_path: None,
                 controls,
                 bindings,
                 initial_alias: Some(initial_alias.into()),
@@ -3745,18 +4013,22 @@ mod tests {
     #[test]
     fn failed_form_open_unwinds_all_new_work_areas() {
         let data = DataSession::default();
-        data.bind(
-            "existing",
-            customer_cursor("existing", &["Retained"]).table().unwrap(),
-        )
-        .unwrap();
+        let existing = customer_cursor("existing", &["Retained"]);
+        data.bind("existing", existing.table().unwrap()).unwrap();
         let execution = Rc::new(RefCell::new(FormExecution::with_data_session(data.clone())));
         let result = Session::open(
             LoadedForm {
-                form: object("Demo", "form", "", &[("Init", "ERROR 12")]),
+                form: object(
+                    "Demo",
+                    "form",
+                    "",
+                    &[("Init", "IF NOT EMPTY(existing.notes)\nERROR 12\nENDIF")],
+                ),
                 formset: None,
+                source_path: None,
                 controls: Vec::new(),
                 bindings: vec![
+                    existing,
                     customer_cursor("one", &["New"]),
                     customer_cursor("two", &["New"]),
                 ],
@@ -3766,11 +4038,18 @@ mod tests {
             },
             execution,
         );
-        assert!(result.is_err());
+        let Err(error) = result else {
+            panic!("expected Init to fail after reading the reused cursor's memo");
+        };
+        assert!(error.contains("12"), "{error}");
         assert!(data.table("one").is_none());
         assert!(data.table("two").is_none());
         assert_eq!(data.open_work_areas().len(), 1);
         assert!(data.open_work_areas()[0].selected);
+        let error = heritage_foxpro::prg::CommandSession::with_data_session(data)
+            .execute("? existing.notes", &mut std::io::sink())
+            .unwrap_err();
+        assert!(error.message().contains("truncated file header"));
     }
 
     #[test]

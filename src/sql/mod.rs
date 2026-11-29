@@ -19,10 +19,13 @@ use crate::data_session::{DataSession, EngineBehavior};
 
 use crate::dbf;
 use crate::prg::stdlib::arrays::{ArrayValue, VfpArray};
+use crate::prg::stdlib::math_date::{VfpDate, VfpDateTime};
 use crate::text::decode_windows_1252;
 
 const MAX_CELLS: usize = 2_000_000;
 const MAX_TEXT_BYTES: usize = 32 * 1024 * 1024;
+
+type VariableLookup<'a> = dyn Fn(&str) -> Option<ArrayValue> + 'a;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Column {
@@ -36,6 +39,7 @@ pub struct Column {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Value {
     Null,
+    /// Character bytes, or YYYYMMDDHHMMSSmmm bytes in a DateTime column.
     Text(Vec<u8>),
     /// A decimal number in units of 1/10,000.
     Number(i128),
@@ -147,6 +151,9 @@ impl Relation {
                         editor.set(row, name, if *flag { b"T" } else { b"F" }, false)?
                     }
                     (b'D', Value::Date(date)) => editor.set(row, name, date, false)?,
+                    (b'T', Value::Text(bytes)) => {
+                        editor.set(row, name, &datetime_to_dbf(bytes)?, false)?
+                    }
                     (b'Y', Value::Currency(units)) => {
                         editor.set(row, name, &units.to_le_bytes(), false)?
                     }
@@ -185,6 +192,12 @@ impl Relation {
         for (index, value) in self.rows.iter().flatten().enumerate() {
             let value = match value {
                 Value::Null => ArrayValue::Null,
+                Value::Text(bytes) if self.columns[index % columns].kind == b'T' => {
+                    let datetime = bytes
+                        .get(..14)
+                        .ok_or_else(|| SqlError("invalid SQL DateTime".into()))?;
+                    ArrayValue::DateTime(datetime.try_into().expect("DateTime array width"))
+                }
                 Value::Text(bytes) => ArrayValue::Character(decode_windows_1252(bytes).into()),
                 Value::Number(units) => ArrayValue::Number(*units as f64 / 10_000.0),
                 Value::Currency(units) => ArrayValue::Currency(*units),
@@ -309,6 +322,7 @@ fn materialize(table: &dbf::Table<'_>, name: &str, deleted: bool) -> Result<Rela
                             .map_err(|reason| fail(&format!("{}: {reason}", field.name)))?,
                     ),
                     b'D' => Value::Date(raw.try_into().map_err(|_| fail("invalid Date width"))?),
+                    b'T' => Value::Text(datetime_from_dbf(raw).map_err(fail)?),
                     _ => Value::Text(raw.to_vec()),
                 },
                 dbf::Value::Integer(value) => Value::Number(i128::from(value) * 10_000),
@@ -445,7 +459,7 @@ impl Select {
 
     /// Execute with SET DELETED OFF.
     pub fn execute(&self, catalog: &Catalog) -> Result<Relation, SqlError> {
-        self.execute_with_settings(catalog, false, EngineBehavior::V90)
+        self.execute_with_settings(catalog, false, EngineBehavior::V90, None)
     }
 
     /// Execute using the session's SET DELETED setting at query start.
@@ -455,7 +469,17 @@ impl Select {
         data: &DataSession,
     ) -> Result<Relation, SqlError> {
         let (deleted, behavior) = data.sql_settings();
-        self.execute_with_settings(catalog, deleted, behavior)
+        self.execute_with_settings(catalog, deleted, behavior, None)
+    }
+
+    pub(crate) fn execute_with_variables(
+        &self,
+        catalog: &Catalog,
+        data: &DataSession,
+        variables: &VariableLookup<'_>,
+    ) -> Result<Relation, SqlError> {
+        let (deleted, behavior) = data.sql_settings();
+        self.execute_with_settings(catalog, deleted, behavior, Some(variables))
     }
 
     /// Execute a query and prepare its output for a host.
@@ -484,10 +508,74 @@ impl Select {
         catalog: &Catalog,
         deleted: bool,
         behavior: EngineBehavior,
+        variables: Option<&VariableLookup<'_>>,
     ) -> Result<Relation, SqlError> {
         let tables = catalog.materialize(self.tables(), deleted)?;
-        execution::execute(&self.0, &tables, behavior).map_err(SqlError)
+        execution::execute(&self.0, &tables, behavior, variables).map_err(SqlError)
     }
+}
+
+fn datetime_from_dbf(raw: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let bytes: [u8; 8] = raw.try_into().map_err(|_| "invalid DateTime width")?;
+    let [day, time] = bytes
+        .as_chunks::<4>()
+        .0
+        .try_into()
+        .expect("DateTime field width");
+    let date = VfpDate::from_julian_day(i32::from_le_bytes(day));
+    let milliseconds = u32::from_le_bytes(time);
+    let seconds = milliseconds / 1000;
+    let datetime = date
+        .and_then(|date| VfpDateTime::new(date, seconds))
+        .ok_or("invalid DateTime value")?;
+    if datetime.date.is_blank() {
+        return Ok(vec![b' '; 17]);
+    }
+    let mut bytes = datetime
+        .date
+        .to_prg_bytes()
+        .ok_or("invalid DateTime date")?
+        .to_vec();
+    bytes.extend_from_slice(
+        format!(
+            "{:02}{:02}{:02}{:03}",
+            seconds / 3600,
+            seconds / 60 % 60,
+            seconds % 60,
+            milliseconds % 1000
+        )
+        .as_bytes(),
+    );
+    Ok(bytes)
+}
+
+pub(crate) fn datetime_to_dbf(bytes: &[u8]) -> Result<[u8; 8], &'static str> {
+    let bytes: &[u8; 17] = bytes.try_into().map_err(|_| "invalid SQL DateTime width")?;
+    if bytes == &[b' '; 17] {
+        return Ok([0; 8]);
+    }
+    let date = VfpDate::from_prg_bytes(bytes[..8].try_into().expect("DateTime date width"))
+        .filter(|date| !date.is_blank())
+        .and_then(VfpDate::to_julian_day)
+        .ok_or("invalid SQL DateTime date")?;
+    let parse = |range: std::ops::Range<usize>| {
+        std::str::from_utf8(&bytes[range]).ok()?.parse::<u32>().ok()
+    };
+    let milliseconds = (|| {
+        let (hour, minute, second, ms) = (
+            parse(8..10)?,
+            parse(10..12)?,
+            parse(12..14)?,
+            parse(14..17)?,
+        );
+        (hour < 24 && minute < 60 && second < 60 && ms < 1000)
+            .then_some(((hour * 60 + minute) * 60 + second) * 1000 + ms)
+    })()
+    .ok_or("invalid SQL DateTime time")?;
+    let mut raw = [0; 8];
+    raw[..4].copy_from_slice(&date.to_le_bytes());
+    raw[4..].copy_from_slice(&milliseconds.to_le_bytes());
+    Ok(raw)
 }
 
 fn decimal(raw: &[u8]) -> Result<i128, &'static str> {

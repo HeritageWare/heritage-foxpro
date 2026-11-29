@@ -13,7 +13,7 @@ use super::{
     standard_functions::{
         MAX_LIVE_CELLS, array_cell, array_error, array_value, make_array, set_array_cell,
     },
-    stdlib::arrays::{ArrayError, VfpArray},
+    stdlib::arrays::{ArrayError, MemberKind, VfpArray},
     stdlib::math_date::{VfpDate, VfpDateTime},
     syntax::{self, Command, Statement},
 };
@@ -50,6 +50,7 @@ impl Hash for FormReference {
 #[derive(Clone, Default)]
 pub(super) struct FormMembers {
     arrays: HashMap<String, FormArray>,
+    live_properties: HashMap<String, Value>,
     ole_properties: HashMap<String, Value>,
     nodes: Option<ObjectId>,
 }
@@ -58,6 +59,18 @@ pub(super) struct FormMembers {
 struct FormArray {
     values: Arc<VfpArray>,
     inferred: bool,
+}
+
+impl FormMembers {
+    fn check_capacity(&self, name: &str, line: usize) -> Result<(), Error> {
+        if self.arrays.len() + self.live_properties.len() >= super::objects::MAX_MEMBERS
+            && !self.arrays.contains_key(name)
+            && !self.live_properties.contains_key(name)
+        {
+            return Err(Error::new(line, "form property limit exceeded"));
+        }
+        Ok(())
+    }
 }
 
 fn ole_property(name: &str) -> bool {
@@ -95,37 +108,147 @@ impl Runtime<'_, '_, '_> {
 
     pub(super) fn form_array_operand(
         &mut self,
-        object: FormObject,
+        reference: &FormReference,
         name: &str,
         line: usize,
-    ) -> Result<Value, Error> {
-        let reference = self.form_reference(object, line)?;
-        if let Some(array) = self.form_array(&reference, name) {
-            return Ok(Value::Array(Arc::clone(array)));
+    ) -> Result<Arc<VfpArray>, Error> {
+        if let Some(array) = self.form_array(reference, name) {
+            return Ok(Arc::clone(array));
+        }
+        if self.live_form_property(reference, name).is_some() {
+            return Err(array_error(line, ArrayError::InvalidArgument));
         }
         let host = &*self.form_host(line)?.host;
-        let initial = host.property(object, &indexed_form_property(name, 1, None));
-        if initial.is_err() && !matches!(host.property(object, name), Ok(FormValue::Logical(false)))
+        let initial = host.property(reference.0, &indexed_form_property(name, 1, None));
+        if initial.is_err()
+            && !matches!(
+                host.property(reference.0, name),
+                Ok(FormValue::Logical(false))
+            )
         {
             return Err(array_error(line, ArrayError::InvalidArgument));
         }
         // A form's array declaration may be exposed as a logical-false
         // placeholder. Materialize its first cell before ALEN or DIMENSION.
-        self.add_form_array(reference.clone(), name, 1, 0, true, line)?;
+        let mut values = VfpArray::new(1, 0).map_err(|error| array_error(line, error))?;
         if let Ok(initial) = initial {
-            self.store_form_array_element(
-                reference.clone(),
-                name,
-                1,
-                None,
-                initial.into_value(),
-                line,
-            )?;
+            let initial = array_value(initial.into_value(), line)?;
+            set_array_cell(&mut values, 1, None, initial)
+                .map_err(|error| array_error(line, error))?;
         }
-        Ok(Value::Array(Arc::clone(
-            self.form_array(&reference, name)
-                .expect("form array property"),
-        )))
+        let values = Arc::new(values);
+        self.store_form_array(reference.clone(), name, Arc::clone(&values), true, line)?;
+        Ok(values)
+    }
+
+    pub(super) fn form_array_mut(
+        &mut self,
+        object: &FormReference,
+        name: &str,
+        line: usize,
+    ) -> Result<&mut Arc<VfpArray>, Error> {
+        if self.form_array(object, name).is_none() {
+            self.form_array_operand(object, name, line)?;
+        }
+        Ok(&mut self
+            .objects
+            .form_members_mut(object.clone(), line)?
+            .arrays
+            .get_mut(name)
+            .expect("form array property")
+            .values)
+    }
+
+    pub(super) fn live_form_property(&self, object: &FormReference, name: &str) -> Option<Value> {
+        let members = self.objects.form_members.get(object)?;
+        members
+            .arrays
+            .get(name)
+            .map(|array| Value::Array(Arc::clone(&array.values)))
+            .or_else(|| members.live_properties.get(name).cloned())
+    }
+
+    pub(super) fn form_member_metadata(
+        &mut self,
+        object: &FormReference,
+        line: usize,
+    ) -> Result<Vec<(String, MemberKind)>, Error> {
+        const PROPERTIES: &[&str] = &[
+            "NAME",
+            "CLASS",
+            "BASECLASS",
+            "CLASSLIBRARY",
+            "CAPTION",
+            "VALUE",
+            "CONTROLCOUNT",
+            "CONTROLS",
+            "ENABLED",
+            "HEIGHT",
+            "LEFT",
+            "TOP",
+            "VISIBLE",
+            "WIDTH",
+            "TAG",
+        ];
+        self.check_receiver(object.0, &object.1, line)?;
+        let host = &*self.form_host(line)?.host;
+        let mut members = PROPERTIES
+            .iter()
+            .filter(|name| host.property(object.0, name).is_ok())
+            .map(|&name| (name.to_owned(), MemberKind::Property))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        if host.parent(object.0).is_some() {
+            members.insert("PARENT".into(), MemberKind::Property);
+        }
+        if let Some(form) = self.objects.form_members.get(object) {
+            members.extend(
+                form.arrays
+                    .keys()
+                    .cloned()
+                    .map(|name| (name, MemberKind::Property)),
+            );
+            members.extend(
+                form.live_properties
+                    .keys()
+                    .cloned()
+                    .map(|name| (name, MemberKind::Object)),
+            );
+        }
+        Ok(members.into_iter().collect())
+    }
+
+    pub(super) fn set_form_property(
+        &mut self,
+        object: FormObject,
+        name: &str,
+        value: Value,
+        line: usize,
+    ) -> Result<(), Error> {
+        let reference = self.form_reference(object, line)?;
+        let live = matches!(
+            value,
+            Value::Object(_) | Value::FormObject(..) | Value::Array(_)
+        );
+        if live {
+            self.objects
+                .form_members_mut(reference.clone(), line)?
+                .check_capacity(name, line)?;
+        }
+        self.form_host(line)?
+            .host
+            .set_property(object, name, FormValue::from_value(value.clone()))
+            .map_err(|message| Error::new(line, message))?;
+        if let Value::Array(values) = value {
+            self.store_form_array(reference, name, values, false, line)?;
+        } else if let Some(members) = self.objects.form_members.get_mut(&reference) {
+            members.arrays.remove(name);
+            if live {
+                members.live_properties.insert(name.to_owned(), value);
+            } else {
+                members.live_properties.remove(name);
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn dimension_form_array(
@@ -164,11 +287,23 @@ impl Runtime<'_, '_, '_> {
         let Value::Array(values) = make_array(rows, columns, line)? else {
             unreachable!();
         };
-        let arrays = &mut self.objects.form_members_mut(object, line)?.arrays;
-        if arrays.len() >= super::objects::MAX_MEMBERS {
-            return Err(Error::new(line, "form array property limit exceeded"));
-        }
-        arrays.insert(name.to_owned(), FormArray { values, inferred });
+        self.store_form_array(object, name, values, inferred, line)
+    }
+
+    pub(super) fn store_form_array(
+        &mut self,
+        object: FormReference,
+        name: &str,
+        values: Arc<VfpArray>,
+        inferred: bool,
+        line: usize,
+    ) -> Result<(), Error> {
+        let members = self.objects.form_members_mut(object, line)?;
+        members.check_capacity(name, line)?;
+        members.live_properties.remove(name);
+        members
+            .arrays
+            .insert(name.to_owned(), FormArray { values, inferred });
         Ok(())
     }
 
@@ -187,6 +322,9 @@ impl Runtime<'_, '_, '_> {
             return Err(fail(ArrayError::SubscriptOutOfRange));
         }
         if self.form_array(&object, name).is_none() {
+            if self.live_form_property(&object, name).is_some() {
+                return Err(fail(ArrayError::InvalidArgument));
+            }
             // The form host exposes persisted array elements as scalar properties.
             // Reserved3 declarations are currently exposed as logical false.
             let host = &*self.form_host(line)?.host;
@@ -225,12 +363,30 @@ impl Runtime<'_, '_, '_> {
         if let Some(array) = self.form_array(&reference, name) {
             return array_cell(array, row, column, line);
         }
+        if self.live_form_property(&reference, name).is_some() {
+            return Err(array_error(line, ArrayError::InvalidArgument));
+        }
         let property = indexed_form_property(name, row, column);
-        self.form_host(line)?
-            .host
-            .typed_property(object, &property)
-            .map_err(|message| Error::new(line, message))?
-            .into_value(line)
+        let host = &*self.form_host(line)?.host;
+        match host.typed_property(object, &property) {
+            Ok(value) => return value.into_value(line),
+            Err(message) if matches!(host.property(object, name), Ok(value) if !matches!(value, FormValue::Logical(false))) =>
+            {
+                return Err(Error::new(line, message));
+            }
+            Err(_) => {}
+        }
+        if row != 1 || column.is_some() {
+            return Err(array_error(line, ArrayError::SubscriptOutOfRange));
+        }
+        self.add_form_array(reference.clone(), name, 1, 0, true, line)?;
+        array_cell(
+            self.form_array(&reference, name)
+                .expect("form array property"),
+            row,
+            column,
+            line,
+        )
     }
 
     pub(super) fn ole_member(
@@ -444,6 +600,11 @@ use crate::data_session::DataSession;
 /// Object lookup, live properties and native controls provided by a form session.
 pub trait FormHost {
     fn data_session(&self) -> Option<DataSession> {
+        None
+    }
+
+    /// Source file associated with the live form, when available.
+    fn source_path(&self) -> Option<&str> {
         None
     }
 

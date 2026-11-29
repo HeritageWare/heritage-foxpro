@@ -13,10 +13,46 @@ pub struct Method<'a> {
 }
 
 impl Method<'_> {
-    pub fn compile(self) -> Result<FormMethod, String> {
+    pub fn compile(self, include_file: &str, formset: bool) -> Result<FormMethod, String> {
         let mut script = String::new();
+        if !include_file.is_empty()
+            && !self
+                .lines
+                .iter()
+                .any(|(_, text)| includes(text, include_file))
+        {
+            if include_file.contains('"') || include_file.chars().any(char::is_control) {
+                return Err("invalid form include file name".into());
+            }
+            script.push_str(&format!("#INCLUDE \"{include_file}\"\n"));
+        }
+        if formset {
+            // The shared PRG executor resolves both keywords to the primary form.
+            script.push_str("#DEFINE THISFORMSET THISFORM.Parent\n");
+        }
         let mut line = self.declaration + 1;
+        let mut text_block = false;
         for (number, text) in self.lines {
+            let (code, _) = text.split_once("&&").unwrap_or((text, ""));
+            let code = code.trim_ascii_end();
+            let mut words = code.split_ascii_whitespace();
+            let verb = words.next().unwrap_or("");
+            let text = if text_block {
+                text_block = !code.eq_ignore_ascii_case("ENDTEXT");
+                text
+            } else if formset
+                && verb.eq_ignore_ascii_case("RELEASE")
+                && words
+                    .next()
+                    .is_some_and(|word| word.eq_ignore_ascii_case("THISFORMSET"))
+                && words.next().is_none()
+            {
+                "RELEASE THISFORM"
+            } else {
+                text_block = verb.eq_ignore_ascii_case("TEXT")
+                    && !words.next().is_some_and(|word| word.starts_with('='));
+                text
+            };
             if script
                 .len()
                 .saturating_add(number - line)
@@ -34,6 +70,29 @@ impl Method<'_> {
         }
         FormMethod::compile(script).map_err(|error| error.to_string())
     }
+}
+
+fn includes(line: &str, include_file: &str) -> bool {
+    let Some(directive) = line.trim_ascii_start().strip_prefix('#') else {
+        return false;
+    };
+    let Some((command, args)) = directive.trim_ascii_start().split_once(char::is_whitespace) else {
+        return false;
+    };
+    if !command.eq_ignore_ascii_case("include") {
+        return false;
+    }
+    let args = args.trim_ascii_start();
+    let path = match args.as_bytes().first() {
+        Some(b'"' | b'\'') => args[1..].split_once(char::from(args.as_bytes()[0])),
+        Some(b'[') => args[1..].split_once(']'),
+        _ => Some(args.split_once("&&").unwrap_or((args, ""))),
+    };
+    path.is_some_and(|(path, _)| {
+        path.trim_ascii_end()
+            .replace('\\', "/")
+            .eq_ignore_ascii_case(&include_file.replace('\\', "/"))
+    })
 }
 
 pub fn method<'a>(source: &'a str, event: &str) -> Result<Option<Method<'a>>, String> {
@@ -160,7 +219,7 @@ mod tests {
         let selected = method(source, "InteractiveChange").unwrap().unwrap();
         assert_eq!(selected.lines.len(), 6);
         assert_eq!(selected.lines[1].1, "THIS.AddItem(\"café\")");
-        assert!(selected.compile().is_ok());
+        assert!(selected.compile("", false).is_ok());
         assert!(
             method("PROCEDURE Init\nENDPROC", "Click")
                 .unwrap()

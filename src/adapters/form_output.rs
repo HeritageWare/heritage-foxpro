@@ -1241,6 +1241,7 @@ mod tests {
             class: class.into(),
             class_location: String::new(),
             parent: String::new(),
+            include_file: String::new(),
             methods: String::new(),
             inherited_methods: Vec::new(),
             properties: [("width", "100"), ("height", "20")]

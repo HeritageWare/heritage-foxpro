@@ -1112,3 +1112,199 @@ fn vfp9_object_array_properties_support_both_subscript_forms() {
     "#;
     assert_eq!(output(source), "\r\n8 L\r\nsecond third 2 N");
 }
+
+#[test]
+fn vfp9_form_members_keep_live_values_and_accept_array_destinations() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use super::{FormHost, FormMethod, FormMethodSession, FormObject, FormValue, ProceduralState};
+
+    struct Form {
+        identity: Arc<()>,
+        properties: HashMap<String, FormValue>,
+    }
+
+    impl FormHost for Form {
+        fn source_path(&self) -> Option<&str> {
+            Some("forms/dialog.scx")
+        }
+
+        fn identity(&self) -> &Arc<()> {
+            &self.identity
+        }
+
+        fn parent(&self, _: FormObject) -> Option<FormObject> {
+            None
+        }
+
+        fn child(&self, _: FormObject, _: &str) -> Option<FormObject> {
+            None
+        }
+
+        fn property(&self, _: FormObject, name: &str) -> Result<FormValue, String> {
+            self.properties
+                .get(name)
+                .cloned()
+                .ok_or_else(|| format!("unknown form property {name}"))
+        }
+
+        fn set_property(
+            &mut self,
+            _: FormObject,
+            name: &str,
+            value: FormValue,
+        ) -> Result<(), String> {
+            *self
+                .properties
+                .get_mut(name)
+                .ok_or_else(|| format!("unknown form property {name}"))? = value;
+            Ok(())
+        }
+
+        fn method(&mut self, _: FormObject, _: &str) -> Result<Option<FormMethod>, String> {
+            Ok(None)
+        }
+
+        fn native_method(
+            &mut self,
+            _: FormObject,
+            _: &str,
+            _: &[FormValue],
+        ) -> Result<bool, String> {
+            Ok(false)
+        }
+
+        fn released(&self) -> bool {
+            false
+        }
+    }
+
+    let mut form = Form {
+        identity: Arc::new(()),
+        properties: HashMap::from([
+            ("CAPTION".into(), FormValue::Character("Dialog".into())),
+            ("OOBJ".into(), FormValue::Null),
+            ("REFERENCE".into(), FormValue::Null),
+            ("PAYLOAD".into(), FormValue::Null),
+        ]),
+    };
+    let mut procedural = ProceduralState::default();
+    let mut bytes = Vec::new();
+    let mut run = |source: &str, form: &mut Form| {
+        FormMethod::compile(source.into())
+            .unwrap()
+            .run_in_session(
+                "Activate",
+                None,
+                false,
+                FormObject::ROOT,
+                FormMethodSession {
+                    procedural: &mut procedural,
+                    host: None,
+                    output: &mut bytes,
+                    objects: form,
+                },
+            )
+            .unwrap();
+    };
+    run(
+        r#"
+        THIS.oObj = CREATEOBJECT("Collection")
+        THIS.oObj.Add("entry")
+        THIS.reference = THIS
+        LOCAL ARRAY payload[1]
+        payload[1] = 19
+        THIS.payload = m.payload
+        ? THIS.oObj.Count, THIS.reference.Caption, THIS.payload[1], VARTYPE(THIS.myButtons[1])
+        ? SYS(1271, THISFORM), SYS(1271, THIS.oObj)
+        CREATE CURSOR stock (id I, title C(10))
+        INSERT INTO stock VALUES (2, "second")
+        INSERT INTO stock VALUES (1, "first")
+        ? AFIELDS(THIS.aStruct), THIS.aStruct[1,1], AUSED(THIS.aUsed), THIS.aUsed[1,1]
+        ? AMEMBERS(THIS.aProps, THIS) > 0, ASCAN(THIS.aProps, "CAPTION") > 0
+        ? AMEMBERS(THIS.aObjects, THIS, 2), THIS.aObjects[1], AMEMBERS(THIS.aCollection, THIS.oObj) > 0
+        SELECT id, title FROM stock ORDER BY id INTO ARRAY THISFORM . aRows NOFILTER
+        ? _TALLY, ALEN(THIS.aRows, 2), ALLTRIM(THIS.aRows[1,2])
+        SELECT id FROM stock WHERE id < 0 INTO ARRAY THIS.aRows
+        ? _TALLY, ALEN(THIS.aRows, 2), THIS.aRows[2,1]
+        ? ALINES(THIS.aLines, "c" + CHR(10) + "a" + CHR(10) + "b"), ASORT(THIS.aLines), ASCAN(THIS.aLines, "b")
+        ? ACOPY(THIS.aLines, THIS.aCopy), ADEL(THIS.aCopy, 1), AINS(THIS.aCopy, 2), THIS.aCopy[1], VARTYPE(THIS.aCopy[2])
+        ? ACOPY(THIS.aLines, THISFORM.aLines, 1, 2, 2), THIS.aLines[2], THIS.aLines[3]
+        "#,
+        &mut form,
+    );
+    assert!(matches!(form.properties["OOBJ"], FormValue::Null));
+    assert!(matches!(form.properties["REFERENCE"], FormValue::Null));
+    assert!(matches!(form.properties["PAYLOAD"], FormValue::Null));
+    run(
+        r#"
+        ? THIS.oObj.Item(1), THIS.aRows[1,1], ALEN(THIS.myButtons)
+        THIS.oObj = "replaced"
+        THIS.payload = .NULL.
+        ? THIS.oObj, ISNULL(THIS.payload)
+        "#,
+        &mut form,
+    );
+    let mut other_form = Form {
+        identity: Arc::new(()),
+        properties: HashMap::from([("OOBJ".into(), FormValue::Null)]),
+    };
+    run(
+        "? ISNULL(THIS.oObj), VARTYPE(THIS.myButtons[1])",
+        &mut other_form,
+    );
+    assert_eq!(bytes, b"\r\n1 Dialog 19 L\r\nforms/dialog.scx .F.\r\n2 ID 1 STOCK\r\n.T. .T.\r\n2 OOBJ .T.\r\n2 2 first\r\n0 2 2\r\n3 1 2\r\n3 1 1 b L\r\n2 a b\r\nentry 1 1\r\nreplaced .T.\r\n.T. L");
+}
+
+#[test]
+fn vfp9_dll_declarations_can_break_before_the_library_clause_in_class_methods() {
+    let source = r#"
+        DECLARE values[2], ;
+            numbers[1]
+        values[2] = 5
+        numbers[1] = 6
+        instance = CREATEOBJECT("Example")
+        ? instance.CallApi(), values[2], numbers[1]
+        RETURN
+        DEFINE CLASS Example AS Custom
+            PROTECTED nKey = 7
+            HIDDEN nMarker = 2
+            PROTECTED nKey, nMarker
+            PROCEDURE CallApi
+                RETURN THIS.GetValue() + THIS.ApiCode()
+            ENDPROC
+            PROTECTED PROCEDURE GetValue
+                RETURN THIS.nKey + THIS.nMarker
+            ENDPROC
+            HIDDEN FUNCTION ApiCode
+                DECLARE INTEGER mciSendString ;
+                    IN WinMM.DLL AS sendCommand STRING cCmd, ;
+                    STRING @cRet, INTEGER nLen, INTEGER hInst
+                DECLARE getMessage IN ;
+                    user32.dll @STRING text, INTEGER size
+                buffer = "initial"
+                RETURN sendCommand("status", @buffer, 16, 0) + getMessage(@buffer, 16)
+            ENDFUNC
+        ENDDEFINE
+    "#;
+    assert_eq!(output(source), "\r\n9 5 6");
+}
+
+#[test]
+fn vfp9_headless_cursor_commands_operators_and_date_textbox_values() {
+    assert_eq!(
+        output(
+            r#"
+        WAIT CLEAR
+        ? EMPTY(SYS(2002)), EMPTY(SYS(2002, 1)), SYS(1271, CREATEOBJECT("Custom"))
+        ? 2 => 2, 2 =< 2, 3 =< 2, 1 => 2
+        SET DATE AMERICAN
+        SET CENTURY OFF
+        ? "[" + DTOC("") + "]", DTOC("{}") == DTOC({}), DTOC(.F., 1) == SPACE(8)
+        ? DTOC("{^2026-01-15}"), DTOC("{^2026-01-15}", 1), DTOC(DATETIME(2026, 1, 15, 8, 30, 0), 1)
+        "#
+        ),
+        "\r\n.T. .T. .F.\r\n.T. .T. .F. .F.\r\n[  /  /  ] .T. .T.\r\n01/15/26 20260115 20260115"
+    );
+}

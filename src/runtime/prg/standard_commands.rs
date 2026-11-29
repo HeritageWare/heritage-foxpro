@@ -121,6 +121,14 @@ impl Runtime<'_, '_, '_> {
             StandardCommand::Private(names) => self.private_variables(names),
             StandardCommand::Public(names) => self.public_variables(names, line)?,
             StandardCommand::ReleaseVariables(names) => self.release_variables(names),
+            StandardCommand::ReleaseLibraries { class, paths } => {
+                for path in paths {
+                    let Value::Character(path) = self.eval(path)? else {
+                        return Err(Error::new(line, "library path must be character data"));
+                    };
+                    self.release_library(*class, &path);
+                }
+            }
             StandardCommand::Session(command) => self.run_session_command(command, line)?,
             StandardCommand::CreateCursor => self.create_cursor(&statement.source, line)?,
             StandardCommand::Use {
@@ -221,7 +229,10 @@ impl Runtime<'_, '_, '_> {
                 path,
                 additive,
             } => {
-                self.set_library(*class, path, *additive, line)?;
+                let Value::Character(path) = self.eval(path)? else {
+                    return Err(Error::new(line, "expected a character library path"));
+                };
+                self.set_library(*class, &path, *additive, line)?;
             }
             StandardCommand::Aggregate(spec) => self.aggregate(spec, line)?,
             StandardCommand::Scatter(spec) => self.scatter(spec, line)?,
@@ -434,17 +445,7 @@ impl Runtime<'_, '_, '_> {
             update_libraries(&mut self.standard.class_libraries, path, library, additive);
         } else {
             let source = Arc::clone(&self.program.name);
-            let input = if let Some(host) = self.host.as_deref_mut() {
-                host.read_class_library(path, &source)
-                    .map_err(|err| Error::new(line, err))?
-            } else {
-                let bytes = filesys::filetostr(&self.file_workspace(line)?, path)
-                    .map_err(|err| Error::new(line, err.to_string()))?;
-                super::ClassLibrary::Program(super::ProjectSource {
-                    name: path.into(),
-                    source: decode_windows_1252(&bytes),
-                })
-            };
+            let input = self.read_procedure_library(path, &source, line)?;
             let (name, source, program) = match input {
                 super::ClassLibrary::Program(program) => {
                     let expanded = match &mut self.host {
@@ -470,9 +471,78 @@ impl Runtime<'_, '_, '_> {
                 name.into(),
                 program.routines,
             ));
+            self.objects
+                .register(&frame, program.classes, false, line)?;
             update_libraries(&mut self.standard.procedures, path, frame, additive);
         }
         Ok(())
+    }
+
+    fn release_library(&mut self, class: bool, requested: &str) {
+        let requested = requested.replace('\\', "/");
+        let keep = |path: &str, resolved: &str| {
+            !library_matches(&requested, path) && !library_matches(&requested, resolved)
+        };
+        if class {
+            self.standard
+                .class_libraries
+                .retain(|(path, resolved)| keep(path, resolved));
+        } else {
+            self.standard
+                .procedures
+                .retain(|(path, frame)| keep(path, &frame.name));
+        }
+    }
+
+    fn read_procedure_library(
+        &mut self,
+        path: &str,
+        source: &str,
+        line: usize,
+    ) -> Result<super::ClassLibrary, Error> {
+        let normalized = path.replace('\\', "/");
+        let operand = Path::new(&normalized);
+        let relative = if operand.is_absolute() {
+            self.workspace_root()
+                .and_then(|root| operand.strip_prefix(root).ok())
+                .and_then(Path::to_str)
+        } else {
+            Some(normalized.as_str())
+        };
+        let mut read = |path: &str| {
+            if let Some(host) = self.host.as_deref_mut() {
+                return host
+                    .read_class_library(path, source)
+                    .map_err(|err| Error::new(line, err));
+            }
+            let bytes = filesys::filetostr(&self.file_workspace(line)?, path)
+                .map_err(|err| Error::new(line, err.to_string()))?;
+            Ok(super::ClassLibrary::Program(super::ProjectSource {
+                name: path.into(),
+                source: decode_windows_1252(&bytes),
+            }))
+        };
+        let original = match read(path) {
+            Ok(library) => return Ok(library),
+            Err(error) => error,
+        };
+        if let Some(relative) = relative {
+            if relative != path
+                && let Ok(library) = read(relative)
+            {
+                return Ok(library);
+            }
+            if let Some((prefix, suffix)) = relative.split_once('/')
+                && prefix.eq_ignore_ascii_case("samples")
+                && Path::new(suffix)
+                    .components()
+                    .all(|part| matches!(part, Component::Normal(_)))
+                && let Ok(library) = read(suffix)
+            {
+                return Ok(library);
+            }
+        }
+        Err(original)
     }
 
     pub(super) fn text_block(
@@ -1216,6 +1286,21 @@ fn update_libraries<T>(libraries: &mut Vec<(String, T)>, path: &str, value: T, a
         libraries.clear();
     }
     libraries.push((path.into(), value));
+}
+
+fn library_matches(requested: &str, path: &str) -> bool {
+    let path = path.replace('\\', "/");
+    let candidate = if requested.contains('/') {
+        path.as_str()
+    } else {
+        path.rsplit('/').next().unwrap_or_default()
+    };
+    candidate.eq_ignore_ascii_case(requested)
+        || Path::new(requested).extension().is_none()
+            && Path::new(candidate)
+                .with_extension("")
+                .to_str()
+                .is_some_and(|stem| stem.eq_ignore_ascii_case(requested))
 }
 
 fn transfer_path(name: &str, format: CopyFormat) -> String {

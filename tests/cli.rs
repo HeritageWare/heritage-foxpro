@@ -3882,14 +3882,14 @@ fn stage_7a_form_init_runs_with_a_formset_receiver_and_inherited_defaults() {
 LOCAL ARRAY payload
 THISFORMSET.Payload = m.payload
 THISFORMSET.Caption = "Updated"
-? DODEFAULT(), Form::Activate(), THISFORMSET.Caption, ISNULL(THISFORMSET.Payload), GETCOLOR(16)
+? DODEFAULT(), Form::Activate(), THISFORMSET.Caption, ALEN(THISFORMSET.Payload), GETCOLOR(16)
 ENDPROC"#,
     ]]);
     fs::write(root.join("dialog.scx"), table).unwrap();
     fs::write(root.join("dialog.sct"), memo).unwrap();
     let result = script.invoke(&["run"], &["--data-dir", root.to_str().unwrap()]);
     assert!(result.status.success(), "{result:?}");
-    assert_eq!(result.stdout, b"\r\n.T. .T. Updated .T. 16");
+    assert_eq!(result.stdout, b"\r\n.T. .T. Updated 1 16");
 }
 
 #[test]
@@ -3993,4 +3993,263 @@ ENDPROC"#,
         result.stdout,
         b"\r\nfirst 2 O commandbutton\r\nk Title img .T. .T. O"
     );
+}
+
+#[test]
+fn stage_9a_form_init_runs_scoped_procedure_classes_and_populates_live_properties() {
+    let script = Fixture::new(
+        "entry.prg",
+        br#"
+            regfile = HOME() + "samples\classes\registry.prg"
+            SET PROCEDURE TO (m.regfile) ADDITIVE
+            DO FORM dialog.scx
+            READ EVENTS
+        "#,
+    );
+    let root = script.0.parent().unwrap();
+    fs::create_dir(root.join("Classes")).unwrap();
+    fs::write(
+        root.join("Classes/registry.prg"),
+        br#"
+            DEFINE CLASS Fixture AS Custom
+                PROTECTED nKey = 7
+                FUNCTION ReadValue
+                    RETURN THIS.ApiValue() + THIS.nKey
+                ENDFUNC
+                HIDDEN FUNCTION ApiValue
+                    DECLARE INTEGER mciSendString IN WinMM.DLL STRING cCmd, ;
+                        STRING @cRet, INTEGER nLen, INTEGER hInst
+                    buffer = ""
+                    RETURN mciSendString("status", @buffer, 16, 0)
+                ENDFUNC
+            ENDDEFINE
+        "#,
+    )
+    .unwrap();
+    fs::write(root.join("Fixture.txt"), "sample").unwrap();
+    let (table, memo) = object_pair_with_methods(&[[
+        "form",
+        "",
+        "form",
+        "Dialog",
+        "",
+        "Caption = 'Dialog'\noCollection = .NULL.\noFixture = .NULL.",
+        r#"PROCEDURE Init
+            THIS.oCollection = CREATEOBJECT("Collection")
+            THIS.oCollection.Add("entry")
+            THIS.oFixture = CREATEOBJECT("Fixture")
+            ? THIS.oCollection.Item(1), THIS.oFixture.ReadValue(), VARTYPE(THIS.myButtons[1])
+            CREATE CURSOR stock (id I, label C(10))
+            INSERT INTO stock VALUES (2, "second")
+            INSERT INTO stock VALUES (1, "first")
+            ? AFIELDS(THIS.aStruct), AMEMBERS(THIS.aProps, THIS) > 0, ADIR(THIS.aFiles, "Fixture.txt"), THIS.aFiles[1,1]
+            SELECT id, label FROM stock ORDER BY id INTO ARRAY THISFORM.aRows
+            ? ALEN(THIS.aRows, 2), ALLTRIM(THIS.aRows[1,2]), THIS.aRows[2,1] => 2, THIS.aRows[1,1] =< 1
+            WAIT CLEAR
+            ? DTOC("{^2026-01-15}", 1), EMPTY(SYS(2002, 1))
+        ENDPROC"#,
+    ]]);
+    fs::write(root.join("dialog.scx"), table).unwrap();
+    fs::write(root.join("dialog.sct"), memo).unwrap();
+    let result = script.invoke(&["run"], &["--data-dir", root.to_str().unwrap()]);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        result.stdout,
+        b"\r\nentry 7 L\r\n2 .T. 1 FIXTURE.TXT\r\n2 first .T. .T.\r\n20260115 .T."
+    );
+}
+
+#[test]
+fn release_libraries_accepts_abbreviations_expressions_and_multiple_files() {
+    let script = Fixture::new(
+        "entry.prg",
+        br#"
+LOCAL path, other
+m.path = "nested\alpha.prg"
+m.other = "beta.prg"
+SET PROCEDURE TO alpha.prg
+SET PROCEDURE TO (m.path) ADDITIVE
+SET PROCEDURE TO beta.prg ADDITIVE
+SET PROCEDURE TO gamma.prg ADDITIVE
+RELEASE PROC (m.path)
+? SET("PROCEDURE")
+RELEASE PROCEDURE alpha,(IIF(.T., m.other, "unused"))
+? SET("PROCEDURE")
+RELEASE PROCEDURES missing
+RELEASE PROCEDUR "GAMMA.PRG"
+? EMPTY(SET("PROCEDURE"))
+SET CLASSLIB TO classes.prg
+SET CLASSLIB TO extras.prg ADDITIVE
+RELEASE CLASSLIB ("classes"),extras.prg
+? EMPTY(SET("CLASSLIB"))
+proc = 3
+spare = 4
+keep = 5
+RELEASE proc, spare
+? TYPE("m.proc"), TYPE("m.spare"), m.keep
+RELEASE ALL
+? TYPE("m.keep")
+"#,
+    );
+    let root = script.0.parent().unwrap();
+    fs::create_dir(root.join("nested")).unwrap();
+    for file in ["alpha.prg", "nested/alpha.prg", "beta.prg", "gamma.prg"] {
+        fs::write(root.join(file), "PROCEDURE Sample\nRETURN 1\nENDPROC").unwrap();
+    }
+    for file in ["classes.prg", "extras.prg"] {
+        fs::write(root.join(file), "DEFINE CLASS Sample AS Custom\nENDDEFINE").unwrap();
+    }
+    let result = script.invoke(&["run"], &["--data-dir", root.to_str().unwrap()]);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        result.stdout,
+        b"\r\nalpha.prg,beta.prg,gamma.prg\r\ngamma.prg\r\n.T.\r\n.T.\r\nU U 5\r\nU"
+    );
+}
+
+#[test]
+fn application_alias_shares_autoyield_and_caption_with_vfp() {
+    let script = Fixture::new(
+        "entry.prg",
+        br#"
+? Application = _VFP, Application.AutoYield, Application.StartMode
+_VFP.AutoYield = .F.
+? application.AutoYield
+Application.AutoYield = .T.
+Application.Caption = "Updated"
+? _VFP.AutoYield, _VFP.Caption
+"#,
+    );
+    let result = script.invoke(&["run"], &[]);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(result.stdout, b"\r\n.T. .T. 0\r\n.F.\r\n.T. Updated");
+}
+
+#[test]
+fn afont_populates_memory_arrays_with_font_names_and_sizes() {
+    let script = Fixture::new(
+        "entry.prg",
+        br#"
+=AFONT(aFonts)
+? ALEN(aFonts), aFonts[1], aFonts[5]
+? AFONT(aFonts, "Arial", 8, 0), ALEN(aFonts), aFonts[9]
+? AFONT(aFonts, ""), ALEN(aFonts)
+"#,
+    );
+    let result = script.invoke(&["run"], &[]);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        result.stdout,
+        b"\r\n5 Arial Times New Roman\r\n.T. 9 24\r\n.F. 9"
+    );
+}
+
+#[test]
+fn general_fields_read_as_empty_strings() {
+    let script = Fixture::new(
+        "entry.prg",
+        br#"
+CREATE CURSOR pictures (id I, photo G)
+INSERT INTO pictures (id) VALUES (1)
+GO TOP
+? VARTYPE(pictures.photo), LEN(pictures.photo)
+"#,
+    );
+    let result = script.invoke(&["run"], &[]);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(result.stdout, b"\r\nC 0");
+}
+
+#[test]
+fn form_init_populates_font_and_filtered_customer_arrays() {
+    let script = Fixture::new("entry.prg", b"DO FORM dialog.scx\nREAD EVENTS");
+    let root = script.0.parent().unwrap();
+    let (table, memo) = object_pair_with_methods(&[[
+        "form",
+        "",
+        "form",
+        "Dialog",
+        "",
+        "Caption = 'Dialog'",
+        r#"PROCEDURE Init
+            LOCAL lcLow, lcHigh
+            lcLow = "B"
+            lcHigh = "C"
+            ? AFONT(THIS.aFonts), ALEN(THIS.aFonts), THIS.aFonts[4]
+            ? Application.ActiveForm.Name
+            CREATE CURSOR customer (company C(10), cust_id I)
+            INSERT INTO customer VALUES ("alpha", 1)
+            INSERT INTO customer VALUES ("b", 2)
+            INSERT INTO customer VALUES ("c", 3)
+            INSERT INTO customer VALUES ("delta", 4)
+            SELECT company, cust_id FROM customer ;
+                WHERE UPPER(company) => lcLow AND UPPER(company) =< lcHigh ;
+                INTO ARRAY THISFORM.aCustomers
+            ? ALEN(THISFORM.aCustomers, 1), THISFORM.aCustomers[1,2], THISFORM.aCustomers[2,2]
+        ENDPROC"#,
+    ]]);
+    fs::write(root.join("dialog.scx"), table).unwrap();
+    fs::write(root.join("dialog.sct"), memo).unwrap();
+    let result = script.invoke(&["run"], &["--data-dir", root.to_str().unwrap()]);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(result.stdout, b"\r\n.T. 5 Tahoma\r\nDialog\r\n2 2 3");
+}
+
+#[test]
+fn select_resolves_memory_values_after_join_columns() {
+    let script = Fixture::new(
+        "entry.prg",
+        br#"
+LOCAL threshold, label, day, stamp, enabled, absent
+threshold = 2
+label = "memory"
+day = {^2026-01-15}
+stamp = DATETIME(2026, 1, 15, 12, 0, 0)
+enabled = .T.
+absent = .NULL.
+CREATE CURSOR items (id I, stamp T)
+INSERT INTO items VALUES (1, DATETIME(2026, 1, 15, 10, 0, 0))
+INSERT INTO items VALUES (2, DATETIME(2026, 1, 15, 14, 0, 0))
+CREATE CURSOR labels (id I, label C(6))
+INSERT INTO labels VALUES (1, "before")
+INSERT INTO labels VALUES (2, "after")
+SELECT ALLTRIM(label) AS field_label, m.label AS mem_label, day, m.stamp AS mem_stamp ;
+    FROM items JOIN labels ON items.id = labels.id ;
+    WHERE items.id >= threshold AND enabled AND absent IS NULL AND items.stamp >= m.stamp ;
+    INTO ARRAY output
+? ALEN(output, 1), output[1,1], output[1,2], output[1,3] = day, output[1,4] = stamp
+SELECT m.stamp AS vm FROM items INTO CURSOR times
+? times.vm = m.stamp
+"#,
+    );
+    let result = script.invoke(&["run"], &[]);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(result.stdout, b"\r\n1 after memory .T. .T.\r\n.T.");
+}
+
+#[test]
+fn select_keeps_unknown_and_ambiguous_column_errors_with_memory_lookup() {
+    for (condition, error) in [
+        (".F. AND unknown = 1", "unknown SQL column UNKNOWN"),
+        ("m.unknown = 1", "unknown SQL column M.UNKNOWN"),
+        (
+            "items.local_only = 1",
+            "unknown SQL column ITEMS.LOCAL_ONLY",
+        ),
+        ("id = 2", "ambiguous SQL column ID"),
+    ] {
+        let source = format!(
+            "LOCAL id, local_only\nid = 2\nlocal_only = 1\n\
+             CREATE CURSOR items (id I)\nCREATE CURSOR labels (id I)\n\
+             SELECT items.id FROM items JOIN labels ON items.id = labels.id \
+             WHERE {condition} INTO ARRAY output"
+        );
+        let script = Fixture::new("entry.prg", source.as_bytes());
+        let result = script.invoke(&["run"], &[]);
+        assert!(!result.status.success(), "{result:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains(error),
+            "{result:?}"
+        );
+    }
 }

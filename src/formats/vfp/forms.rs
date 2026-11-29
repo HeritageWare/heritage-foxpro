@@ -7,7 +7,7 @@
 //! footer records, are omitted. Stored method source is available through the
 //! text memo profile. OLE and OLE2 payloads are skipped.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::ops::Range;
 
@@ -27,6 +27,7 @@ pub struct Object {
     pub base_class: String,
     pub name: String,
     pub parent: String,
+    pub include_file: String,
     pub properties: BTreeMap<String, String>,
     pub methods: String,
     pub inherited_methods: Vec<String>,
@@ -162,6 +163,7 @@ fn read_objects(
     let parent = field(&table, "PARENT", b'M')?;
     let properties = field(&table, "PROPERTIES", b'M')?;
     let reserved = optional_field(&table, "RESERVED3", b'M')?;
+    let include_file = optional_field(&table, "RESERVED8", b'M')?;
     let class_marker = if class_library {
         optional_field(&table, "RESERVED1", b'M')?
     } else {
@@ -176,6 +178,7 @@ fn read_objects(
     let mut objects = Vec::new();
     let mut class_roots = BTreeMap::new();
     let mut assignments_left = MAX_ASSIGNMENTS;
+    let mut header_include = String::new();
 
     for (row, record) in table.records().enumerate() {
         if record.deleted {
@@ -185,6 +188,13 @@ fn read_objects(
             Value::Bytes(value) => value.trim_ascii(),
             _ => b"",
         };
+        if row == 0
+            && !class_library
+            && platform.eq_ignore_ascii_case(b"COMMENT")
+            && let Some(field) = include_file
+        {
+            header_include = memos.read(&record, field)?.trim().to_owned();
+        }
         let windows = platform.eq_ignore_ascii_case(b"WINDOWS");
         if !(windows || platform.is_empty() || platform.eq_ignore_ascii_case(b"ALL")) {
             continue;
@@ -227,6 +237,10 @@ fn read_objects(
                 base_class: memos.read(&record, base_class)?.trim().to_owned(),
                 name: object_name.to_owned(),
                 parent,
+                include_file: include_file
+                    .map(|field| memos.read(&record, field))
+                    .transpose()?
+                    .map_or_else(String::new, |path| path.trim().to_owned()),
                 properties: saved,
                 inherited_methods: Vec::new(),
                 methods: methods
@@ -238,6 +252,27 @@ fn read_objects(
     }
     if class_library {
         retain_class_rows(&mut objects, &class_roots);
+    } else if !header_include.is_empty() {
+        let formsets: BTreeSet<_> = objects
+            .iter()
+            .map(|(_, object)| object)
+            .filter(|object| {
+                object.parent.is_empty() && object.base_class.eq_ignore_ascii_case("formset")
+            })
+            .map(|object| object.name.to_ascii_lowercase())
+            .collect();
+        for (_, object) in &mut objects {
+            if object.include_file.is_empty()
+                && ((object.base_class.eq_ignore_ascii_case("form")
+                    && (object.parent.is_empty()
+                        || formsets.contains(&object.parent.to_ascii_lowercase())))
+                    || (object.base_class.eq_ignore_ascii_case("formset")
+                        && object.parent.is_empty()))
+            {
+                memos.charge(header_include.len())?;
+                object.include_file.clone_from(&header_include);
+            }
+        }
     }
     Ok(objects)
 }
@@ -323,11 +358,16 @@ impl<'a> Memos<'a> {
         }
 
         let text = self.payload(block)?;
+        self.charge(text.len())?;
+        Ok(decode_windows_1252(text))
+    }
+
+    fn charge(&mut self, size: usize) -> Result<(), Error> {
         self.text_bytes_left = self
             .text_bytes_left
-            .checked_sub(text.len())
+            .checked_sub(size)
             .ok_or(Error::LimitExceeded("total memo text size"))?;
-        Ok(decode_windows_1252(text))
+        Ok(())
     }
 
     fn payload(&self, block: u32) -> Result<&'a [u8], Error> {
@@ -879,6 +919,77 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scx_header_include_is_a_default_for_forms_and_formsets_only() {
+        let (table, mut memo) = starter().unwrap();
+        let mut editor = dbf::Editor::new(table).unwrap();
+        for (field, value) in [
+            ("PROPERTIES", b"VERSION = 3.00".as_slice()),
+            ("RESERVED8", b" \t..\\include\\sample.h\r\n".as_slice()),
+        ] {
+            let pointer = dbf::append_memo(&mut memo, value).unwrap();
+            editor.set(0, field, &pointer, false).unwrap();
+        }
+        let table = editor.finish();
+        assert_eq!(
+            parse(&table, &memo).unwrap()[0].include_file,
+            r"..\include\sample.h"
+        );
+        assert_eq!(
+            parse_class_library(&table, &memo, false).unwrap()[0].include_file,
+            ""
+        );
+
+        let table = delete_object(table, 1).unwrap();
+        let (table, memo, _) = append_object(table, memo, "formset", "Suite", "", "").unwrap();
+        let (table, memo, _) = append_object(table, memo, "form", "Primary", "suite", "").unwrap();
+        let (table, memo, sibling) =
+            append_object(table, memo, "form", "Sibling", "Suite", "").unwrap();
+        let (table, mut memo, _) =
+            append_object(table, memo, "textbox", "Input", "Suite.Primary", "").unwrap();
+        let mut editor = dbf::Editor::new(table).unwrap();
+        let pointer = dbf::append_memo(&mut memo, b" own.h ").unwrap();
+        editor.set(sibling, "RESERVED8", &pointer, false).unwrap();
+
+        let objects = parse_with_methods(&editor.finish(), &memo).unwrap();
+        assert_eq!(
+            objects
+                .iter()
+                .map(|object| (object.name.as_str(), object.include_file.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("Suite", r"..\include\sample.h"),
+                ("Primary", r"..\include\sample.h"),
+                ("Sibling", "own.h"),
+                ("Input", "")
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_trimmed_reserved8_for_forms_and_class_libraries() {
+        for (starter, read) in [(starter(), false), (starter_class(), true)] {
+            let (dbf, mut memo) = starter.unwrap();
+            let row = indexed_objects(&dbf, &memo, false).unwrap()[0].0;
+            let pointer = dbf::append_memo(&mut memo, b"  ..\\include\\shared.h\r\n").unwrap();
+            let mut editor = dbf::Editor::new(dbf).unwrap();
+            editor.set(row, "RESERVED8", &pointer, false).unwrap();
+            let dbf = editor.finish();
+            for include_methods in [false, true] {
+                let objects = if read {
+                    parse_class_library(&dbf, &memo, include_methods).unwrap()
+                } else {
+                    indexed_objects(&dbf, &memo, include_methods)
+                        .unwrap()
+                        .into_iter()
+                        .map(|(_, object)| object)
+                        .collect()
+                };
+                assert_eq!(objects[0].include_file, "..\\include\\shared.h");
+            }
+        }
+    }
+
+    #[test]
     fn parses_reserved3_scalars_and_arrays_with_or_without_methods() {
         let (dbf, mut memo) = starter().unwrap();
         let row = indexed_objects(&dbf, &memo, false).unwrap()[0].0;
@@ -1045,6 +1156,7 @@ mod tests {
                 base_class: "form".into(),
                 name: "Café".into(),
                 parent: String::new(),
+                include_file: String::new(),
                 methods: String::new(),
                 inherited_methods: Vec::new(),
                 properties: BTreeMap::from([

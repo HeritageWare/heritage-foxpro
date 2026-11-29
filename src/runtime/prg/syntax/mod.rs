@@ -16,7 +16,8 @@ pub(super) use lexer::{numeric_prefix, starts_text};
 pub(super) use parser::MAX_NESTING;
 pub(super) use parser::{
     MAX_AREA_NUMBER, parse, parse_dynamic_command, parse_expression, parse_for_session,
-    parse_method, parse_property, parse_standard_command, parse_stored_routine, parse_target,
+    parse_method, parse_property, parse_sql_command, parse_standard_command, parse_stored_routine,
+    parse_target,
 };
 
 #[derive(Clone, Debug)]
@@ -394,6 +395,10 @@ pub(super) enum StandardCommand {
     Private(NameSelection),
     Public(Vec<String>),
     ReleaseVariables(NameSelection),
+    ReleaseLibraries {
+        class: bool,
+        paths: Vec<Expr>,
+    },
     Session(SessionCommand),
     CreateCursor,
     Use {
@@ -417,7 +422,7 @@ pub(super) enum StandardCommand {
     DeclareDll(String),
     SetLibrary {
         class: bool,
-        path: String,
+        path: Expr,
         additive: bool,
     },
     Aggregate(commands::AggregateSpec),
@@ -436,6 +441,16 @@ pub(super) enum NameSelection {
     All,
     Like(String),
     Except(String),
+}
+
+fn release_library_class(keyword: &str) -> Option<bool> {
+    match keyword {
+        "PROC" | "PROCED" | "PROCEDU" | "PROCEDUR" | "PROCEDURE" | "PROCEDURES" | "PROCE" => {
+            Some(false)
+        }
+        "CLASSLIB" => Some(true),
+        _ => None,
+    }
 }
 
 impl NameSelection {
@@ -496,7 +511,7 @@ pub(super) enum UiAction {
 pub(super) enum SessionCommand {
     Clear(String),
     Close(String, bool),
-    Release(String, String),
+    Release(String),
     Key {
         push: bool,
         modifier: bool,

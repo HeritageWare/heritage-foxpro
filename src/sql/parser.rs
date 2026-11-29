@@ -50,7 +50,7 @@ pub(super) enum Predicate<Operand> {
 pub(super) enum Scalar {
     Column(ColumnRef),
     Literal(Value),
-    Aggregate(NumberExpr),
+    Aggregate(Aggregate),
     Function(Function, Vec<Self>),
     Cast(Box<Self>, Cast),
     Predicate(Box<Predicate<Self>>),
@@ -94,10 +94,30 @@ pub(super) struct ColumnRef {
 }
 
 #[derive(Debug, Clone)]
-pub(super) enum NumberExpr {
-    Column(ColumnRef),
-    Multiply(Box<NumberExpr>, Box<NumberExpr>),
-    Count(Option<ColumnRef>),
+pub(super) struct Aggregate {
+    pub(super) function: AggregateFunction,
+    pub(super) factors: Vec<Scalar>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum AggregateFunction {
+    Count,
+    Sum,
+    Avg,
+    Min,
+    Max,
+}
+
+impl AggregateFunction {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Count => "COUNT",
+            Self::Sum => "SUM",
+            Self::Avg => "AVG",
+            Self::Min => "MIN",
+            Self::Max => "MAX",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -362,6 +382,8 @@ fn tokenize(source: &str) -> Result<Vec<Token<'_>>, String> {
                 b'>' if rest.starts_with(">=") => (Token::Comparison(Comparison::GreaterEqual), 2),
                 b'>' => (Token::Comparison(Comparison::Greater), 1),
                 b'*' => (Token::Star, 1),
+                b'=' if rest.starts_with("=>") => (Token::Comparison(Comparison::GreaterEqual), 2),
+                b'=' if rest.starts_with("=<") => (Token::Comparison(Comparison::LessEqual), 2),
                 b'=' => (Token::Equal, 1),
                 b'(' => (Token::Open, 1),
                 b')' => (Token::Close, 1),
@@ -505,7 +527,12 @@ impl Parser<'_> {
             return self.identifier().map(Destination::Cursor);
         }
         if self.take_word("ARRAY") {
-            return self.identifier().map(Destination::Array);
+            let mut name = self.identifier()?;
+            while self.take(Token::Dot) {
+                name.push('.');
+                name.push_str(&self.identifier()?);
+            }
+            return Ok(Destination::Array(name));
         }
         if self.take_word("TABLE") || self.take_word("DBF") {
             let file = self.label()?;
@@ -582,7 +609,7 @@ impl Parser<'_> {
             let clause = if having { "HAVING" } else { "WHERE" };
             return Err(format!("SQL {clause} predicate is nested too deeply"));
         }
-        if self.take_word("NOT") {
+        if self.take_word("NOT") || self.take(Token::Bang) {
             return Ok(Predicate::Not(Box::new(self.predicate(depth + 1, having)?)));
         }
         let left = self.scalar(depth, having)?;
@@ -656,10 +683,13 @@ impl Parser<'_> {
                         self.expect(Token::Close, "')'")?;
                         Ok(Scalar::Cast(Box::new(expr), target))
                     }
-                    "SUM" | "COUNT" if aggregates => {
-                        self.aggregate_expression(&name).map(Scalar::Aggregate)
+                    "COUNT" => {
+                        self.aggregate_expression(AggregateFunction::Count, depth, aggregates)
                     }
-                    "SUM" | "COUNT" => Err("SQL WHERE does not permit aggregates".into()),
+                    "SUM" => self.aggregate_expression(AggregateFunction::Sum, depth, aggregates),
+                    "AVG" => self.aggregate_expression(AggregateFunction::Avg, depth, aggregates),
+                    "MIN" => self.aggregate_expression(AggregateFunction::Min, depth, aggregates),
+                    "MAX" => self.aggregate_expression(AggregateFunction::Max, depth, aggregates),
                     _ => self.function(&name, depth + 1, aggregates),
                 };
             }
@@ -829,28 +859,29 @@ impl Parser<'_> {
         }
     }
 
-    fn aggregate_expression(&mut self, function: &str) -> Result<NumberExpr, String> {
-        if function == "COUNT" {
-            let column = if self.take(Token::Star) {
-                None
-            } else {
-                Some(self.column()?)
-            };
-            self.expect(Token::Close, "')'")?;
-            return Ok(NumberExpr::Count(column));
+    fn aggregate_expression(
+        &mut self,
+        function: AggregateFunction,
+        depth: usize,
+        aggregates: bool,
+    ) -> Result<Scalar, String> {
+        if !aggregates {
+            return Err("SQL WHERE does not permit aggregates".into());
         }
-        let mut expr = NumberExpr::Column(self.column()?);
-        let mut factors = 1;
-        while self.take(Token::Star) {
-            if factors == MAX_NESTING {
-                return Err("SQL SUM has too many factors".into());
+        let mut factors = Vec::new();
+        if !matches!(function, AggregateFunction::Count) || !self.take(Token::Star) {
+            loop {
+                factors.push(self.expression(depth + 1, aggregates)?);
+                if !self.take(Token::Star) {
+                    break;
+                }
+                if factors.len() == MAX_NESTING {
+                    return Err(format!("SQL {} has too many factors", function.name()));
+                }
             }
-            let rhs = NumberExpr::Column(self.column()?);
-            expr = NumberExpr::Multiply(Box::new(expr), Box::new(rhs));
-            factors += 1;
         }
         self.expect(Token::Close, "')'")?;
-        Ok(expr)
+        Ok(Scalar::Aggregate(Aggregate { function, factors }))
     }
 
     fn column(&mut self) -> Result<ColumnRef, String> {
@@ -1010,13 +1041,15 @@ mod tests {
         assert!(
             matches!(&query.first.select[2], Projection::Expression(Scalar::Column(col), None) if col.table.as_deref() == Some("IT") && col.name == "CATEGORY")
         );
-        let Projection::Expression(Scalar::Aggregate(NumberExpr::Multiply(lhs, rhs)), None) =
-            &query.first.select[3]
+        let Projection::Expression(Scalar::Aggregate(aggregate), None) = &query.first.select[3]
         else {
             panic!("expected SUM of a product");
         };
-        assert!(matches!(lhs.as_ref(), NumberExpr::Column(col) if col.name == "QTY"));
-        assert!(matches!(rhs.as_ref(), NumberExpr::Column(col) if col.name == "PRICE"));
+        assert!(matches!(aggregate.function, AggregateFunction::Sum));
+        assert!(
+            matches!(aggregate.factors.as_slice(), [Scalar::Column(lhs), Scalar::Column(rhs)]
+                if lhs.name == "QTY" && rhs.name == "PRICE")
+        );
         assert!(
             matches!(query.first.from, Source::Table { database: Some(db), name, alias: Some(alias) } if db == "STOCK" && name == "ITEMS" && alias == "IT")
         );
@@ -1092,7 +1125,7 @@ mod tests {
             "SELECT TOP 1.5 * FROM a",
             "SELECT TOP 999999999999999999999999999999 * FROM a",
             "SELECT TOP 3k FROM a",
-            "SELECT SUM(a * 3) FROM a",
+            "SELECT SUM(a *) FROM a",
             "SELECT x, FROM a",
             "SELECT x; FROM a",
             "SELECT * FROM a; SELECT * FROM b",

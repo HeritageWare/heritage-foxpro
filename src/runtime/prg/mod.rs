@@ -1762,10 +1762,7 @@ impl<'form> Runtime<'_, '_, 'form> {
         if self.set_ole_property(object, name, &value, line)? {
             return Ok(());
         }
-        self.form_host(line)?
-            .host
-            .set_property(object, name, FormValue::from_value(value))
-            .map_err(|message| Error::new(line, message))
+        self.set_form_property(object, name, value, line)
     }
 
     fn call_member(
@@ -1928,8 +1925,8 @@ impl<'form> Runtime<'_, '_, 'form> {
         line: usize,
     ) -> Result<Value, Error> {
         let reference = self.form_reference(object, line)?;
-        if let Some(array) = self.form_array(&reference, name) {
-            return Ok(Value::Array(Arc::clone(array)));
+        if let Some(value) = self.live_form_property(&reference, name) {
+            return Ok(value);
         }
         let host = &self.form_host(line)?.host;
         if name == "PARENT" {
@@ -2060,7 +2057,10 @@ impl<'form> Runtime<'_, '_, 'form> {
                     _ => object,
                 };
                 if let ExprKind::Variable(alias) = &root.kind {
-                    if alias == "_VFP" && name == "ACTIVEFORM" && self.form_method.is_some() {
+                    if matches!(alias.as_str(), "_VFP" | "APPLICATION")
+                        && name == "ACTIVEFORM"
+                        && self.form_method.is_some()
+                    {
                         return Ok(if self.form_host(line)?.host.released() {
                             Value::Null
                         } else {

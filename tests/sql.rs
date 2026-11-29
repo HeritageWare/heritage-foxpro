@@ -106,6 +106,294 @@ fn group_sums_preserve_currency_and_top_returns_sorted_rows() {
     );
 }
 
+// Visual FoxPro 9.0 SP2 SQL aggregates from the published SELECT syntax,
+// exercised with independently authored order and product tables.
+#[test]
+fn date_extrema_and_numeric_count_materialize_single_column_arrays() {
+    use heritage_foxpro::prg::stdlib::arrays::ArrayValue;
+
+    let mut catalog = Catalog::default();
+    let orders = dbf(
+        &[("ORDER_DATE", b'D', 8, 0)],
+        &[b" 20240115", b"         ", b" 20231231", b" 20240229"],
+    );
+    let products = dbf(&[("PRODUCT_ID", b'N', 2, 0)], &[b"  1", b"  2", b"  2"]);
+    catalog.insert_dbf(None, "orders", &orders).unwrap();
+    catalog.insert_dbf(None, "products", &products).unwrap();
+
+    let data = DataSession::default();
+    for (source, name, kind, value) in [
+        (
+            "SELECT MIN(Orders.order_date) FROM orders WHERE !EMPTY(order_date) INTO ARRAY aDates1",
+            "ADATES1",
+            b'D',
+            ArrayValue::Date(*b"20231231"),
+        ),
+        (
+            "SELECT MAX(Orders.order_date) FROM orders WHERE !EMPTY(order_date) INTO ARRAY aDates2",
+            "ADATES2",
+            b'D',
+            ArrayValue::Date(*b"20240229"),
+        ),
+        (
+            "SELECT COUNT(product_id) FROM products INTO ARRAY aProdCount",
+            "APRODCOUNT",
+            b'N',
+            ArrayValue::Number(3.0),
+        ),
+    ] {
+        let result = Select::parse(source)
+            .unwrap()
+            .execute_for_host(&catalog, &data)
+            .unwrap();
+        assert_eq!(result.relation.columns[0].kind, kind);
+        assert_eq!(result.relation.rows.len(), 1);
+        let (target, array) = result.array.unwrap();
+        assert_eq!(target, name);
+        assert_eq!(array.get_1d(1).unwrap(), &value);
+    }
+}
+
+#[test]
+fn grouped_aggregates_keep_operand_types_in_a_cursor() {
+    let mut catalog = Catalog::default();
+    let row = |fields: &[u8], price: i64| {
+        let mut record = fields.to_vec();
+        record.extend_from_slice(&price.to_le_bytes());
+        record
+    };
+    let a = row(b" A20240115Zed  2", 12_345);
+    let b = row(b" A20231231Amy  1", -16);
+    let c = row(b" B20240229Dan  4", 10_000);
+    let orders = dbf(
+        &[
+            ("GRP", b'C', 1, 0),
+            ("ORDER_DATE", b'D', 8, 0),
+            ("LABEL", b'C', 4, 0),
+            ("QTY", b'N', 2, 0),
+            ("PRICE", b'Y', 8, 4),
+        ],
+        &[&a, &b, &c],
+    );
+    catalog.insert_dbf(None, "orders", &orders).unwrap();
+    let query = Select::parse(
+        "SELECT grp, MIN(order_date) AS first_date, MAX(order_date) AS last_date,
+                MIN(label) AS first_name, MAX(label) AS last_name, MIN(qty) AS least_qty,
+                MAX(price) AS high_price, SUM(price) AS amount, AVG(price) AS avg_price,
+                SUM(qty) AS total_qty, AVG(qty) AS avg_qty, COUNT(order_date) AS date_count
+         FROM orders GROUP BY grp HAVING COUNT(*) >= 1
+         ORDER BY MIN(order_date) DESC INTO CURSOR summary",
+    )
+    .unwrap();
+    let data = DataSession::default();
+    let result = query.execute_in_session(&catalog, &data).unwrap();
+    assert_eq!(
+        result
+            .columns
+            .iter()
+            .map(|col| col.kind)
+            .collect::<Vec<_>>(),
+        b"CDDCCNYYYNNN"
+    );
+    assert_eq!(
+        result.rows,
+        [
+            vec![
+                Value::Text(b"B".to_vec()),
+                Value::Date(*b"20240229"),
+                Value::Date(*b"20240229"),
+                Value::Text(b"Dan ".to_vec()),
+                Value::Text(b"Dan ".to_vec()),
+                Value::Number(40_000),
+                Value::Currency(10_000),
+                Value::Currency(10_000),
+                Value::Currency(10_000),
+                Value::Number(40_000),
+                Value::Number(40_000),
+                Value::Number(10_000),
+            ],
+            vec![
+                Value::Text(b"A".to_vec()),
+                Value::Date(*b"20231231"),
+                Value::Date(*b"20240115"),
+                Value::Text(b"Amy ".to_vec()),
+                Value::Text(b"Zed ".to_vec()),
+                Value::Number(10_000),
+                Value::Currency(12_345),
+                Value::Currency(12_329),
+                Value::Currency(6_165),
+                Value::Number(30_000),
+                Value::Number(15_000),
+                Value::Number(20_000),
+            ],
+        ]
+    );
+    let alias = query.cursor_alias().unwrap();
+    result.bind_cursor(&data, alias).unwrap();
+    let cursor = data.table(alias).unwrap();
+    let record = cursor.record(1).unwrap();
+    assert_eq!(
+        record.value(&cursor.fields[1]).unwrap(),
+        heritage_foxpro::dbf::Value::Bytes(b"20231231")
+    );
+    assert_eq!(
+        record.value(&cursor.fields[8]).unwrap(),
+        heritage_foxpro::dbf::Value::Currency(6_165)
+    );
+}
+
+#[test]
+fn aggregate_expressions_skip_nulls_and_handle_empty_inputs() {
+    let mut catalog = Catalog::default();
+    let items = dbf(
+        &[("ID", b'N', 1, 0), ("LABEL", b'C', 1, 0)],
+        &[b" 1b", b" 2A", b" 3c"],
+    );
+    catalog.insert_dbf(None, "items", &items).unwrap();
+    let result = select(
+        "SELECT COUNT(IIF(id = 2, NULL, id)), COUNT(NULL), COUNT(*),
+                SUM(IIF(id = 2, NULL, id) * 2), AVG(IIF(id = 2, NULL, id) * 2),
+                MIN(UPPER(label)), MAX(IIF(id = 3, NULL, id))
+         FROM items",
+        &catalog,
+    );
+    assert_eq!(
+        result.rows,
+        [vec![
+            Value::Number(20_000),
+            Value::Number(0),
+            Value::Number(30_000),
+            Value::Number(80_000),
+            Value::Number(40_000),
+            Value::Text(b"A".to_vec()),
+            Value::Number(20_000),
+        ]]
+    );
+
+    let result = select(
+        "SELECT MIN(CAST(NULL AS D)), MAX(id), SUM(NULL), AVG(id), COUNT(id), COUNT(*)
+         FROM items WHERE .F.",
+        &catalog,
+    );
+    assert_eq!(result.columns[0].kind, b'D');
+    assert_eq!(
+        result.rows,
+        [vec![
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Number(0),
+            Value::Number(0),
+        ]]
+    );
+    for (source, error) in [
+        ("SELECT AVG(label) FROM items", "requires a numeric field"),
+        ("SELECT MIN(MAX(id)) FROM items", "nested aggregates"),
+    ] {
+        let error_text = Select::parse(source)
+            .unwrap()
+            .execute(&catalog)
+            .unwrap_err()
+            .to_string();
+        assert!(error_text.contains(error), "{error_text}");
+    }
+    assert!(Select::parse("SELECT id FROM items WHERE MIN(id) = 1").is_err());
+}
+
+#[test]
+fn inclusive_comparison_synonyms_filter_rows_into_dotted_arrays() {
+    use heritage_foxpro::{prg::stdlib::arrays::ArrayValue, sql::Destination};
+
+    let mut catalog = Catalog::default();
+    let customers = dbf(
+        &[
+            ("COMPANY", b'C', 1, 0),
+            ("PHONE", b'C', 1, 0),
+            ("ID", b'N', 1, 0),
+        ],
+        &[b" D44", b" C33", b" A11", b" B22"],
+    );
+    catalog.insert_dbf(None, "customer", &customers).unwrap();
+    let result = select(
+        "SELECT id FROM customer WHERE id=>2 AND id=<3 ORDER BY id",
+        &catalog,
+    );
+    assert_eq!(
+        result.rows,
+        [vec![Value::Number(20_000)], vec![Value::Number(30_000)]]
+    );
+
+    let query = Select::parse(
+        "SELECT company, phone FROM customer ;
+         WHERE company <= 'C' AND company => 'B' ;
+         ORDER BY company ;
+         INTO ARRAY THISFORM.aCustomers",
+    )
+    .unwrap();
+    assert_eq!(
+        query.options().destination,
+        Some(Destination::Array("THISFORM.ACUSTOMERS".into()))
+    );
+    let result = query
+        .execute_for_host(&catalog, &DataSession::default())
+        .unwrap();
+    let (name, array) = result.array.unwrap();
+    assert_eq!(name, "THISFORM.ACUSTOMERS");
+    assert_eq!(result.relation.rows.len(), 2);
+    assert_eq!(array.get_2d(1, 1).unwrap(), &ArrayValue::from("B"));
+    assert_eq!(array.get_2d(2, 2).unwrap(), &ArrayValue::from("3"));
+
+    let query = Select::parse("SELECT company FROM customer INTO ARRAY m.aRows").unwrap();
+    assert_eq!(
+        query.options().destination,
+        Some(Destination::Array("M.AROWS".into()))
+    );
+    for invalid in ["THISFORM.", "THISFORM..aCustomers"] {
+        assert!(
+            Select::parse(&format!(
+                "SELECT company FROM customer INTO ARRAY {invalid}"
+            ))
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn datetime_projection_preserves_dbf_milliseconds_and_array_seconds() {
+    use heritage_foxpro::{dbf, prg::stdlib::arrays::ArrayValue};
+
+    let day = 2_460_370_i32.to_le_bytes(); // 2024-02-29
+    let record = |milliseconds: u32| {
+        let mut bytes = [b' '; 9];
+        bytes[1..5].copy_from_slice(&day);
+        bytes[5..].copy_from_slice(&milliseconds.to_le_bytes());
+        bytes
+    };
+    let earlier = record(3_600_100);
+    let later = record(3_600_900);
+    let source = self::dbf(&[("STAMP", b'T', 8, 0)], &[&later, &earlier]);
+    let mut catalog = Catalog::default();
+    catalog.insert_dbf(None, "events", &source).unwrap();
+    let relation = select("SELECT stamp FROM events ORDER BY stamp", &catalog);
+    assert_eq!(relation.columns[0].kind, b'T');
+    assert_eq!(relation.columns[0].width, 8);
+
+    let array = relation.to_array().unwrap().unwrap();
+    assert_eq!(
+        array.get_1d(1).unwrap(),
+        &ArrayValue::DateTime(*b"20240229010000")
+    );
+    let bytes = relation.to_dbf().unwrap();
+    let table = dbf::Table::parse(&bytes).unwrap();
+    for (row, source) in table.records().zip([earlier, later]) {
+        assert_eq!(
+            row.value(&table.fields[0]).unwrap(),
+            dbf::Value::Bytes(&source[1..])
+        );
+    }
+}
+
 #[test]
 fn an_unresolved_qualification_reports_an_error() {
     let mut catalog = Catalog::default();

@@ -173,13 +173,7 @@ impl Runtime<'_, '_, '_> {
                 "PROCEDURE" => self.standard.procedures.clear(),
                 _ => {}
             },
-            SessionCommand::Release(target, name) => match target.as_str() {
-                "CLASSLIB" => self.standard.class_libraries.retain(|(path, resolved)| {
-                    !library_matches(name, path) && !library_matches(name, resolved)
-                }),
-                "PROCEDURE" => self.standard.procedures.retain(|(path, frame)| {
-                    !library_matches(name, path) && !library_matches(name, &frame.name)
-                }),
+            SessionCommand::Release(target) => match target.as_str() {
                 "THISFORM" | "THISFORMSET" if self.form_method.is_some() => {
                     self.form_host(line)?
                         .host
@@ -840,19 +834,4 @@ impl Runtime<'_, '_, '_> {
         }
         Ok(())
     }
-}
-
-fn library_matches(requested: &str, path: &str) -> bool {
-    let requested = requested.replace('\\', "/");
-    let path = path.replace('\\', "/");
-    path.eq_ignore_ascii_case(&requested)
-        || requested.rsplit('/').next().is_some_and(|name| {
-            path.rsplit('/').next().is_some_and(|candidate| {
-                candidate.eq_ignore_ascii_case(name)
-                    || !name.contains('.')
-                        && candidate
-                            .rsplit_once('.')
-                            .is_some_and(|(stem, _)| stem.eq_ignore_ascii_case(name))
-            })
-        })
 }

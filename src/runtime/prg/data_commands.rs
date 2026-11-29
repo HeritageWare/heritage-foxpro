@@ -12,7 +12,7 @@ use crate::data_session::{
 };
 use crate::{dbf, sql};
 
-use super::standard_functions::{AreaOptions, Args, character, from_array_value};
+use super::standard_functions::{AreaOptions, Args, array_value, character, from_array_value};
 use super::stdlib::filesys;
 use super::stdlib::xml_cursor::{
     self, CursorCell, CursorColumn, CursorData, CursorType, VfpDate, XmlOptions,
@@ -684,7 +684,7 @@ impl Runtime<'_, '_, '_> {
         {
             return Err(Error::new(line, "work area has pending buffered edits"));
         }
-        data.validate_insert(number, Some(&alias), &table)
+        data.validate_insert(number, Some(&alias), &table, 0)
             .map_err(|message| Error::new(line, message))?;
         let disk = data
             .create_disk(file, bytes, memo)
@@ -982,7 +982,8 @@ impl Runtime<'_, '_, '_> {
                 .map_err(|error| Error::new(line, error.to_string()))?
                 .into_owned();
             let alias = image.alias.as_deref();
-            data.validate_insert(number, alias, &table).map_err(fail)?;
+            data.validate_insert(number, alias, &table, 0)
+                .map_err(fail)?;
             let area = data.areas.get_mut(&number).expect("cursor remained open");
             if !area
                 .disk
@@ -1101,7 +1102,8 @@ impl Runtime<'_, '_, '_> {
 
     pub(super) fn select_sql(&mut self, source: &str, line: usize) -> Result<(), Error> {
         let sql_error = |error: sql::SqlError| Error::new(line, error.to_string());
-        let query = sql::Select::parse(source).map_err(sql_error)?;
+        let (query, array_target) =
+            syntax::parse_sql_command(source).map_err(|message| Error::new(line, message))?;
         let mut catalog = sql::Catalog::default();
         for (database, name) in query.table_sources() {
             if database.is_none()
@@ -1139,7 +1141,10 @@ impl Runtime<'_, '_, '_> {
                 .map_err(sql_error)?;
         }
         let relation = query
-            .execute_in_session(&catalog, &self.data)
+            .execute_with_variables(&catalog, &self.data, &|name| {
+                let value = self.variable(name)?.value.borrow().clone();
+                array_value(value, line).ok()
+            })
             .map_err(sql_error)?;
         let count = relation.rows.len();
         match &query.options().destination {
@@ -1149,7 +1154,12 @@ impl Runtime<'_, '_, '_> {
             }
             Some(sql::Destination::Array(name)) => {
                 if let Some(array) = relation.to_array().map_err(sql_error)? {
-                    self.store(&name.to_ascii_uppercase(), Value::Array(Arc::new(array)));
+                    if let Some(target) = &array_target {
+                        let operand = self.array_operand(target, line)?;
+                        self.store_array_operand(operand, Arc::new(array), line)?;
+                    } else {
+                        self.store(&name.to_ascii_uppercase(), Value::Array(Arc::new(array)));
+                    }
                 }
             }
             _ => return Err(Error::new(line, "expected INTO CURSOR or INTO ARRAY")),
@@ -1341,9 +1351,12 @@ fn materialize(data: &DataSession, alias: &str, relation: sql::Relation) -> Resu
     let mut editor = dbf::Editor::new(bytes)?;
     for values in relation.rows {
         let row = editor.append_blank()?;
-        for (name, value) in names.iter().zip(values) {
+        for ((name, kind, _, _), value) in columns.iter().copied().zip(values) {
             match value {
                 sql::Value::Null => editor.set_null(row, name)?,
+                sql::Value::Text(bytes) if kind == b'T' => {
+                    editor.set(row, name, &sql::datetime_to_dbf(&bytes)?, false)?
+                }
                 sql::Value::Text(bytes) => editor.set(row, name, &bytes, false)?,
                 sql::Value::Logical(flag) => {
                     editor.set(row, name, if flag { b"T" } else { b"F" }, false)?
@@ -1413,13 +1426,9 @@ pub(super) fn field_value(
             Value::Character(text.into())
         }
         dbf::Value::Bytes(raw) if field.kind == b'M' => {
-            let memo = area
-                .disk
-                .as_ref()
-                .and_then(|disk| disk.memo.as_deref())
-                .unwrap_or_default();
-            Value::Character(dbf::read_memo(memo, raw).map_err(fail)?.into())
+            Value::Character(dbf::read_memo(area.memo(), raw).map_err(fail)?.into())
         }
+        dbf::Value::Bytes(_) if field.kind == b'G' => Value::Character("".into()),
         dbf::Value::Bytes(raw) if field.kind == b'T' && raw.len() == 8 => {
             use super::stdlib::math_date::{VfpDate, VfpDateTime};
             let day = i32::from_le_bytes(raw[..4].try_into().expect("DateTime day width"));
