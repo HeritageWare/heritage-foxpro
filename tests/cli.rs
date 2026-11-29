@@ -3891,3 +3891,106 @@ ENDPROC"#,
     assert!(result.status.success(), "{result:?}");
     assert_eq!(result.stdout, b"\r\n.T. .T. Updated .T. 16");
 }
+
+#[test]
+fn stage_8a_prg_runs_headless_database_table_and_dll_commands() {
+    use heritage_foxpro::dbf;
+
+    let script = Fixture::new(
+        "entry.prg",
+        br#"
+OPEN DATA HOME() + "SAMPLES\DATA\TESTDATA" VALIDATE SHARED NOUPDATE
+? JUSTFNAME(DBC())
+CLOSE DATABASES
+OPEN DATABASE HOME() + "Data\testdata.dbc" EXCLUSIVE
+? JUSTFNAME(DBC())
+CREATE TABLE items (id I, payload G)
+INSERT INTO items (id) VALUES (3)
+APPEND GENERAL payload FROM missing/image.bmp CLASS "Paint.Picture" DATA "data" LINK
+INDEX ON id TAG byid
+slot = 2
+USE ("items") NODATA ORDER TAG byid OF items.cdx DESCENDING IN m.slot ALIAS spare AGAIN NOUPDATE SHARED
+USE items ALIAS third AGAIN NODATA EXCLUSIVE IN 0
+? RECCOUNT("spare"), FCOUNT("third"), SELECT("spare"), SELECT("third")
+DECLARE SetWindowLong IN Win32Api AS _Sol_SetWindowLong INTEGER, INTEGER, INTEGER
+? _Sol_SetWindowLong(1, 2, 0x00080000), TRANS(0XFF), INKEY(, "H"), DTOC(DATETIME(2026, 2, 9, 8, 30, 0), 1)
+"#,
+    );
+    let root = script.0.parent().unwrap();
+    fs::create_dir(root.join("Data")).unwrap();
+    let (database, _) = dbf::create(&[
+        ("OBJECTID", b'I', 4, 0),
+        ("PARENTID", b'I', 4, 0),
+        ("OBJECTTYPE", b'C', 10, 0),
+        ("OBJECTNAME", b'C', 40, 0),
+    ])
+    .unwrap();
+    fs::write(root.join("Data/testdata.dbc"), database).unwrap();
+    let result = script.invoke(&["run"], &["--data-dir", root.to_str().unwrap()]);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        result.stdout,
+        b"\r\ntestdata.dbc\r\ntestdata.dbc\r\n1 2 2 3\r\n0 255 0 20260209"
+    );
+}
+
+#[test]
+fn stage_8a_form_init_stores_control_arrays_and_mutable_tree_nodes() {
+    let script = Fixture::new("entry.prg", b"DO FORM dialog.scx\nREAD EVENTS");
+    let root = script.0.parent().unwrap();
+    let (table, memo) = object_pair_with_methods(&[
+        [
+            "form",
+            "",
+            "form",
+            "Dialog",
+            "",
+            "Caption = 'Dialog'",
+            r#"PROCEDURE Init
+DIMENSION THIS.aIcon[1,2], THIS.myButtons[1]
+THIS.aIcon[1,2] = "first"
+i = 1
+THIS.myButtons[i] = THIS.Controls[m.i]
+DIMENSION THIS.myButtons[ALEN(THIS.myButtons) + 1]
+? THIS.aIcon[1,2], ALEN(THIS.myButtons), VARTYPE(THIS.myButtons[1]), THIS.myButtons[1].BaseClass
+Form::Activate
+o = THIS.oleTree
+o.ImageList = THIS.oleImages
+o.object.nodes.clear()
+oNode = o.nodes.add(, 1, "k", "Title", ,)
+oNode.Image = "img"
+oNode.Expanded = .T.
+o.SelectedItem = oNode
+o.Sorted = .T.
+? o.SelectedItem.Key, oNode.Text, oNode.Image, oNode.Expanded, o.Sorted, VARTYPE(o.ImageList)
+ENDPROC"#,
+        ],
+        [
+            "commandbutton",
+            "",
+            "commandbutton",
+            "Push",
+            "Dialog",
+            "",
+            "",
+        ],
+        ["olecontrol", "", "olecontrol", "oleTree", "Dialog", "", ""],
+        [
+            "olecontrol",
+            "",
+            "olecontrol",
+            "oleImages",
+            "Dialog",
+            "",
+            "",
+        ],
+    ]);
+    fs::write(root.join("dialog.scx"), table).unwrap();
+    fs::write(root.join("dialog.sct"), memo).unwrap();
+    let result = script.invoke(&["run"], &["--data-dir", root.to_str().unwrap()]);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        result.stdout,
+        b"\r\nfirst 2 O commandbutton\r\nk Title img .T. .T. O"
+    );
+}

@@ -556,8 +556,8 @@ impl<'a> ControlTree<'a> {
             return;
         }
         for index in 1..=count {
-            let name = format!("{prefix}{index}");
-            let root = format!("{}.", name.to_ascii_lowercase());
+            let default_name = format!("{prefix}{index}");
+            let root = format!("{}.", default_name.to_ascii_lowercase());
             let mut properties = object
                 .properties
                 .range(root.clone()..)
@@ -566,6 +566,13 @@ impl<'a> ControlTree<'a> {
                         .map(|key| (key.to_owned(), value.clone()))
                 })
                 .collect::<std::collections::BTreeMap<_, _>>();
+            // SCX files can store a Page's Name inline and its controls in separate rows.
+            let name = properties
+                .remove("name")
+                .as_deref()
+                .map(property_text)
+                .filter(|name| forms::method_identifier(name) && !name.contains('.'))
+                .map_or(default_name, str::to_owned);
             if matches!(class, "commandbutton" | "optionbutton") {
                 properties
                     .entry("caption".into())
@@ -1169,16 +1176,20 @@ pub(super) fn resolve_class_library(
 }
 
 fn stored_text<'a>(object: &'a Object, key: &str) -> Option<&'a str> {
-    let value = object.properties.get(key)?.trim();
+    object.properties.get(key).map(|value| property_text(value))
+}
+
+fn property_text(value: &str) -> &str {
+    let value = value.trim();
     for (open, close) in [('"', '"'), ('\'', '\''), ('[', ']')] {
         if let Some(value) = value
             .strip_prefix(open)
             .and_then(|value| value.strip_suffix(close))
         {
-            return Some(value);
+            return value;
         }
     }
-    Some(value)
+    value
 }
 
 fn form_binding(
@@ -1359,6 +1370,56 @@ mod tests {
             fs::write(path.with_extension(extension), memo).unwrap();
             path
         }
+    }
+
+    #[test]
+    fn loads_ole_children_beneath_pages_named_in_pageframe_properties() {
+        let workspace = Workspace::new();
+        let path = workspace.objects(
+            "demo.scx",
+            &[
+                [
+                    "form", "", "form", "Demo", "", "",
+                    "PROCEDURE Init\n\
+                     IF TYPE('THIS.Tabs.Browse.Tree') # 'O' OR ISNULL(THIS.Tabs.Browse.Tree)\n\
+                     RETURN .F.\n\
+                     ENDIF\n\
+                     THIS.Tabs.Browse.Tree.Nodes.Add(.F., 1, 'root', 'Root')\n\
+                     ENDPROC",
+                ],
+                [
+                    "pageframe", "", "pageframe", "Tabs", "Demo",
+                    "Left = 10\nTop = 20\nPageCount = 2\nPage1.Name = 'Browse'\nPage1.Left = 4\nPage2.Name = [Details]",
+                    "",
+                ],
+                ["olecontrol", "", "olecontrol", "Tree", "DEMO.TABS.BROWSE", "Left = 3\nTop = 5", ""],
+                ["container", "", "container", "Panel", "Demo.Tabs.Browse", "Left = 7", ""],
+                ["oleboundcontrol", "", "oleboundcontrol", "Images", "Demo.Tabs.Browse.Panel", "Left = 2", ""],
+            ],
+        );
+        let prepared = load(
+            project_source(&workspace.0, &path, true, &[]).unwrap(),
+            true,
+        )
+        .unwrap();
+        let session = Session::open(prepared, Default::default()).unwrap();
+        assert!(!session.closed());
+        let tabs = session.child(FormObject::ROOT, "Tabs").unwrap();
+        let page = session.child(tabs, "Browse").unwrap();
+        assert_eq!(session.child(tabs, "Page1"), Some(page));
+        assert_eq!(session.child(tabs, "Page2"), session.child(tabs, "Details"));
+        let tree = session.child(page, "Tree").unwrap();
+        let panel = session.child(page, "Panel").unwrap();
+        let images = session.child(panel, "Images").unwrap();
+        assert_eq!(session.child(tree, "Nodes"), Some(tree));
+        assert_eq!(session.child(images, "ListImages"), Some(images));
+        assert_eq!(session.trees()["Tabs.Browse.Tree"][0].text, "Root");
+        let controls = session.controls();
+        assert_eq!(controls[2].name, "Tabs.Browse.Tree");
+        assert_eq!(controls[2].properties["left"], "17");
+        assert_eq!(controls[4].name, "Tabs.Browse.Panel.Images");
+        assert_eq!(controls[4].parent, "Tabs.Browse.Panel");
+        assert_eq!(controls[4].properties["left"], "23");
     }
 
     #[test]

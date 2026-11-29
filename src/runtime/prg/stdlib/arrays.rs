@@ -31,6 +31,7 @@ pub enum ArrayValue {
     /// Currency in ten-thousandths.
     Currency(i64),
     Binary(Arc<[u8]>),
+    FormObject(super::super::FormReference),
     Null,
 }
 
@@ -141,6 +142,36 @@ impl VfpArray {
         resize_elements(&mut self.elements, rows, cols)?;
         self.rows = rows;
         self.cols = cols;
+        Ok(())
+    }
+
+    pub(in crate::runtime::prg) fn grow_to_include(
+        &mut self,
+        row: usize,
+        column: Option<usize>,
+        max_cells: usize,
+    ) -> Result<(), ArrayError> {
+        let cols = self.cols.max(column.unwrap_or(0));
+        let rows = match column {
+            Some(_) => self.rows.max(row),
+            None => self.rows.max(row.div_ceil(self.width())),
+        };
+        let width = cols.max(1);
+        if rows.saturating_mul(width) > max_cells {
+            return Err(ArrayError::OutOfMemory);
+        }
+        if width == self.width() {
+            return self.redimension(rows, cols);
+        }
+        let mut array = Self::new(rows, cols)?;
+        for (source, target) in self
+            .elements
+            .chunks(self.width())
+            .zip(array.elements.chunks_mut(width))
+        {
+            target[..source.len()].clone_from_slice(source);
+        }
+        *self = array;
         Ok(())
     }
 

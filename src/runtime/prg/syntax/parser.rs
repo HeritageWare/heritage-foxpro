@@ -10,13 +10,16 @@ use super::super::{
 use super::lexer::{Line, Token, lex};
 use super::{
     AreaSelector, Argument, ArrayScope, Catch, Child, Class, Command, DirectoryAction, Expr,
-    ExprKind, FieldDefinition, ForLoop, Function, IndexTarget, Located, Mutation, NameSelection,
-    Op, Program, Property, Routine, SessionCommand, StandardCommand, StandardStatement, Statement,
-    Target, Transaction, UiAction, UseOptions, UseOrder, Value,
+    ExprKind, FieldDefinition, ForLoop, Function, IndexTarget, Located, MEMBER_INDEX_PREFIX,
+    Mutation, NameSelection, Op, Program, Property, Routine, SessionCommand, StandardCommand,
+    StandardStatement, Statement, Target, Transaction, UiAction, UseArea, UseOptions, UseOrder,
+    Value,
 };
 
 pub(in crate::runtime::prg) const MAX_NESTING: usize = 64;
 const MAX_PARAMETERS: usize = 26;
+// Form expressions can resolve DLL declarations made by earlier events.
+const FORM_EXPRESSION_ROUTINES: &str = "<form expression routines>";
 pub(in crate::runtime::prg) const MAX_AREA_NUMBER: u16 = 32_767;
 
 pub(in crate::runtime::prg) fn parse(source: &str) -> Result<Program, Error> {
@@ -142,9 +145,18 @@ pub(super) fn order_direction(tail: &str) -> Option<(&str, bool)> {
 }
 
 pub(super) fn dll_declaration(tail: &str) -> bool {
-    let (_, rest) = command_head(tail);
-    let (name, rest) = command_head(rest);
-    identifier(name) && command_head(rest).0.eq_ignore_ascii_case("IN")
+    dll_function(tail).is_some()
+}
+
+fn dll_function(tail: &str) -> Option<(&str, &str)> {
+    let (first, rest) = command_head(tail);
+    let (second, rest) = command_head(rest);
+    if second.eq_ignore_ascii_case("IN") && identifier(first) {
+        return Some((first, rest));
+    }
+    let (third, rest) = command_head(rest);
+    (third.eq_ignore_ascii_case("IN") && identifier(first) && identifier(second))
+        .then_some((second, rest))
 }
 
 fn identifier(value: &str) -> bool {
@@ -157,12 +169,7 @@ fn identifier(value: &str) -> bool {
 }
 
 fn declared_name(tail: &str) -> Result<String, String> {
-    let (kind, rest) = command_head(tail);
-    let (name, rest) = command_head(rest);
-    let (clause, rest) = command_head(rest);
-    if !identifier(kind) || !identifier(name) || !clause.eq_ignore_ascii_case("IN") {
-        return Err("expected DECLARE type function IN library".into());
-    }
+    let (name, rest) = dll_function(tail).ok_or("expected DECLARE [type] function IN library")?;
     let (library, rest) = super::super::preprocessor::quoted(rest).map_or_else(
         || command_head(rest),
         |width| (&rest[..width], rest[width..].trim_start()),
@@ -353,7 +360,9 @@ pub(in crate::runtime::prg) fn parse_standard_command(
                 StandardCommand::Set(commands::parse_set_command(source)?)
             }
         }
-        "USE" | "MODIFY" => {
+        "USE" | "MODIFY" | "APPEND"
+            if keyword != "APPEND" || target.eq_ignore_ascii_case("GENERAL") =>
+        {
             let lines = super::lexer::lex_command_operands(source)
                 .map_err(|error| error.message().to_owned())?;
             let [tokens] = lines.as_slice() else {
@@ -361,10 +370,10 @@ pub(in crate::runtime::prg) fn parse_standard_command(
             };
             let routines = HashSet::from([String::new()]);
             let mut cursor = Cursor::new(tokens, &routines);
-            let command = if keyword == "USE" {
-                cursor.use_command()
-            } else {
-                cursor.modify_database()
+            let command = match keyword.as_str() {
+                "USE" => cursor.use_command(),
+                "MODIFY" => cursor.modify_database(),
+                _ => cursor.append_general(),
             }
             .map_err(|error| error.message().to_owned())?;
             cursor
@@ -456,6 +465,9 @@ fn parse_source(source: &str, form_method: bool, database: bool) -> Result<Progr
     if database {
         routine_names.insert(String::new());
     }
+    if form_method {
+        routine_names.insert(FORM_EXPRESSION_ROUTINES.into());
+    }
     for line in &lines {
         match line.as_slice() {
             [token] if let Token::Standard(source) = &token.value => {
@@ -483,7 +495,7 @@ fn parse_source(source: &str, form_method: bool, database: bool) -> Result<Progr
                 {
                     routine_names.insert(name.clone());
                 }
-                if matches!((&verb.value, &name.value), (Token::Word(verb), Token::Word(name)) if verb == "OPEN" && name == "DATABASE")
+                if matches!((&verb.value, &name.value), (Token::Word(verb), Token::Word(name)) if verb == "OPEN" && matches!(name.as_str(), "DATA" | "DATABASE"))
                 {
                     routine_names.insert(String::new());
                 }
@@ -829,7 +841,12 @@ impl Parser<'_> {
                         Command::Dimension(scope, Vec::new())
                     } else {
                         if matches!(scope, ArrayScope::Existing)
-                            && targets.iter().any(|target| target.indices.is_empty())
+                            && targets.iter().any(|target| {
+                                target
+                                    .member()
+                                    .map_or(&target.indices[..], |(_, _, indices)| indices)
+                                    .is_empty()
+                            })
                         {
                             return Err(cursor.error("array declaration requires dimensions"));
                         }
@@ -1322,6 +1339,17 @@ impl<'a> Cursor<'a> {
     }
 
     fn target(&mut self) -> Result<Target, Error> {
+        if self.starts_member() {
+            return match self.member_path()?.kind {
+                ExprKind::Property(receiver, name) => {
+                    Ok(Target::for_member(*receiver, name, Vec::new()))
+                }
+                ExprKind::MemberCall(receiver, name, args) => {
+                    self.member_target(*receiver, name, args)
+                }
+                _ => Err(self.error("expected an object property")),
+            };
+        }
         let name = self.variable(true)?;
         Ok(Target {
             name,
@@ -1573,7 +1601,9 @@ impl<'a> Cursor<'a> {
             }
             Some("OPEN") if !self.starts_assignment() => {
                 self.next += 1;
-                self.require("DATABASE")?;
+                if !self.take_word("DATA") {
+                    self.require("DATABASE")?;
+                }
                 let path = self.database_path()?;
                 while matches!(
                     self.word(),
@@ -1661,6 +1691,15 @@ impl<'a> Cursor<'a> {
                 if options.again || options.order.is_some() {
                     return Err(self.error("USE with AGAIN or ORDER requires a standalone command"));
                 }
+                let area = match area {
+                    Some(UseArea::Fixed(area)) => Some(area),
+                    Some(UseArea::Expression(_)) => {
+                        return Err(
+                            self.error("USE IN with an expression requires a standalone command")
+                        );
+                    }
+                    None => None,
+                };
                 Command::Use {
                     path,
                     area,
@@ -1987,14 +2026,31 @@ impl<'a> Cursor<'a> {
     }
 
     fn database_path(&mut self) -> Result<Expr, Error> {
-        let line = self.line();
-        if matches!(self.peek(), Some(Token::LeftParen)) {
-            return self.expression(0);
+        if matches!(self.peek(), Some(Token::Path(_))) {
+            let line = self.line();
+            return Ok(Expr {
+                line,
+                kind: ExprKind::Literal(Value::Character(self.filename()?.into())),
+            });
         }
-        Ok(Expr {
-            line,
-            kind: ExprKind::Literal(Value::Character(self.filename()?.into())),
-        })
+        self.expression(0)
+    }
+
+    fn append_general(&mut self) -> Result<StandardCommand, Error> {
+        self.require("APPEND")?;
+        self.require("GENERAL")?;
+        self.variable(false)?;
+        if self.take_word("FROM") {
+            self.database_path()?;
+        }
+        if self.take_word("CLASS") {
+            self.filename()?;
+        }
+        if self.take_word("DATA") {
+            self.expression(0)?;
+        }
+        self.take_word("LINK");
+        Ok(StandardCommand::AppendGeneral)
     }
 
     fn modify_database(&mut self) -> Result<StandardCommand, Error> {
@@ -2015,14 +2071,17 @@ impl<'a> Cursor<'a> {
         let line = self.line();
         self.next += 1;
         let path = match self.peek() {
-            Some(Token::Path(path) | Token::Text(path)) => {
+            Some(Token::Path(path)) => {
                 self.next += 1;
                 Some(Expr {
                     line,
                     kind: ExprKind::Literal(Value::Character(Arc::from(*path))),
                 })
             }
-            Some(Token::LeftParen) => Some(self.expression(0)?),
+            Some(Token::LeftParen | Token::Text(_) | Token::MemoryPrefix | Token::Macro(_)) => {
+                Some(self.expression(0)?)
+            }
+            Some(Token::Word(_)) if !matches!(self.word(), Some("IN")) => Some(self.expression(0)?),
             _ => None,
         };
         let mut area = None;
@@ -2030,16 +2089,41 @@ impl<'a> Cursor<'a> {
         let mut noupdate = false;
         let mut again = false;
         let mut access = false;
+        let mut nodata = false;
         let mut order = None;
         while self.peek().is_some() {
             match self.word() {
                 Some("IN") if area.is_none() => {
                     self.next += 1;
-                    area = Some(self.area()?);
+                    let expression = matches!(
+                        self.peek(),
+                        Some(
+                            Token::LeftParen
+                                | Token::Text(_)
+                                | Token::MemoryPrefix
+                                | Token::Macro(_)
+                                | Token::Symbol(_)
+                        )
+                    ) || self.tokens.get(self.next + 1).is_some_and(|token| {
+                        matches!(
+                            token.value,
+                            Token::Symbol(_) | Token::LeftParen | Token::LeftBracket | Token::Dot
+                        )
+                    });
+                    area = Some(if expression {
+                        UseArea::Expression(self.expression(0)?)
+                    } else {
+                        UseArea::Fixed(self.area()?)
+                    });
                 }
                 Some("ALIAS") if path.is_some() && alias.is_none() => {
                     self.next += 1;
                     alias = Some(self.variable(false)?);
+                }
+                Some("NODATA") if path.is_some() && !nodata => {
+                    // NODATA applies to views, while this command opens physical tables.
+                    self.next += 1;
+                    nodata = true;
                 }
                 Some("NOUPDATE") if path.is_some() && !noupdate => {
                     self.next += 1;
@@ -2118,7 +2202,7 @@ impl<'a> Cursor<'a> {
         )
     }
 
-    fn member_statement(&mut self) -> Result<Command, Error> {
+    fn member_path(&mut self) -> Result<Expr, Error> {
         let line = self.line();
         let qualified = matches!(self.peek(), Some(Token::MemoryPrefix));
         let kind = if matches!(self.peek(), Some(Token::Dot)) {
@@ -2131,12 +2215,34 @@ impl<'a> Cursor<'a> {
                 ExprKind::Variable(root)
             }
         };
-        let target = self.members(Expr { line, kind })?;
-        match target.kind {
+        self.members(Expr { line, kind })
+    }
+
+    fn member_target(
+        &self,
+        receiver: Expr,
+        name: String,
+        args: Vec<Expr>,
+    ) -> Result<Target, Error> {
+        if !(1..=2).contains(&args.len()) {
+            return Err(self.error("array assignment requires one or two subscripts"));
+        }
+        let name = name
+            .strip_prefix(MEMBER_INDEX_PREFIX)
+            .map_or(name.as_str(), |name| name);
+        Ok(Target::for_member(receiver, name.to_owned(), args))
+    }
+
+    fn member_statement(&mut self) -> Result<Command, Error> {
+        match self.member_path()?.kind {
             ExprKind::Property(object, name) if self.take_symbol(Op::Equal) => {
                 Ok(Command::SetProperty(*object, name, self.expression(0)?))
             }
             ExprKind::Property(object, name) => Ok(Command::CallMember(*object, name, Vec::new())),
+            ExprKind::MemberCall(object, name, args) if self.take_symbol(Op::Equal) => {
+                let target = self.member_target(*object, name, args)?;
+                Ok(Command::StoreTargets(vec![target], self.expression(0)?))
+            }
             ExprKind::MemberCall(object, name, args) => {
                 Ok(Command::CallMember(*object, name, args))
             }
@@ -2149,10 +2255,16 @@ impl<'a> Cursor<'a> {
             self.next += 1;
             let name = self.variable(false)?;
             let line = left.line;
-            let kind = if matches!(self.peek(), Some(Token::LeftParen)) {
-                ExprKind::MemberCall(Box::new(left), name, self.call_arguments()?)
-            } else {
-                ExprKind::Property(Box::new(left), name)
+            let kind = match self.peek() {
+                Some(Token::LeftParen) => {
+                    ExprKind::MemberCall(Box::new(left), name, self.call_arguments()?)
+                }
+                Some(Token::LeftBracket) => ExprKind::MemberCall(
+                    Box::new(left),
+                    format!("{MEMBER_INDEX_PREFIX}{name}"),
+                    self.indices()?,
+                ),
+                _ => ExprKind::Property(Box::new(left), name),
             };
             left = Expr { line, kind };
         }
@@ -2176,7 +2288,15 @@ impl<'a> Cursor<'a> {
         let mut arguments = Vec::new();
         if !matches!(self.peek(), Some(Token::RightParen)) {
             loop {
-                arguments.push(self.call_argument()?);
+                let argument = if matches!(self.peek(), Some(Token::Comma | Token::RightParen)) {
+                    Expr {
+                        line: self.line(),
+                        kind: ExprKind::Literal(Value::Logical(false)),
+                    }
+                } else {
+                    self.call_argument()?
+                };
+                arguments.push(argument);
                 if !self.comma() {
                     break;
                 }
@@ -2241,7 +2361,11 @@ impl<'a> Cursor<'a> {
                 if !qualified && matches!(self.peek(), Some(Token::Scope)) {
                     self.next += 1;
                     let method = self.variable(false)?;
-                    let args = self.call_arguments()?;
+                    let args = if matches!(self.peek(), Some(Token::LeftParen)) {
+                        self.call_arguments()?
+                    } else {
+                        Vec::new()
+                    };
                     if args.len() > MAX_PARAMETERS {
                         return Err(Error::new(line, "method argument limit exceeded"));
                     }
@@ -2301,6 +2425,7 @@ impl<'a> Cursor<'a> {
                     } else if (1..=2).contains(&args.len())
                         || self.routines.contains(&name)
                         || self.routines.contains("")
+                        || self.routines.contains(FORM_EXPRESSION_ROUTINES)
                     {
                         if args.len() > MAX_PARAMETERS {
                             return Err(Error::new(line, "routine argument limit exceeded"));

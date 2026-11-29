@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use crate::forms::{self, Object};
 
+use super::form_method::{FormMembers, FormReference};
 use super::stdlib::oop_events::{
     DynamicObject, GetKeyResult, IndexOrKey, KeySort, MemberKind, OopError, PemStatus,
     PropertyValue, VfpCollection, VfpException, VfpValue,
@@ -15,7 +16,7 @@ use super::{Error, MAX_CALL_DEPTH, ProgramFrame, Runtime, Variable};
 const MAX_CLASSES: usize = 512;
 const MAX_LIBRARIES: usize = 64;
 const MAX_OBJECTS: usize = 4096;
-const MAX_MEMBERS: usize = 512;
+pub(super) const MAX_MEMBERS: usize = 512;
 const MAX_CLASS_DEPTH: usize = 24;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -65,6 +66,7 @@ struct Instance {
     properties: HashMap<String, Value>,
     dynamic: HashMap<String, Value>,
     collection: Option<VfpCollection<Value>>,
+    ole_nodes: Option<FormReference>,
 }
 
 pub(super) struct MethodContext {
@@ -94,6 +96,7 @@ pub(super) struct Objects {
     visible: HashMap<String, Arc<str>>,
     libraries: HashMap<(Arc<str>, String), Arc<str>>,
     instances: HashMap<ObjectId, Instance>,
+    pub(super) form_members: HashMap<FormReference, FormMembers>,
     next_id: usize,
     screen: Option<ObjectId>,
     application: Option<ObjectId>,
@@ -330,9 +333,43 @@ impl Objects {
                 properties: HashMap::new(),
                 dynamic: HashMap::new(),
                 collection: None,
+                ole_nodes: None,
             },
         );
         Ok(id)
+    }
+
+    pub(super) fn form_members_mut(
+        &mut self,
+        reference: FormReference,
+        line: usize,
+    ) -> Result<&mut FormMembers, Error> {
+        if self.form_members.len() >= MAX_OBJECTS && !self.form_members.contains_key(&reference) {
+            return Err(Error::new(line, "form object member limit exceeded"));
+        }
+        Ok(self.form_members.entry(reference).or_default())
+    }
+
+    pub(super) fn create_ole_nodes(
+        &mut self,
+        reference: FormReference,
+        line: usize,
+    ) -> Result<ObjectId, Error> {
+        let id = self.empty_object(line)?;
+        self.instance_mut(id, line)?.ole_nodes = Some(reference);
+        Ok(id)
+    }
+
+    pub(super) fn object_array_mut(
+        &mut self,
+        id: ObjectId,
+        name: &str,
+        line: usize,
+    ) -> Result<&mut Arc<super::stdlib::arrays::VfpArray>, Error> {
+        match self.instance_mut(id, line)?.properties.get_mut(name) {
+            Some(Value::Array(array)) => Ok(array),
+            _ => Err(Error::new(line, format!("{name} is not an array property"))),
+        }
     }
 
     fn find(&self, source: &str, name: &str, visible: bool) -> Option<Definition> {
@@ -811,6 +848,7 @@ impl Runtime<'_, '_, '_> {
                 properties,
                 dynamic: HashMap::new(),
                 collection,
+                ole_nodes: None,
             },
         );
         construction.allocated.push(id);
@@ -985,8 +1023,11 @@ impl Runtime<'_, '_, '_> {
         arguments: Vec<Variable>,
         line: usize,
     ) -> Result<Value, Error> {
-        let class = self.objects.instance(receiver, line)?.class.clone();
-        self.invoke_from(receiver, class, name, arguments, line)
+        let instance = self.objects.instance(receiver, line)?;
+        if let Some(reference) = instance.ole_nodes.clone() {
+            return self.call_ole_nodes(reference, name, &arguments, line);
+        }
+        self.invoke_from(receiver, instance.class.clone(), name, arguments, line)
     }
 
     pub(super) fn call_scoped_method(
@@ -1377,20 +1418,20 @@ fn visual_class(
         row.class.to_ascii_uppercase()
     };
     let library = (!row.class_location.is_empty()).then(|| row.class_location.clone());
-    let properties = row
-        .properties
-        .iter()
-        .map(|(name, value)| {
-            syntax::parse_property(
-                name,
-                if value.trim_ascii().is_empty() {
-                    "''"
-                } else {
-                    value
-                },
-            )
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut properties = Vec::new();
+    for (name, value) in &row.properties {
+        if name.contains('\0') || value.contains('\0') {
+            continue;
+        }
+        let expr = if value.trim_ascii().is_empty() {
+            "''"
+        } else {
+            value
+        };
+        if let Ok(parsed) = syntax::parse_property(name, expr) {
+            properties.push(parsed);
+        }
+    }
     let mut methods = HashMap::new();
     for method in forms::stored_methods(&row.methods).map_err(|error| Error::new(line, error))? {
         let name = method.name.to_ascii_uppercase();

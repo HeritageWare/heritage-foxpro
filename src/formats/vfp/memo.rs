@@ -13,6 +13,10 @@ pub(super) enum BlockError {
 }
 
 impl<'a> Blocks<'a> {
+    pub(super) fn optional(bytes: &'a [u8]) -> Result<Option<Self>, &'static str> {
+        (!bytes.is_empty()).then(|| Self::new(bytes)).transpose()
+    }
+
     pub(super) fn new(bytes: &'a [u8]) -> Result<Self, &'static str> {
         let header = bytes.get(..HEADER_SIZE).ok_or("truncated file header")?;
         let block_size = usize::from(u16::from_be_bytes([header[6], header[7]]));
@@ -79,4 +83,28 @@ pub(super) fn append(bytes: &mut Vec<u8>, text: &[u8], limit: usize) -> Result<u
     bytes.resize(end, 0);
     bytes[..4].copy_from_slice(&((end / block_size) as u32).to_be_bytes());
     Ok(block as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn optional_memo_accepts_empty_input_and_rejects_a_short_header() {
+        assert!(matches!(Blocks::optional(&[]), Ok(None)));
+        assert!(matches!(
+            Blocks::optional(&[0; HEADER_SIZE - 1]),
+            Err("truncated file header")
+        ));
+    }
+
+    #[test]
+    fn valid_header_does_not_allow_a_block_outside_the_file() {
+        let bytes = empty();
+        let blocks = Blocks::optional(&bytes).unwrap().unwrap();
+        assert!(matches!(
+            blocks.payload(2, 1024),
+            Err(BlockError::Invalid("offset outside the file"))
+        ));
+    }
 }

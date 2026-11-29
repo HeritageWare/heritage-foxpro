@@ -129,6 +129,10 @@ impl Runtime<'_, '_, '_> {
                 alias,
                 options,
             } => {
+                let area = area
+                    .as_ref()
+                    .map(|area| self.use_area(area, line))
+                    .transpose()?;
                 self.use_table(
                     path.as_ref(),
                     area.as_ref(),
@@ -223,6 +227,7 @@ impl Runtime<'_, '_, '_> {
             StandardCommand::Scatter(spec) => self.scatter(spec, line)?,
             StandardCommand::Gather(spec) => self.gather(spec, line)?,
             StandardCommand::Copy(spec) => self.copy_to(spec, line)?,
+            StandardCommand::AppendGeneral => {}
             StandardCommand::Append(spec) => self.append_from(spec, line)?,
             StandardCommand::Assert(spec) => {
                 let mut settings = self.standard.settings.clone();
@@ -271,6 +276,44 @@ impl Runtime<'_, '_, '_> {
             }
         }
         Ok(())
+    }
+
+    fn use_area(
+        &mut self,
+        area: &syntax::UseArea,
+        line: usize,
+    ) -> Result<super::AreaSelector, Error> {
+        use super::AreaSelector;
+        let value = match area {
+            syntax::UseArea::Fixed(AreaSelector::Number(number)) => {
+                return Ok(AreaSelector::Number(*number));
+            }
+            syntax::UseArea::Fixed(AreaSelector::Alias(alias)) => {
+                if matches!(alias.as_bytes(), [b'A'..=b'J'])
+                    || self.data.lock().alias_number(alias).is_some()
+                {
+                    return Ok(AreaSelector::Alias(alias.clone()));
+                }
+                let Some(variable) = self.variable(alias) else {
+                    return Ok(AreaSelector::Alias(alias.clone()));
+                };
+                variable.value.borrow().clone()
+            }
+            syntax::UseArea::Expression(expression) => self.eval(expression)?,
+        };
+        match value {
+            Value::Number(area)
+                if area.fract() == 0.0
+                    && (0.0..=f64::from(syntax::MAX_AREA_NUMBER)).contains(&area) =>
+            {
+                Ok(AreaSelector::Number(area as u16))
+            }
+            Value::Character(alias) => Ok(AreaSelector::Alias(alias.trim().to_ascii_uppercase())),
+            _ => Err(Error::new(
+                line,
+                "USE IN requires a work area number or alias",
+            )),
+        }
     }
 
     fn directory_command(
@@ -1030,8 +1073,23 @@ impl Runtime<'_, '_, '_> {
     }
 
     fn command_target_value(&mut self, name: &str, line: usize) -> Result<Option<Value>, Error> {
-        let Target { name, indices } = syntax::parse_target(name, &routine_names(self))
+        let target = syntax::parse_target(name, &routine_names(self))
             .map_err(|err| Error::new(line, err.message()))?;
+        if let Some((receiver, name, indices)) = target.member() {
+            let object = self.eval(receiver)?;
+            return if indices.is_empty() {
+                match object {
+                    Value::Object(id) => self.objects.get(id, name, line).map(Some),
+                    object => {
+                        let object = self.form_receiver(object, line)?;
+                        self.object_property(object, name, line).map(Some)
+                    }
+                }
+            } else {
+                self.member_index(object, name, indices, line).map(Some)
+            };
+        }
+        let Target { name, indices } = target;
         if indices.is_empty() {
             Ok(self.variable(&name).map(|var| var.value.borrow().clone()))
         } else {

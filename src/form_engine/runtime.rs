@@ -24,6 +24,7 @@ use crate::application::{
 use crate::output::write_escaped;
 
 const MAX_LIST_ITEMS: usize = 512;
+const MAX_TREE_NODES: usize = 1_024;
 const MAX_CONTROLS: usize = 256;
 const MAX_GRID_ROWS: usize = 64;
 const MAX_GRID_COLUMNS: usize = 32;
@@ -87,6 +88,17 @@ pub struct List {
     pub items: Vec<String>,
     pub selected: Option<usize>,
     pub(super) pending: Option<usize>,
+    cleared: bool,
+}
+
+pub type Trees = BTreeMap<String, Vec<TreeNode>>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TreeNode {
+    pub parent_key: String,
+    pub key: String,
+    pub text: String,
+    pub image: String,
 }
 
 pub type Grids = BTreeMap<String, Grid>;
@@ -203,6 +215,7 @@ pub struct Session {
     memory_transfer: bool,
     pending_memory: BTreeMap<usize, FormValue>,
     lists: Lists,
+    trees: Trees,
     alias: Option<String>,
     clicks: HashMap<usize, Rc<FormMethod>>,
     closed: bool,
@@ -218,7 +231,7 @@ impl List {
         Self {
             items,
             selected,
-            pending: None,
+            ..Self::default()
         }
     }
 }
@@ -375,6 +388,10 @@ impl Session {
         &self.lists
     }
 
+    pub fn trees(&self) -> &Trees {
+        &self.trees
+    }
+
     pub fn record(&self) -> Option<(usize, usize)> {
         let (position, count) = self.data.cursor(self.alias.as_deref()?)?;
         Some((position.map_or(0, |position| position + 1), count))
@@ -437,6 +454,7 @@ impl Session {
         let clicks = self.clicks.clone();
         let focus = self.focus;
         let lists = self.lists.clone();
+        let trees = self.trees.clone();
         let closed = self.closed;
         self.applying_action = true;
         let result = self.apply_action(action).and_then(|name| {
@@ -468,6 +486,7 @@ impl Session {
             self.clicks = clicks;
             self.focus = focus;
             self.lists = lists;
+            self.trees = trees;
             self.closed = closed;
             self.release_requested = false;
         }
@@ -684,6 +703,7 @@ impl Session {
             memory_transfer: false,
             pending_memory: BTreeMap::new(),
             lists: Lists::new(),
+            trees: Trees::new(),
             alias,
             clicks: HashMap::new(),
             closed: false,
@@ -848,7 +868,8 @@ impl Session {
             let bound = self.bindings.contains_key(&self.control_ids[index]);
             let control = &mut self.controls[index];
             let list = self.lists.entry(control.name.clone()).or_default();
-            if let Some(items) = items
+            if !list.cleared
+                && let Some(items) = items
                 && items != list.items
             {
                 list.items = items;
@@ -1490,14 +1511,17 @@ impl Session {
         self.record_tree_edit();
         for index in indices {
             let control = &mut self.controls[index];
+            let target = format!("{new}{}", &control.name[old.len()..]);
             if let Some(list) = self.lists.remove(&control.name) {
-                self.lists
-                    .insert(format!("{new}{}", &control.name[old.len()..]), list);
+                self.lists.insert(target.clone(), list);
+            }
+            if let Some(nodes) = self.trees.remove(&control.name) {
+                self.trees.insert(target.clone(), nodes);
             }
             if !control.name.eq_ignore_ascii_case(&old) {
                 control.parent = format!("{new}{}", &control.parent[old.len()..]);
             }
-            control.name = format!("{new}{}", &control.name[old.len()..]);
+            control.name = target;
         }
         self.rebuild_names();
         Ok(())
@@ -1546,6 +1570,57 @@ impl Session {
         if let Some(choice) = list.pending.filter(|choice| *choice <= list.items.len()) {
             self.select(index, choice)?;
         }
+        Ok(())
+    }
+
+    fn clear_list(&mut self, object: FormObject) -> Result<(), String> {
+        self.set_property(object, "Value", FormValue::Character("".into()))?;
+        self.object_mut(object).properties.remove("displayvalue");
+        *self.list_mut(object).expect("live list") = List {
+            cleared: true,
+            ..List::default()
+        };
+        Ok(())
+    }
+
+    fn list_mut(&mut self, object: FormObject) -> Option<&mut List> {
+        let index = self.control_index(object)?;
+        self.lists.get_mut(&self.controls[index].name)
+    }
+
+    fn add_tree_node(
+        &mut self,
+        object: FormObject,
+        parent: &FormValue,
+        key: &str,
+        text: &str,
+        image: Option<&FormValue>,
+    ) -> Result<(), String> {
+        let parent_key = match parent {
+            FormValue::Character(parent) => parent.as_ref(),
+            _ => "",
+        };
+        let image = match image {
+            Some(FormValue::Character(image)) => image.to_string(),
+            Some(FormValue::Number(image)) => image.to_string(),
+            _ => String::new(),
+        };
+        if [parent_key, key, text, &image]
+            .iter()
+            .any(|value| value.len() > MAX_CELL_BYTES)
+        {
+            return Err("tree node text limit exceeded".into());
+        }
+        if self.trees.values().map(Vec::len).sum::<usize>() >= MAX_TREE_NODES {
+            return Err("tree node limit exceeded".into());
+        }
+        let name = &self.controls[self.control_index(object).expect("live OLE control")].name;
+        self.trees.entry(name.clone()).or_default().push(TreeNode {
+            parent_key: parent_key.into(),
+            key: key.into(),
+            text: text.into(),
+            image,
+        });
         Ok(())
     }
 
@@ -1734,6 +1809,7 @@ impl Session {
                 self.custom.remove(&Some(id));
                 self.clicks.remove(&id);
                 self.lists.remove(&control.name);
+                self.trees.remove(&control.name);
                 false
             } else {
                 true
@@ -2194,9 +2270,7 @@ impl FormHost for Session {
         }
         if is_ole_control(&target.base_class)
             && matches!(name.as_str(), "listimages" | "nodes" | "object")
-            && !target.properties.contains_key(&name)
         {
-            // ActiveX collection calls can use the same headless placeholder.
             return Some(object);
         }
         let (collection, index) = if let Some(index) = name.strip_prefix("page") {
@@ -2222,6 +2296,11 @@ impl FormHost for Session {
         }
         let name = name.to_ascii_lowercase();
         let object = self.object(receiver);
+        if name == "hwnd"
+            && let Some(value) = runtime_default(&object.base_class, &name)
+        {
+            return Ok(default_value(value));
+        }
         if let Some(collection) = ChildCollection::counted(object, &name) {
             return Ok(FormValue::Number(
                 self.collection(receiver, collection).count() as f64,
@@ -2282,7 +2361,7 @@ impl FormHost for Session {
                     .and_then(|list| list.selected)
                     .map_or(0, |index| index + 1) as f64,
             ),
-            "listcount" if raw.is_none() && is_list(object) => FormValue::Number(
+            "listcount" if is_list(object) => FormValue::Number(
                 self.lists
                     .get(&object.name)
                     .map_or(0, |list| list.items.len()) as f64,
@@ -2302,6 +2381,9 @@ impl FormHost for Session {
     ) -> Result<(), String> {
         self.require_object(object)?;
         let mut name = name.to_ascii_lowercase();
+        if name == "hwnd" && runtime_default(&self.object(object).base_class, &name).is_some() {
+            return Err("hWnd is read-only".into());
+        }
         if self.memory_transfer
             && object == FormObject::ROOT
             && let Some(id) = memory_index(&name)
@@ -2431,6 +2513,9 @@ impl FormHost for Session {
         if refresh {
             self.refresh()?;
         } else if requery {
+            if let Some(list) = self.list_mut(object) {
+                list.cleared = false;
+            }
             self.refresh_lists();
         }
         Ok(())
@@ -2462,6 +2547,21 @@ impl FormHost for Session {
         let name = name.to_ascii_uppercase();
         match (name.as_str(), args) {
             ("ADDITEM", [FormValue::Character(value)]) if !ole => self.add_item(object, value)?,
+            ("CLEAR", []) if is_list(self.object(object)) => self.clear_list(object)?,
+            (
+                "NODES_ADD" | "ADD",
+                [
+                    parent,
+                    _relationship,
+                    FormValue::Character(key),
+                    FormValue::Character(text),
+                    rest @ ..,
+                ],
+            ) if ole => self.add_tree_node(object, parent, key, text, rest.first())?,
+            ("NODES_CLEAR" | "CLEAR", []) if ole => {
+                let index = self.control_index(object).expect("live OLE control");
+                self.trees.remove(&self.controls[index].name);
+            }
             ("SETALL", [FormValue::Character(property), value]) => {
                 self.set_all(object, property, value, "")?
             }
@@ -2475,7 +2575,14 @@ impl FormHost for Session {
             ) => {
                 self.set_all(object, property, value, class)?;
             }
-            ("REFRESH" | "REQUERY", []) => self.refresh()?,
+            ("REFRESH" | "REQUERY", []) => {
+                if name == "REQUERY"
+                    && let Some(list) = self.list_mut(object)
+                {
+                    list.cleared = false;
+                }
+                self.refresh()?;
+            }
             ("SHOW", []) => self.set_property(object, "visible", FormValue::Logical(true))?,
             ("SHOW", [style]) if matches!(form_integer(style), Some(0 | 1)) => {
                 if object == FormObject::ROOT {
@@ -2889,6 +2996,93 @@ mod tests {
     }
 
     #[test]
+    fn clear_resets_both_list_controls_and_keeps_them_empty_until_requery() {
+        let mut session = open(
+            object("Demo", "form", "", &[]),
+            vec![
+                properties(
+                    object("Combo", "combobox", "Demo", &[]),
+                    &[
+                        ("rowsourcetype", "1"),
+                        ("rowsource", "'one,two'"),
+                        ("displayvalue", "'stale'"),
+                    ],
+                ),
+                properties(
+                    object("List", "listbox", "Demo", &[]),
+                    &[
+                        ("rowsourcetype", "1"),
+                        ("rowsource", "'one,two'"),
+                        ("displayvalue", "'stale'"),
+                    ],
+                ),
+                object(
+                    "Empty",
+                    "commandbutton",
+                    "Demo",
+                    &[("Click", "THISFORM.Combo.Clear()\nTHISFORM.List.Clear()")],
+                ),
+            ],
+        );
+        for name in ["Combo", "List"] {
+            let control = session.child(FormObject::ROOT, name).unwrap();
+            session
+                .set_list_index(control, FormValue::Number(2.0))
+                .unwrap();
+            session
+                .set_list_index(control, FormValue::Number(3.0))
+                .unwrap();
+            assert_eq!(session.lists()[name].selected, Some(1));
+            assert_eq!(session.lists()[name].pending, Some(3));
+        }
+        session.apply(&Action::Click("Empty".into())).unwrap();
+        for name in ["Combo", "List"] {
+            let control = session.child(FormObject::ROOT, name).unwrap();
+            let list = &session.lists()[name];
+            assert!(list.items.is_empty());
+            assert_eq!(list.selected, None);
+            assert_eq!(list.pending, None);
+            for property in ["ListIndex", "ListCount"] {
+                assert!(matches!(
+                    session.property(control, property),
+                    Ok(FormValue::Number(0.0))
+                ));
+            }
+            for property in ["Value", "DisplayValue"] {
+                assert!(
+                    matches!(session.property(control, property), Ok(FormValue::Character(text)) if text.is_empty())
+                );
+            }
+            session.add_item(control, "replacement").unwrap();
+            session.refresh().unwrap();
+            assert_eq!(session.lists()[name].items, ["replacement"]);
+            session.native_method(control, "Requery", &[]).unwrap();
+            assert_eq!(session.lists()[name].items, ["one", "two"]);
+        }
+    }
+
+    #[test]
+    fn form_and_formset_expose_a_read_only_numeric_window_handle() {
+        for class in ["form", "formset"] {
+            let mut session = open(
+                properties(object("Demo", class, "", &[]), &[("hwnd", "99")]),
+                vec![object("Input", "textbox", "Demo", &[])],
+            );
+            let root = FormObject::ROOT;
+            assert!(matches!(
+                session.property(root, "hWnd"),
+                Ok(FormValue::Number(1.0))
+            ));
+            assert_eq!(
+                session.set_property(root, "hWnd", FormValue::Number(2.0)),
+                Err("hWnd is read-only".into())
+            );
+            let textbox = session.child(root, "Input").unwrap();
+            assert!(session.property(textbox, "hWnd").is_err());
+        }
+    }
+
+    #[test]
     fn indexed_collections_use_live_direct_children_in_order() {
         let mut session = open(
             properties(object("Demo", "form", "", &[]), &[("controlcount", "91")]),
@@ -3074,6 +3268,10 @@ mod tests {
         assert_eq!(session.output(), "\r\nO O");
         assert_eq!(session.child(tabs, "oleTree"), None);
         assert_eq!(session.parent(tree), Some(page));
+        for collection in ["Object", "Nodes", "ListImages"] {
+            assert_eq!(session.child(tree, collection), Some(tree));
+            assert_eq!(session.child(images, collection), Some(images));
+        }
         assert!(matches!(
             session.property(tree, "customFLAG"),
             Ok(FormValue::Logical(true))
@@ -3091,6 +3289,99 @@ mod tests {
         );
         assert!(session.native_method(images, "ForeignMethod", &[]).unwrap());
         assert!(!session.native_method(page, "ForeignMethod", &[]).unwrap());
+    }
+
+    #[test]
+    fn tree_nodes_follow_control_names_and_roll_back_on_failed_events() {
+        let mut session = open(
+            object(
+                "Demo",
+                "form",
+                "",
+                &[(
+                    "Init",
+                    "THIS.Panel.Tree.Object.Nodes.Add(.F., 1, 'root', 'Root')\n\
+                     THIS.Panel.Tree.Sorted = .T.",
+                )],
+            ),
+            vec![
+                object("Panel", "container", "Demo", &[]),
+                object("Panel.Tree", "olecontrol", "Panel", &[]),
+                object(
+                    "Fail",
+                    "commandbutton",
+                    "Demo",
+                    &[("Click", "THISFORM.Panel.Tree.Nodes.Clear()\nERROR 'Failed'")],
+                ),
+            ],
+        );
+        let root = FormObject::ROOT;
+        let panel = session.child(root, "Panel").unwrap();
+        let tree = session.child(panel, "Tree").unwrap();
+        assert!(matches!(
+            session.property(tree, "Sorted"),
+            Ok(FormValue::Logical(true))
+        ));
+        assert_eq!(session.trees()["Panel.Tree"][0].parent_key, "");
+        assert!(
+            session
+                .native_method(
+                    tree,
+                    "nodes_add",
+                    &[
+                        FormValue::Character("root".into()),
+                        FormValue::Number(4.0),
+                        FormValue::Character("child".into()),
+                        FormValue::Character("Child & more".into()),
+                        FormValue::Character("image-key".into()),
+                    ]
+                )
+                .unwrap()
+        );
+        let child = TreeNode {
+            parent_key: "root".into(),
+            key: "child".into(),
+            text: "Child & more".into(),
+            image: "image-key".into(),
+        };
+        assert!(session.apply(&Action::Click("Fail".into())).is_err());
+        assert_eq!(session.trees()["Panel.Tree"][1], child);
+
+        session.rename(panel, "Renamed").unwrap();
+        assert!(!session.trees().contains_key("Panel.Tree"));
+        assert_eq!(session.trees()["Renamed.Tree"][1], child);
+        assert!(session.native_method(tree, "nodes_clear", &[]).unwrap());
+        assert!(session.trees().is_empty());
+        session
+            .add_tree_node(tree, &FormValue::Null, "another", "Another", None)
+            .unwrap();
+        session.remove_object(panel, "Tree").unwrap();
+        assert!(session.trees().is_empty());
+    }
+
+    #[test]
+    fn tree_nodes_are_bounded_and_clear_recovers_capacity() {
+        let mut session = open(
+            object("Demo", "form", "", &[]),
+            vec![object("Tree", "oleboundcontrol", "Demo", &[])],
+        );
+        let tree = session.child(FormObject::ROOT, "Tree").unwrap();
+        for index in 0..MAX_TREE_NODES {
+            session
+                .add_tree_node(tree, &FormValue::Null, &index.to_string(), "Node", None)
+                .unwrap();
+        }
+        assert!(
+            session
+                .add_tree_node(tree, &FormValue::Null, "over", "Overflow", None)
+                .is_err()
+        );
+        assert_eq!(session.trees()["Tree"].len(), MAX_TREE_NODES);
+        session.native_method(tree, "Clear", &[]).unwrap();
+        session
+            .add_tree_node(tree, &FormValue::Null, "new", "New", None)
+            .unwrap();
+        assert_eq!(session.trees()["Tree"].len(), 1);
     }
 
     fn customer_cursor(alias: &str, names: &[&str]) -> LoadedBinding {
@@ -3613,6 +3904,7 @@ mod tests {
                 record: session.record(),
                 revision: 1,
                 grids: &grids,
+                trees: session.trees(),
                 click_targets: session.click_targets(),
                 has_record_buttons: false,
                 program_output: "",

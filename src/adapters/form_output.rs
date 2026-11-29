@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::io::{self, Write};
 
-use crate::form_engine::controls_catalog::BaseControlClass;
-use crate::form_engine::runtime::{Grids, List, Lists, value_list};
+use crate::form_engine::controls_catalog::{BaseControlClass, is_ole_control};
+use crate::form_engine::runtime::{Grids, List, Lists, TreeNode, Trees, value_list};
 use heritage_foxpro::forms::Object;
 
 pub(crate) fn preview(
@@ -90,6 +90,7 @@ pub struct Live<'a> {
     pub record: Option<(usize, usize)>,
     pub revision: u64,
     pub grids: &'a Grids,
+    pub trees: &'a Trees,
     pub click_targets: Vec<&'a str>,
     pub has_record_buttons: bool,
     pub program_output: &'a str,
@@ -138,7 +139,7 @@ fn render(
         writeln!(output, "<script src=\"/events.js\" defer></script>")?;
     }
     output.write_all(STYLE.as_bytes())?;
-    escape(title, output)?;
+    write_escaped(title, output)?;
     write!(
         output,
         "</title></head><body>\n<main class=\"window\" aria-labelledby=\"form-title\" style=\"width:{width}px\""
@@ -154,7 +155,7 @@ fn render(
         }
     }
     write!(output, "><h1 class=\"titlebar\" id=\"form-title\">")?;
-    escape(title, output)?;
+    write_escaped(title, output)?;
     write!(
         output,
         "</h1><div class=\"client\" style=\"width:{width}px;height:{height}px;"
@@ -181,7 +182,14 @@ fn render(
     let mut items: Vec<_> = controls
         .iter()
         .enumerate()
-        .map(|(index, object)| Control::new(index, object))
+        .map(|(index, object)| {
+            let nodes = live
+                .as_ref()
+                .and_then(|live| live.trees.get(&object.name))
+                .map(Vec::as_slice)
+                .filter(|nodes| !nodes.is_empty());
+            Control::new(index, object, nodes)
+        })
         .collect();
     let mut panel_items = vec![Vec::new(); controls.len() + 1];
     for (index, control) in items.iter_mut().enumerate() {
@@ -281,7 +289,7 @@ fn render(
                 output,
                 "<pre class=\"event-output\" role=\"status\" aria-label=\"Program output\">"
             )?;
-            escape(live.program_output, output)?;
+            write_escaped(live.program_output, output)?;
             write!(output, "</pre>")?;
         }
         write!(output, "<p id=\"event-error\" role=\"alert\" hidden></p>")?;
@@ -379,6 +387,9 @@ impl Scene<'_, '_> {
         let mut placed = (*control).clone();
         placed.left = placed.left.saturating_sub(origin.0);
         placed.top = placed.top.saturating_sub(origin.1);
+        if let Some(nodes) = placed.tree_nodes {
+            return treeview(&placed, nodes, output);
+        }
         match placed.class {
             "grid" => self.grid(&placed, output),
             "pageframe" => self.pageframe(&placed, (control.left, control.top), output),
@@ -480,7 +491,7 @@ impl Scene<'_, '_> {
                 write!(output, "<tr>")?;
                 for value in row {
                     write!(output, "<td>")?;
-                    escape(value, output)?;
+                    write_escaped(value, output)?;
                     write!(output, "</td>")?;
                 }
                 write!(output, "</tr>")?;
@@ -587,6 +598,79 @@ impl Scene<'_, '_> {
     }
 }
 
+const TREE_LIST: &str = "<ul style=\"margin:0;padding-inline-start:1.25em;list-style:none;\">";
+
+fn treeview(control: &Control<'_>, nodes: &[TreeNode], output: &mut impl Write) -> io::Result<()> {
+    let mut by_key = HashMap::new();
+    for (index, node) in nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, node)| !node.key.is_empty())
+    {
+        by_key.entry(node.key.to_ascii_lowercase()).or_insert(index);
+    }
+    let mut siblings = vec![Vec::new(); nodes.len() + 1];
+    for (index, node) in nodes.iter().enumerate() {
+        let parent = by_key
+            .get(&node.parent_key.to_ascii_lowercase())
+            .copied()
+            .unwrap_or(nodes.len());
+        siblings[parent].push(index);
+    }
+    if is_true(control.object, "sorted") {
+        for group in &mut siblings {
+            group.sort_by_cached_key(|&index| nodes[index].text.to_lowercase());
+        }
+    }
+
+    control.open("div", output)?;
+    write!(output, ">{TREE_LIST}")?;
+    enum Element {
+        Node(usize),
+        EndBranch,
+    }
+    let mut visited = vec![false; nodes.len()];
+    let mut pending = Vec::new();
+    let roots = siblings.pop().expect("root group exists");
+    // Any nodes left after the roots belong to a cycle. Render each of them once.
+    for root in roots.into_iter().chain(0..nodes.len()) {
+        pending.push(Element::Node(root));
+        while let Some(element) = pending.pop() {
+            let index = match element {
+                Element::Node(index) if !std::mem::replace(&mut visited[index], true) => index,
+                Element::Node(_) => continue,
+                Element::EndBranch => {
+                    write!(output, "</ul></details></li>")?;
+                    continue;
+                }
+            };
+            let node = &nodes[index];
+            let mut children = siblings[index]
+                .iter()
+                .rev()
+                .copied()
+                .filter(|&child| !visited[child])
+                .peekable();
+            write!(output, "<li")?;
+            if !node.image.is_empty() {
+                attribute("data-image", &node.image, output)?;
+            }
+            write!(output, ">")?;
+            if children.peek().is_some() {
+                write!(output, "<details open><summary>")?;
+                write_escaped(&node.text, output)?;
+                write!(output, "</summary>{TREE_LIST}")?;
+                pending.push(Element::EndBranch);
+                pending.extend(children.map(Element::Node));
+            } else {
+                write_escaped(&node.text, output)?;
+                write!(output, "</li>")?;
+            }
+        }
+    }
+    writeln!(output, "</ul></div>")
+}
+
 #[derive(Clone)]
 struct Control<'a> {
     index: usize,
@@ -599,37 +683,44 @@ struct Control<'a> {
     height: i32,
     ancestor_disabled: bool,
     radio: Option<(usize, bool)>,
+    tree_nodes: Option<&'a [TreeNode]>,
 }
 
 impl<'a> Control<'a> {
-    fn new(index: usize, object: &'a Object) -> Option<Self> {
+    fn new(index: usize, object: &'a Object, tree_nodes: Option<&'a [TreeNode]>) -> Option<Self> {
         if is_false(object, "visible") {
             return None;
         }
-        let metadata = BaseControlClass::from_name(&object.base_class)?.metadata();
-        let class = match metadata.class {
-            BaseControlClass::Label => "label",
-            BaseControlClass::TextBox => "textbox",
-            BaseControlClass::EditBox => "editbox",
-            BaseControlClass::ListBox => "listbox",
-            BaseControlClass::ComboBox => "combobox",
-            BaseControlClass::CheckBox => "checkbox",
-            BaseControlClass::CommandButton => "commandbutton",
-            BaseControlClass::Container | BaseControlClass::Control => "container",
-            BaseControlClass::Grid => "grid",
-            BaseControlClass::Column => "column",
-            BaseControlClass::Header => "header",
-            BaseControlClass::PageFrame => "pageframe",
-            BaseControlClass::Page => "page",
-            BaseControlClass::OptionGroup => "optiongroup",
-            BaseControlClass::CommandGroup => "commandgroup",
-            BaseControlClass::OptionButton => "optionbutton",
-            BaseControlClass::Spinner => "spinner",
-            BaseControlClass::Image => "image",
-            BaseControlClass::Shape => "shape",
-            BaseControlClass::Line => "line",
-            BaseControlClass::Timer => "timer",
-            BaseControlClass::Form | BaseControlClass::FormSet => return None,
+        let metadata =
+            BaseControlClass::from_name(&object.base_class).map(BaseControlClass::metadata);
+        let tree_nodes = tree_nodes.filter(|_| is_ole_control(&object.base_class));
+        let class = if tree_nodes.is_some() {
+            "treeview"
+        } else {
+            match metadata?.class {
+                BaseControlClass::Label => "label",
+                BaseControlClass::TextBox => "textbox",
+                BaseControlClass::EditBox => "editbox",
+                BaseControlClass::ListBox => "listbox",
+                BaseControlClass::ComboBox => "combobox",
+                BaseControlClass::CheckBox => "checkbox",
+                BaseControlClass::CommandButton => "commandbutton",
+                BaseControlClass::Container | BaseControlClass::Control => "container",
+                BaseControlClass::Grid => "grid",
+                BaseControlClass::Column => "column",
+                BaseControlClass::Header => "header",
+                BaseControlClass::PageFrame => "pageframe",
+                BaseControlClass::Page => "page",
+                BaseControlClass::OptionGroup => "optiongroup",
+                BaseControlClass::CommandGroup => "commandgroup",
+                BaseControlClass::OptionButton => "optionbutton",
+                BaseControlClass::Spinner => "spinner",
+                BaseControlClass::Image => "image",
+                BaseControlClass::Shape => "shape",
+                BaseControlClass::Line => "line",
+                BaseControlClass::Timer => "timer",
+                BaseControlClass::Form | BaseControlClass::FormSet => return None,
+            }
         };
         let default_caption = if class == "optionbutton" {
             display_name(object)
@@ -643,10 +734,19 @@ impl<'a> Control<'a> {
             caption: Caption::new(property(object, "caption").map_or(default_caption, literal)),
             left: number(property(object, "left").unwrap_or("0"))?,
             top: number(property(object, "top").unwrap_or("0"))?,
-            width: control_dimension(object, "width", metadata.defaults.width.unwrap_or(0))?,
-            height: control_dimension(object, "height", metadata.defaults.height.unwrap_or(0))?,
+            width: control_dimension(
+                object,
+                "width",
+                metadata.and_then(|m| m.defaults.width).unwrap_or(0),
+            )?,
+            height: control_dimension(
+                object,
+                "height",
+                metadata.and_then(|m| m.defaults.height).unwrap_or(0),
+            )?,
             ancestor_disabled: false,
             radio: None,
+            tree_nodes,
         })
     }
 
@@ -664,6 +764,12 @@ impl<'a> Control<'a> {
             output,
             "<{tag} class=\"control {class}\" style=\"left:{left}px;top:{top}px;width:{width}px;height:{height}px;"
         )?;
+        if class == &"treeview" {
+            write!(
+                output,
+                "overflow:auto;background:white;border:1px solid #8c8c8c;"
+            )?;
+        }
         appearance(object, class, output)?;
         write!(output, "\"")?;
         attribute("data-vfp-name", &object.name, output)?;
@@ -835,7 +941,7 @@ impl<'a> Control<'a> {
             "editbox" => {
                 // HTML strips the first line break after a textarea start tag.
                 writeln!(output, ">")?;
-                escape(value, output)?;
+                write_escaped(value, output)?;
                 writeln!(output, "</textarea>")
             }
             "listbox" | "combobox" => {
@@ -851,12 +957,12 @@ impl<'a> Control<'a> {
                         } else {
                             write!(output, "<option>")?;
                         }
-                        escape(item, output)?;
+                        write_escaped(item, output)?;
                         write!(output, "</option>")?;
                     }
                 } else if !value.is_empty() {
                     write!(output, "<option selected>")?;
-                    escape(value, output)?;
+                    write_escaped(value, output)?;
                     write!(output, "</option>")?;
                 }
                 writeln!(output, "</select>")
@@ -1094,23 +1200,23 @@ impl<'a> Caption<'a> {
     }
 
     fn write(&self, output: &mut impl Write) -> io::Result<()> {
-        escape(self.before, output)?;
+        write_escaped(self.before, output)?;
         if let Some(key) = self.key {
             write!(output, "<u>")?;
-            escape(key.encode_utf8(&mut [0; 4]), output)?;
+            write_escaped(key.encode_utf8(&mut [0; 4]), output)?;
             write!(output, "</u>")?;
         }
-        escape(self.after, output)
+        write_escaped(self.after, output)
     }
 }
 
 fn attribute(name: &str, value: &str, output: &mut impl Write) -> io::Result<()> {
     write!(output, " {name}=\"")?;
-    escape(value, output)?;
+    write_escaped(value, output)?;
     write!(output, "\"")
 }
 
-fn escape(value: &str, output: &mut impl Write) -> io::Result<()> {
+fn write_escaped(value: &str, output: &mut impl Write) -> io::Result<()> {
     for character in value.chars() {
         match character {
             '&' => output.write_all(b"&amp;")?,
@@ -1149,6 +1255,88 @@ mod tests {
         let mut bytes = Vec::new();
         html(form, controls, &mut bytes).unwrap();
         String::from_utf8(bytes).unwrap()
+    }
+
+    fn render_live(form: &Object, controls: &[&Object], trees: &Trees) -> String {
+        let mut bytes = Vec::new();
+        html_live(
+            form,
+            controls,
+            &Lists::new(),
+            Live {
+                window_type: 0,
+                record: None,
+                revision: 0,
+                grids: &Grids::new(),
+                trees,
+                click_targets: Vec::new(),
+                has_record_buttons: false,
+                program_output: "",
+            },
+            &mut bytes,
+        )
+        .unwrap();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn ole_controls_without_nodes_leave_the_html_byte_identical() {
+        let form = object("form", "Demo", &[]);
+        let label = object("label", "Caption", &[("caption", "'Main'")]);
+        let tree = object("olecontrol", "Tree", &[("width", "140"), ("height", "100")]);
+        assert_eq!(render(&form, &[&label, &tree]), render(&form, &[&label]));
+        let no_tree = render_live(&form, &[&label], &Trees::new());
+        assert_eq!(render_live(&form, &[&label, &tree], &Trees::new()), no_tree);
+        let empty_tree = Trees::from([("Tree".into(), Vec::new())]);
+        assert_eq!(render_live(&form, &[&label, &tree], &empty_tree), no_tree);
+    }
+
+    #[test]
+    fn live_treeviews_render_sorted_siblings_in_nested_lists_with_escaped_labels() {
+        let form = object("form", "Demo", &[]);
+        let frame = object("pageframe", "Tabs", &[("left", "10"), ("top", "20")]);
+        let mut page = object("page", "Tabs.Browse", &[("left", "12"), ("top", "24")]);
+        page.parent = frame.name.clone();
+        let mut tree = object(
+            "olecontrol",
+            "Tabs.Browse.Tree",
+            &[
+                ("left", "17"),
+                ("top", "30"),
+                ("width", "140"),
+                ("height", "100"),
+                ("sorted", ".T."),
+            ],
+        );
+        tree.parent = page.name.clone();
+        let nodes = [
+            ("ROOT", "z", "Zebra", ""),
+            ("", "root", "Root & Groups", ""),
+            ("root", "a", "<Résumé>", "image\" onerror=\"unsafe"),
+            ("z", "g", "Grandchild", ""),
+            ("missing", "orphan", "Detached", ""),
+        ]
+        .map(|(parent, key, text, image)| TreeNode {
+            parent_key: parent.into(),
+            key: key.into(),
+            text: text.into(),
+            image: image.into(),
+        });
+        let trees = Trees::from([(tree.name.clone(), nodes.into())]);
+        let markup = render_live(&form, &[&frame, &page, &tree], &trees);
+        assert!(markup.contains(
+            "<div class=\"control treeview\" style=\"left:5px;top:6px;width:140px;height:100px;"
+        ));
+        assert!(markup.contains(&format!(
+            "{TREE_LIST}<li>Detached</li><li><details open><summary>Root &amp; Groups</summary>{TREE_LIST}\
+             <li data-image=\"image&quot; onerror=&quot;unsafe\">&lt;Résumé&gt;</li>\
+             <li><details open><summary>Zebra</summary>{TREE_LIST}<li>Grandchild</li>\
+             </ul></details></li></ul></details></li></ul></div>"
+        )));
+
+        tree.properties.insert("sorted".into(), ".F.".into());
+        let markup = render_live(&form, &[&frame, &page, &tree], &trees);
+        assert!(markup.find("<summary>Zebra").unwrap() < markup.find("&lt;Résumé&gt;").unwrap());
     }
 
     #[test]

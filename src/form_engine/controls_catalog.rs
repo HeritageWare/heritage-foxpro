@@ -218,7 +218,7 @@ control_catalog! {
         anchor: None,
         border_style: Some(3),
         ..ControlDefaults::input(375, 250)
-    }, &[("AutoCenter", Boolean(false)), ("ScaleMode", Integer(3)), ("ShowTips", Boolean(false))], &[
+    }, &[("AutoCenter", Boolean(false)), ("hWnd", Integer(1)), ("ScaleMode", Integer(3)), ("ShowTips", Boolean(false))], &[
         "Activate", "AfterDock", "BeforeDock", "Click", "DblClick", "Deactivate",
         "Destroy", "DragDrop", "DragOver", "Error", "GotFocus", "Init", "KeyPress",
         "Load", "LostFocus", "MiddleClick", "MouseDown", "MouseMove", "MouseUp",
@@ -229,7 +229,7 @@ control_catalog! {
     FormSet, false, ControlDefaults {
         visible: Some(true),
         ..ControlDefaults::NONE
-    }, &[], &[
+    }, &[("hWnd", Integer(1))], &[
         "Activate", "Deactivate", "Destroy", "Error", "Init", "Load",
         "ReadActivate", "ReadDeactivate", "ReadShow", "ReadValid", "ReadWhen", "Unload",
     ];
@@ -498,6 +498,7 @@ pub(super) fn runtime_default(base_class: &str, property: &str) -> Option<Proper
         }
         "readonly" if editor || list || ole => Boolean(false),
         "multiselect" if list => Boolean(false),
+        "sorted" if ole => Boolean(false),
         "listcount" | "topindex" if list => Integer(0),
         "text" | "displayvalue" if editor => Text(""),
         "displayvalue" if list => Text(""),

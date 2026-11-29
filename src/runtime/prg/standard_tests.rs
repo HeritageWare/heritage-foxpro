@@ -653,15 +653,17 @@ fn prg_child_methods_inherit_overrides_and_execute_with_the_child_receiver() {
 #[test]
 fn declared_dll_aliases_round_trip_and_report_a_safe_stub_call() {
     let source = r#"
-        DECLARE INTEGER GetTickCount IN kernel32 AS TickCount
-        DECLARE INTEGER SendMessage IN user32 INTEGER hWnd, STRING @text
-        ? TickCount()
+        DECLARE SetWindowLong IN Win32Api AS _Sol_SetWindowLong INTEGER, INTEGER, INTEGER
+        DECLARE INTEGER GetTickCount IN kernel32
+        DECLARE SendMessage IN user32 SHORT code, LONG handle, SINGLE amount, DOUBLE rate, STRING @text, OBJECT, VARIANT
+        buffer = "initial"
+        ? _Sol_SetWindowLong(1, 2, 0x00080000), GetTickCount(), SendMessage(,,,, @m.buffer, ,), 0XFF, buffer
     "#;
     let program = super::HeritageIrV1::compile(source, "dll.prg", None).unwrap();
     let bytes = program.to_bytes().unwrap();
     let program = super::HeritageIrV1::from_bytes(&bytes).unwrap();
     let mut output = Vec::new();
-    let error = CommandSession::default()
+    CommandSession::default()
         .run_parsed(
             &program.diagnostics,
             &program.program,
@@ -670,9 +672,8 @@ fn declared_dll_aliases_round_trip_and_report_a_safe_stub_call() {
             &mut output,
             None,
         )
-        .unwrap_err();
-    assert!(error.message().contains("external DLL function TICKCOUNT"));
-    assert_eq!(error.line(), 4);
+        .unwrap();
+    assert_eq!(output, b"\r\n0 0 0 255 initial");
 }
 
 #[test]
@@ -751,16 +752,16 @@ fn vfp9_bare_calls_preserve_array_assignments_and_accept_builtin_reference_opera
         "\r\nNAME 4 9 8 Sample"
     );
 
-    let error = run(
-        r#"
-        DECLARE INTEGER FillBuffer IN systemlib STRING @buffer
-        buffer = "initial"
-        FillBuffer(@m.buffer)
-        "#,
-        &mut Vec::new(),
-    )
-    .unwrap_err();
-    assert!(error.message().contains("external DLL function FILLBUFFER"));
+    assert_eq!(
+        output(
+            r#"
+            DECLARE INTEGER FillBuffer IN systemlib STRING @buffer
+            buffer = "initial"
+            ? FillBuffer(@m.buffer), buffer
+            "#,
+        ),
+        "\r\n0 initial"
+    );
 }
 
 #[test]
@@ -899,6 +900,7 @@ fn vfp9_compiled_form_receivers_resolve_collections_and_formset_members() {
         released: bool,
         width: Option<f64>,
         payload_is_null: bool,
+        nodes_calls: Vec<String>,
     }
 
     impl FormHost for Form {
@@ -916,6 +918,9 @@ fn vfp9_compiled_form_receivers_resolve_collections_and_formset_members() {
                 (None, "GRD1") => Some(FormObject(Some(1))),
                 (None, "__index_controls_1") => Some(FormObject(Some(2))),
                 (None, "OPT1") => Some(FormObject(Some(3))),
+                (None, "OLETREE") => Some(FormObject(Some(7))),
+                (None, "OLEIMAGES") => Some(FormObject(Some(8))),
+                (Some(7), "NODES") => Some(FormObject(Some(7))),
                 (Some(0), "__index_pages_1") => Some(FormObject(Some(4))),
                 (Some(1), "__index_columns_1") => Some(FormObject(Some(5))),
                 (Some(3), "Option1") => Some(FormObject(Some(6))),
@@ -927,6 +932,9 @@ fn vfp9_compiled_form_receivers_resolve_collections_and_formset_members() {
             match (object.0, name) {
                 (None, "CAPTION") => Ok(FormValue::Character("root".into())),
                 (Some(2), "ENABLED") => Ok(FormValue::Logical(true)),
+                (Some(2), "BASECLASS") => Ok(FormValue::Character("commandbutton".into())),
+                (Some(7 | 8), "BASECLASS") => Ok(FormValue::Character("olecontrol".into())),
+                (None, "AICON" | "MYBUTTONS") => Ok(FormValue::Logical(false)),
                 (Some(4), "CAPTION") => Ok(FormValue::Character("page".into())),
                 (Some(5), "WIDTH") => Ok(FormValue::Number(self.width.unwrap_or(20.0))),
                 (Some(6), "CAPTION") => Ok(FormValue::Character("option".into())),
@@ -961,8 +969,27 @@ fn vfp9_compiled_form_receivers_resolve_collections_and_formset_members() {
             &mut self,
             object: FormObject,
             name: &str,
-            _: &[FormValue],
+            args: &[FormValue],
         ) -> Result<bool, String> {
+            if object == FormObject(Some(7)) {
+                match (name, args) {
+                    (
+                        "nodes_add",
+                        [
+                            FormValue::Logical(false),
+                            FormValue::Number(1.0),
+                            FormValue::Character(key),
+                            FormValue::Character(title),
+                            FormValue::Logical(false),
+                            FormValue::Logical(false),
+                        ],
+                    ) if key.as_ref() == "k" && title.as_ref() == "Title" => {}
+                    ("nodes_clear", []) => {}
+                    _ => return Err(format!("unexpected tree call {name} {args:?}")),
+                }
+                self.nodes_calls.push(name.into());
+                return Ok(true);
+            }
             self.released = object == FormObject::ROOT && name == "RELEASE";
             Ok(self.released)
         }
@@ -976,19 +1003,36 @@ fn vfp9_compiled_form_receivers_resolve_collections_and_formset_members() {
         r#"
         LOCAL ARRAY data
         THISFORMSET.Payload = m.data
-        THIS.grd1.Columns(1).Width = 42
+        THIS.grd1.Columns[1].Width = 42
+        THIS.aIcon[1,2] = "image"
+        THIS.aIcon[2,3] = "other"
+        DIMENSION THIS.myButtons[ALEN(THIS.myButtons) + 1]
+        i = 1
+        THIS.myButtons[i] = THIS.Controls[m.i]
+        DECLARE TickCount IN Win32Api
         n = 6
         THIS.Change(@m.n)
         ? DODEFAULT(n), Form::Activate(), n
         ? THISFORMSET.Caption, THIS.pgf1.Pages(1).Caption, THIS.grd1.Columns(1).Width
-        ? THIS.Controls(1).Enabled, THIS.opt1.Buttons(1).Caption
-        THISFORMSET.Release()
+        ? THIS.Controls(1).Enabled, THIS.opt1.Buttons[1].Caption
+        ? THIS.aIcon[1,2], THIS.aIcon[2,3], THIS.myButtons[1].BaseClass, VARTYPE(THIS.myButtons[1])
+        o = THIS.oleTree.Object
+        o.ImageList = THIS.oleImages
+        o.nodes.clear()
+        oNode = o.nodes.add(, 1, "k", "Title", ,)
+        oNode.Image = "img"
+        oNode.Tag = "tag"
+        oNode.Expanded = .T.
+        o.Sorted = .T.
+        o.SelectedItem = oNode
+        ? VARTYPE(o.ImageList), o.SelectedItem.Image, o.Sorted, oNode.Key, oNode.Text, oNode.Tag, oNode.Expanded
         "#
         .into(),
     )
     .unwrap();
     let mut form = Form::default();
     let mut bytes = Vec::new();
+    let mut procedural = ProceduralState::default();
     method
         .run_in_session(
             "Activate",
@@ -996,14 +1040,75 @@ fn vfp9_compiled_form_receivers_resolve_collections_and_formset_members() {
             false,
             FormObject::ROOT,
             FormMethodSession {
-                procedural: &mut ProceduralState::default(),
+                procedural: &mut procedural,
                 host: None,
                 output: &mut bytes,
                 objects: &mut form,
             },
         )
         .unwrap();
-    assert_eq!(bytes, b"\r\n.T. .T. 7\r\nroot page 42\r\n.T. option");
+    let activate = FormMethod::compile(
+        "? THIS.myButtons(1).BaseClass, ALEN(THIS.myButtons), TickCount()\nTHISFORMSET.Release()"
+            .into(),
+    )
+    .unwrap();
+    activate
+        .run_in_session(
+            "Activate",
+            None,
+            false,
+            FormObject::ROOT,
+            FormMethodSession {
+                procedural: &mut procedural,
+                host: None,
+                output: &mut bytes,
+                objects: &mut form,
+            },
+        )
+        .unwrap();
+    assert_eq!(bytes, b"\r\n.T. .T. 7\r\nroot page 42\r\n.T. option\r\nimage other commandbutton O\r\nO img .T. k Title tag .T.\r\ncommandbutton 2 0");
+    assert_eq!(form.nodes_calls, ["nodes_clear", "nodes_add"]);
     assert!(form.released);
     assert!(form.payload_is_null);
+}
+
+#[test]
+fn vfp9_omitted_call_arguments_and_headless_builtins() {
+    assert_eq!(
+        output(
+            r#"
+            SET DATE ANSI
+            SET CENTURY ON
+            ? describe(,1,"k","t",), describe(,, "L1", "L1"), describe()
+            ? TRANS(25), TRANS(12, "@L 9999"), INKEY(), INKEY(3, "H")
+            ? DTOC(DATETIME(2026, 2, 9, 17, 30, 59)), DTOC(DATETIME(), 1) == DTOC(DATE(), 1)
+            RETURN
+            FUNCTION describe(a, b, c, d, e)
+                RETURN TRANS(PCOUNT()) + ":" + TRANS(a) + ":" + TRANS(b) + ":" + TRANS(c) + ":" + TRANS(d) + ":" + TRANS(e)
+            ENDFUNC
+            "#,
+        ),
+        "\r\n5:.F.:1:k:t:.F. 4:.F.:.F.:L1:L1:.F. 0:.F.:.F.:.F.:.F.:.F.\r\n25 0012 0 0\r\n2026.02.09 .T."
+    );
+}
+
+#[test]
+fn vfp9_object_array_properties_support_both_subscript_forms() {
+    let source = r#"
+        obj = CREATEOBJECT("samples")
+        obj.Populate()
+        ? obj.icons[1,2], obj.icons(2,1), ALEN(obj.icons, 2), TYPE("obj.items[1]")
+        RETURN
+        DEFINE CLASS samples AS Custom
+            PROCEDURE Populate
+                DIMENSION THIS.icons[2,2], THIS.items(1)
+                THIS.icons[1,2] = "second"
+                STORE "third" TO THIS.icons(2,1)
+                THIS.items(1) = 8
+                DIMENSION THIS.items[ALEN(THIS.items) + 1]
+                ? THIS.items[1], VARTYPE(THIS.items[2])
+            ENDPROC
+        ENDDEFINE
+    "#;
+    assert_eq!(output(source), "\r\n8 L\r\nsecond third 2 N");
 }

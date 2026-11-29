@@ -156,7 +156,7 @@ fn lex_with_commands(
                         | "POP" | "RELEASE" => true,
                         "CD" | "CHDIR" | "MD" | "MKDIR" | "RD" | "RMDIR" => true,
                         "DECLARE" => super::parser::dll_declaration(tail),
-                        "APPEND" => operand == "FROM",
+                        "APPEND" => matches!(operand.as_str(), "FROM" | "GENERAL"),
                         "ON" => operand == "KEY",
                         "CREATE" => operand == "CURSOR",
                         "MODIFY" => operand == "DATABASE",
@@ -304,7 +304,8 @@ fn command_path<'a>(tokens: &[Located<Token<'_>>], rest: &'a str) -> Option<&'a 
         }
         [verb, database]
             if (keyword(verb, "OPEN") || keyword(verb, "MODIFY"))
-                && keyword(database, "DATABASE")
+                && (keyword(database, "DATABASE")
+                    || keyword(verb, "OPEN") && keyword(database, "DATA"))
                 && !["SHARED", "EXCLUSIVE", "NOUPDATE", "NOWAIT", "NOEDIT"]
                     .iter()
                     .any(|flag| operand.eq_ignore_ascii_case(flag)) =>
@@ -313,6 +314,13 @@ fn command_path<'a>(tokens: &[Located<Token<'_>>], rest: &'a str) -> Option<&'a 
         }
         [verb, database, to]
             if keyword(verb, "SET") && keyword(database, "DATABASE") && keyword(to, "TO") =>
+        {
+            true
+        }
+        [verb, general, _, .., clause]
+            if keyword(verb, "APPEND")
+                && keyword(general, "GENERAL")
+                && (keyword(clause, "FROM") || keyword(clause, "CLASS")) =>
         {
             true
         }
@@ -352,6 +360,7 @@ fn command_path<'a>(tokens: &[Located<Token<'_>>], rest: &'a str) -> Option<&'a 
             "IN",
             "ALIAS",
             "NOUPDATE",
+            "NODATA",
             "AGAIN",
             "SHARED",
             "EXCLUSIVE",
@@ -362,7 +371,24 @@ fn command_path<'a>(tokens: &[Located<Token<'_>>], rest: &'a str) -> Option<&'a 
         [verb, form] => keyword(verb, "DO") && keyword(form, "FORM"),
         _ => false,
     };
+    let expression_operand = tokens.first().is_some_and(|verb| {
+        keyword(verb, "OPEN")
+            || keyword(verb, "MODIFY")
+            || keyword(verb, "USE")
+            || keyword(verb, "APPEND")
+    });
+    let is_expression = expression_operand && {
+        let after = &rest[operand.len()..];
+        after.trim_ascii_start().starts_with(['(', '+'])
+            || operand
+                .get(..2)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("m."))
+                && !["dbf", "dbc", "cdx"]
+                    .iter()
+                    .any(|ext| operand[2..].eq_ignore_ascii_case(ext))
+    };
     (expecting_path
+        && !is_expression
         && !operand.is_empty()
         && operand
             .bytes()
@@ -399,6 +425,16 @@ fn lex_token(rest: &str, line: usize, form_method: bool) -> Result<(Token<'_>, u
             ));
         }
         return Ok((Token::Text(value), end + 1));
+    }
+    if matches!(bytes, [b'0', b'x' | b'X', ..]) {
+        let digits = bytes[2..]
+            .iter()
+            .take_while(|byte| byte.is_ascii_hexdigit())
+            .count();
+        let width = digits + 2;
+        let number = u64::from_str_radix(&rest[2..width], 16)
+            .map_err(|_| Error::new(line, "invalid hexadecimal literal"))?;
+        return Ok((Token::Value(Value::Number(number as f64)), width));
     }
     if first.is_ascii_digit() || first == b'.' && bytes.get(1).is_some_and(u8::is_ascii_digit) {
         let width = numeric_prefix(bytes);

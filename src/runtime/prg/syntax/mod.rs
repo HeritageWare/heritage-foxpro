@@ -116,6 +116,9 @@ pub(super) enum ExprKind {
     MemberCall(Box<Expr>, String, Vec<Expr>),
 }
 
+// Bracket indices travel through the existing member-call opcode.
+pub(super) const MEMBER_INDEX_PREFIX: &str = "[]";
+
 #[derive(Clone, Copy)]
 pub(super) enum Function {
     Len,
@@ -350,6 +353,30 @@ pub(super) struct Target {
     pub indices: Vec<Expr>,
 }
 
+impl Target {
+    // Keep the receiver in the existing target operand list for compiled PRGs.
+    fn for_member(receiver: Expr, name: String, indices: Vec<Expr>) -> Self {
+        let mut operands = Vec::with_capacity(indices.len() + 1);
+        operands.push(receiver);
+        operands.extend(indices);
+        Self {
+            name: format!(".{name}"),
+            indices: operands,
+        }
+    }
+
+    pub(super) fn member(&self) -> Option<(&Expr, &str, &[Expr])> {
+        let name = self.name.strip_prefix('.')?;
+        let (receiver, indices) = self.indices.split_first()?;
+        Some((receiver, name, indices))
+    }
+}
+
+pub(super) enum UseArea {
+    Fixed(AreaSelector),
+    Expression(Expr),
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum ArrayScope {
     Existing,
@@ -371,7 +398,7 @@ pub(super) enum StandardCommand {
     CreateCursor,
     Use {
         path: Option<Expr>,
-        area: Option<AreaSelector>,
+        area: Option<UseArea>,
         alias: Option<String>,
         options: UseOptions,
     },
@@ -397,6 +424,7 @@ pub(super) enum StandardCommand {
     Scatter(commands::ScatterSpec),
     Gather(commands::GatherSpec),
     Copy(commands::CopySpec),
+    AppendGeneral,
     Append(commands::AppendFromSpec),
     Assert(commands::AssertSpec),
     Wait(commands::WaitSpec),

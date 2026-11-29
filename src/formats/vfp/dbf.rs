@@ -7,8 +7,8 @@
 //! Variable-length fields and Blob storage are outside this profile.
 
 mod edit;
+pub(crate) use edit::create_with_nullable;
 pub use edit::{ColumnSpec, Editor, FieldSpec, append_memo, create, migrate};
-pub(crate) use edit::{create_with_nullable, read_memo};
 
 use std::borrow::Cow;
 use std::fmt;
@@ -22,6 +22,13 @@ const MAX_DESCRIPTORS: usize = 255;
 const MAX_RECORDS: u32 = 1_000_000_000;
 const MAX_FILE_SIZE: u64 = 2 * 1024 * 1024 * 1024;
 const NULLABLE: u8 = 0x02;
+
+pub(crate) fn read_memo(bytes: &[u8], pointer: &[u8]) -> Result<String, &'static str> {
+    if pointer == [0; 4] {
+        super::memo::Blocks::optional(bytes)?;
+    }
+    edit::read_memo(bytes, pointer)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
@@ -417,6 +424,31 @@ impl<'a> Table<'a> {
             .chunks_exact(self.record_width)
             .map(|bytes| self.make_record(bytes))
     }
+
+    /// Check a supplied FPT header. An absent or empty FPT is valid when no
+    /// physical record references a memo block. Present blocks are checked on read.
+    pub fn validate_memo(&self, bytes: &[u8]) -> Result<(), &'static str> {
+        if super::memo::Blocks::optional(bytes)?.is_some() {
+            return Ok(());
+        }
+        let fields: Vec<_> = self
+            .fields
+            .iter()
+            .filter(|field| matches!(field.kind, b'M' | b'G' | b'P'))
+            .collect();
+        if fields.is_empty() {
+            return Ok(());
+        }
+        for row in self.records() {
+            for field in &fields {
+                let value = row.value(field).map_err(|_| "invalid memo field")?;
+                if matches!(value, Value::Bytes(pointer) if pointer != [0; 4]) {
+                    return Err("missing memo file for a referenced block");
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -473,6 +505,27 @@ impl<'a> Record<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memo_validation_distinguishes_empty_sidecars_from_truncated_headers() {
+        let (table, memo) = create(&[("notes", b'M', 4, 0), ("picture", b'G', 4, 0)]).unwrap();
+        let mut editor = Editor::new(table).unwrap();
+        let row = editor.append_blank().unwrap();
+        let bytes = editor.finish();
+        let table = Table::parse(&bytes).unwrap();
+        assert_eq!(table.validate_memo(&[]), Ok(()));
+        assert_eq!(table.validate_memo(&[0; 8]), Err("truncated file header"));
+
+        let mut editor = Editor::new(bytes).unwrap();
+        editor.set(row, "picture", &[1, 0, 0, 0], false).unwrap();
+        let bytes = editor.finish();
+        let table = Table::parse(&bytes).unwrap();
+        assert_eq!(
+            table.validate_memo(&[]),
+            Err("missing memo file for a referenced block")
+        );
+        assert_eq!(table.validate_memo(&memo.unwrap()), Ok(()));
+    }
 
     // Original synthetic fixtures assembled from the documented offsets.
     fn descriptor(

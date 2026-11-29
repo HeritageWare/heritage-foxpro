@@ -321,6 +321,7 @@ fn page(session: &Session, revision: u64) -> io::Result<Reply> {
             window_type: session.window_type(),
             revision,
             grids: &session.grids(),
+            trees: session.trees(),
             click_targets: session.click_targets(),
             has_record_buttons: session.has_record_buttons(),
             program_output: session.output(),

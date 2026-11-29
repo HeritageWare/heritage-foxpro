@@ -11,7 +11,7 @@ use super::stdlib::strings::{self, StdVal};
 use super::syntax::{self, ArrayScope, Expr, ExprKind, Function, Target, Value};
 use super::{Error, Runtime, decode_windows_1252, encode_windows_1252};
 
-const MAX_LIVE_CELLS: usize = 1_000_000;
+pub(super) const MAX_LIVE_CELLS: usize = 1_000_000;
 
 type Library = (usize, usize);
 
@@ -51,6 +51,7 @@ fn array_arity(name: &str) -> Option<Library> {
 
 fn string_function(name: &str) -> &str {
     match name {
+        "TRANS" => "TRANSFORM",
         "LEFTC" => "LEFT",
         "RIGHTC" => "RIGHT",
         "SUBSTRC" => "SUBSTR",
@@ -70,6 +71,7 @@ pub(super) fn arity(name: &str) -> Option<Library> {
             Some(match name {
                 "PARAMETERS" | "PCOUNT" => (0, 0),
                 "DBF" | "GETCOLOR" => (0, 1),
+                "INKEY" => (0, 2),
                 "BINDEVENT" => (4, 5),
                 "ISBLANK" | "FILETOSTR" | "FSIZE" | "SYSMETRIC" | "GETENV" | "WEXIST"
                 | "WVISIBLE" => (1, 1),
@@ -245,6 +247,11 @@ impl Runtime<'_, '_, '_> {
             ExprKind::Call(_, args) | ExprKind::ArrayIndex(_, args) => args_are_read_only(args),
             ExprKind::Builtin(name, args) => read_only(name) && args_are_read_only(args),
             ExprKind::RoutineCall(name, args) => self.has_array(name) && args_are_read_only(args),
+            ExprKind::MemberCall(object, name, args)
+                if name.starts_with(syntax::MEMBER_INDEX_PREFIX) =>
+            {
+                self.type_expression_is_read_only(object) && args_are_read_only(args)
+            }
             ExprKind::Macro(_) | ExprKind::MemberCall(..) => false,
         }
     }
@@ -340,6 +347,7 @@ impl Runtime<'_, '_, '_> {
                 .map_err(fail);
         }
         match name {
+            "INKEY" => Ok(Value::Number(0.0)),
             "ADDPROPERTY" | "REMOVEPROPERTY" | "PEMSTATUS" => {
                 self.object_function(name, &values, line)
             }
@@ -885,7 +893,11 @@ impl Runtime<'_, '_, '_> {
         apply(Arc::make_mut(array)).map_err(|error| array_error(line, error))
     }
 
-    fn indices(&mut self, indices: &[Expr], line: usize) -> Result<(usize, Option<usize>), Error> {
+    pub(super) fn indices(
+        &mut self,
+        indices: &[Expr],
+        line: usize,
+    ) -> Result<(usize, Option<usize>), Error> {
         let values = self.evaluate_arguments(indices)?;
         let args = Args {
             values: &values,
@@ -905,12 +917,7 @@ impl Runtime<'_, '_, '_> {
     ) -> Result<Value, Error> {
         let (row, column) = self.indices(indices, line)?;
         let array = self.array(name, line)?;
-        let value = match column {
-            Some(column) => array.get_2d(row, column),
-            None => array.get_1d(row),
-        }
-        .map_err(|error| array_error(line, error))?;
-        Ok(from_array_value(value))
+        array_cell(&array, row, column, line)
     }
 
     pub(super) fn store_target(
@@ -919,15 +926,30 @@ impl Runtime<'_, '_, '_> {
         value: Value,
         line: usize,
     ) -> Result<(), Error> {
+        if let Some((receiver, name, indices)) = target.member() {
+            let receiver = self.eval(receiver)?;
+            if indices.is_empty() {
+                return self.set_object_property(receiver, name, value, line);
+            }
+            let (row, column) = self.indices(indices, line)?;
+            if let Value::Object(id) = receiver {
+                let value = array_value(value, line)?;
+                let array = Arc::make_mut(self.objects.object_array_mut(id, name, line)?);
+                return set_array_cell(array, row, column, value)
+                    .map_err(|error| array_error(line, error));
+            }
+            let object = self.form_receiver(receiver, line)?;
+            let reference = self.form_reference(object, line)?;
+            return self.store_form_array_element(reference, name, row, column, value, line);
+        }
         if target.indices.is_empty() {
             self.store(&target.name, value);
             return Ok(());
         }
         let (row, column) = self.indices(&target.indices, line)?;
         let value = array_value(value, line)?;
-        self.with_array_mut(&target.name, line, |array| match column {
-            Some(column) => array.set_2d(row, column, value),
-            None => array.set_1d(row, value),
+        self.with_array_mut(&target.name, line, |array| {
+            set_array_cell(array, row, column, value)
         })
     }
 
@@ -938,15 +960,35 @@ impl Runtime<'_, '_, '_> {
         line: usize,
     ) -> Result<(), Error> {
         for target in targets {
-            let (rows, cols) = if target.indices.is_empty() {
+            let member = target.member();
+            let indices = member.map_or(&target.indices[..], |(_, _, indices)| indices);
+            let (rows, cols) = if indices.is_empty() {
                 (1, None)
             } else {
-                self.indices(&target.indices, line)?
+                self.indices(indices, line)?
             };
             if cols == Some(0) || rows.saturating_mul(cols.unwrap_or(1)) > MAX_LIVE_CELLS {
                 return Err(array_error(line, ArrayError::InvalidDimensions));
             }
             let cols = cols.unwrap_or(0);
+            if let Some((receiver, name, _)) = member {
+                let receiver = self.eval(receiver)?;
+                if let Value::Object(id) = receiver {
+                    if let Ok(array) = self.objects.object_array_mut(id, name, line) {
+                        Arc::make_mut(array)
+                            .redimension(rows, cols)
+                            .map_err(|error| array_error(line, error))?;
+                    } else {
+                        self.objects
+                            .set(id, name, make_array(rows, cols, line)?, line)?;
+                    }
+                } else {
+                    let object = self.form_receiver(receiver, line)?;
+                    let reference = self.form_reference(object, line)?;
+                    self.dimension_form_array(reference, name, rows, cols, line)?;
+                }
+                continue;
+            }
             let variable = match scope {
                 ArrayScope::Existing => self.variable_binding(&target.name),
                 ArrayScope::Local => self
@@ -998,6 +1040,36 @@ impl Runtime<'_, '_, '_> {
         expressions: &[Expr],
         line: usize,
     ) -> Result<Value, Error> {
+        if name == "ALEN"
+            && !matches!(
+                expressions[0].kind,
+                ExprKind::Variable(_) | ExprKind::MemoryVariable(_)
+            )
+        {
+            let operand = if let ExprKind::Property(receiver, name) = &expressions[0].kind {
+                match self.eval(receiver)? {
+                    Value::FormObject(object, identity) => {
+                        let object = self.check_receiver(object, &identity, line)?;
+                        self.form_array_operand(object, name, line)?
+                    }
+                    Value::Object(id) => self.objects.get(id, name, line)?,
+                    _ => return Err(array_error(line, ArrayError::InvalidArgument)),
+                }
+            } else {
+                self.eval(&expressions[0])?
+            };
+            let Value::Array(array) = operand else {
+                return Err(array_error(line, ArrayError::InvalidArgument));
+            };
+            let values = self.evaluate_arguments(&expressions[1..])?;
+            let args = Args {
+                values: &values,
+                line,
+            };
+            let len = arrays::alen(&array, args.optional(0)?)
+                .map_err(|error| array_error(line, error))?;
+            return Ok(Value::Number(len as f64));
+        }
         let array_name = array_operand(&expressions[0], line)?;
         if name == "ACOPY" {
             let destination = array_operand(&expressions[1], line)?;
@@ -1294,6 +1366,32 @@ pub(super) fn array_error(line: usize, error: ArrayError) -> Error {
     Error::vfp(line, error.code(), error.message())
 }
 
+pub(super) fn array_cell(
+    array: &VfpArray,
+    row: usize,
+    column: Option<usize>,
+    line: usize,
+) -> Result<Value, Error> {
+    let value = match column {
+        Some(column) => array.get_2d(row, column),
+        None => array.get_1d(row),
+    }
+    .map_err(|error| array_error(line, error))?;
+    Ok(from_array_value(value))
+}
+
+pub(super) fn set_array_cell(
+    array: &mut VfpArray,
+    row: usize,
+    column: Option<usize>,
+    value: ArrayValue,
+) -> Result<(), ArrayError> {
+    match column {
+        Some(column) => array.set_2d(row, column, value),
+        None => array.set_1d(row, value),
+    }
+}
+
 pub(super) fn array_value(value: Value, line: usize) -> Result<ArrayValue, Error> {
     Ok(match value {
         Value::Character(value) => ArrayValue::Character(value),
@@ -1317,6 +1415,9 @@ pub(super) fn array_value(value: Value, line: usize) -> Result<ArrayValue, Error
         Value::Logical(value) => ArrayValue::Logical(value),
         Value::Currency(value) => ArrayValue::Currency(value),
         Value::Binary(value) => ArrayValue::Binary(value),
+        Value::FormObject(object, identity) => {
+            ArrayValue::FormObject(super::FormReference(object, identity))
+        }
         Value::Null => ArrayValue::Null,
         _ => return Err(array_error(line, ArrayError::InvalidArgument)),
     })
@@ -1343,6 +1444,9 @@ pub(super) fn from_array_value(value: &ArrayValue) -> Value {
         ArrayValue::Logical(value) => Value::Logical(*value),
         ArrayValue::Currency(value) => Value::Currency(*value),
         ArrayValue::Binary(value) => Value::Binary(value.clone()),
+        ArrayValue::FormObject(super::FormReference(object, identity)) => {
+            Value::FormObject(*object, Arc::clone(identity))
+        }
         ArrayValue::Null => Value::Null,
     }
 }

@@ -29,16 +29,18 @@ impl DiskTable {
     ) -> Result<Self, String> {
         let table = Table::parse(&bytes).map_err(|err| err.to_string())?;
         let default_memo = path.with_extension("fpt");
-        let memo_path = if table.table_flags & 2 != 0 {
-            sibling(&default_memo)?.unwrap_or(default_memo)
-        } else {
-            default_memo
-        };
-        let memo = if table.table_flags & 2 != 0 {
+        let existing_memo = sibling(&default_memo)?;
+        let memo_path = existing_memo.clone().unwrap_or(default_memo);
+        let memo: Option<Arc<[u8]>> = if table.table_flags & 2 != 0 || existing_memo.is_some() {
             Some(read(&memo_path)?.into())
         } else {
             None
         };
+        if let Some(memo_bytes) = memo.as_deref() {
+            table
+                .validate_memo(memo_bytes)
+                .map_err(|err| err.to_string())?;
+        }
         Ok(Self {
             path,
             memo_path,

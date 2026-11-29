@@ -807,3 +807,135 @@ impl prg::ProjectHost for ProjectProgram {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use heritage_foxpro::dbf;
+    use std::fs;
+    use std::sync::atomic::AtomicUsize;
+
+    struct Workspace(PathBuf);
+
+    impl Workspace {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
+                "heritage-foxpro-program-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+
+        fn write(&self, name: &str, bytes: &[u8]) {
+            fs::write(self.0.join(name), bytes).unwrap();
+        }
+
+        fn run(&self, source: &str) -> Result<Vec<u8>, prg::Error> {
+            let mut host = ProjectProgram::new(&self.0, &self.0);
+            let mut output = Vec::new();
+            prg::run_in_project(source, &mut host, &mut output)?;
+            Ok(output)
+        }
+    }
+
+    impl Drop for Workspace {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    // Independently authored binary inputs for the Visual FoxPro 9.0 SP2 profile.
+    #[test]
+    fn project_loads_binary_class_libraries_by_stem_and_explicit_extension() {
+        let workspace = Workspace::new();
+        let (table, memo) = dbf::create(&[
+            ("PLATFORM", b'C', 8, 0),
+            ("CLASS", b'M', 4, 0),
+            ("CLASSLOC", b'M', 4, 0),
+            ("BASECLASS", b'M', 4, 0),
+            ("OBJNAME", b'M', 4, 0),
+            ("PARENT", b'M', 4, 0),
+            ("PROPERTIES", b'M', 4, 0),
+        ])
+        .unwrap();
+        let mut memo = memo.unwrap();
+        let mut editor = dbf::Editor::new(table).unwrap();
+        let row = editor.append_blank().unwrap();
+        editor.set(row, "PLATFORM", b"WINDOWS", false).unwrap();
+        for (field, text) in [
+            ("CLASS", "custom"),
+            ("BASECLASS", "custom"),
+            ("OBJNAME", "Widget"),
+            ("PROPERTIES", "Width = 42"),
+        ] {
+            let pointer = dbf::append_memo(&mut memo, text.as_bytes()).unwrap();
+            editor.set(row, field, &pointer, false).unwrap();
+        }
+        workspace.write("Controls.VCX", &editor.finish());
+        workspace.write("CONTROLS.VcT", &memo);
+
+        for library in ["controls", "controls.vcx"] {
+            let output = workspace
+                .run(&format!(
+                    "SET CLASSLIB TO {library}\nobj = CREATEOBJECT('Widget')\n? obj.Width"
+                ))
+                .unwrap();
+            assert_eq!(output, b"\r\n42", "{library}");
+        }
+        let error = workspace.run("SET PROCEDURE TO controls.vcx").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("SET PROCEDURE requires a program library")
+        );
+    }
+
+    #[test]
+    fn project_use_reads_mixed_case_fpt_and_empty_memo_pointers() {
+        let workspace = Workspace::new();
+        let (table, memo) = dbf::create(&[("notes", b'M', 4, 0)]).unwrap();
+        let mut memo = memo.unwrap();
+        let mut editor = dbf::Editor::new(table).unwrap();
+        let row = editor.append_blank().unwrap();
+        let pointer = dbf::append_memo(&mut memo, b"caf\xe9").unwrap();
+        editor.set(row, "notes", &pointer, false).unwrap();
+        editor.append_blank().unwrap();
+        workspace.write("Notes.DBF", &editor.finish());
+        workspace.write("NOTES.FPT", &memo);
+
+        let output = workspace
+            .run("USE notes NOUPDATE\n? notes.notes\nSKIP\n? EMPTY(notes.notes)")
+            .unwrap();
+        assert_eq!(output, "\r\ncafé\r\n.T.".as_bytes());
+
+        workspace.write("NOTES.FPT", &[0; 8]);
+        let error = workspace
+            .run("USE notes NOUPDATE\n? notes.notes")
+            .unwrap_err();
+        assert!(error.to_string().contains("truncated file header"));
+    }
+
+    #[test]
+    fn project_use_accepts_an_empty_fpt_when_all_memos_are_empty() {
+        let workspace = Workspace::new();
+        let (table, _) = dbf::create(&[("notes", b'M', 4, 0), ("picture", b'G', 4, 0)]).unwrap();
+        let mut editor = dbf::Editor::new(table).unwrap();
+        editor.append_blank().unwrap();
+        workspace.write("Notes.DBF", &editor.finish());
+        workspace.write("NOTES.FPT", &[]);
+
+        let output = workspace
+            .run("USE notes NOUPDATE\n? EMPTY(notes.notes)")
+            .unwrap();
+        assert_eq!(output, b"\r\n.T.");
+
+        workspace.write("NOTES.FPT", &[0; 8]);
+        let error = workspace
+            .run("USE notes NOUPDATE\n? EMPTY(notes.notes)")
+            .unwrap_err();
+        assert!(error.to_string().contains("truncated file header"));
+    }
+}

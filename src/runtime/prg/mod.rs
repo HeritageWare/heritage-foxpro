@@ -89,7 +89,8 @@ pub use diagnostic::{
 use file_io::FileIo;
 use form_method::FormContext;
 pub use form_method::{
-    FormErrorEvent, FormHost, FormMethod, FormMethodSession, FormObject, FormProperty, FormValue,
+    FormErrorEvent, FormHost, FormMethod, FormMethodSession, FormObject, FormProperty,
+    FormReference, FormValue,
 };
 use handlers::Handlers;
 use ir::HeritageIrV1;
@@ -680,6 +681,10 @@ struct Runtime<'out, 'host, 'form> {
     debug: Option<debugger::Control>,
 }
 
+fn is_form_collection(name: &str) -> bool {
+    matches!(name, "PAGES" | "COLUMNS" | "CONTROLS" | "BUTTONS")
+}
+
 enum Flow {
     Next,
     Loop,
@@ -1045,26 +1050,7 @@ impl<'form> Runtime<'_, '_, 'form> {
             Command::SetProperty(object, name, expression) => {
                 let receiver = self.eval(object)?;
                 let value = self.eval(expression)?;
-                if let Value::Object(id) = receiver {
-                    self.objects.set(id, name, value, line)?;
-                    return Ok(Flow::Next);
-                }
-                let object = self.form_receiver(receiver, object.line)?;
-                if name == "CAPTION" && !matches!(value, Value::Character(_)) {
-                    return Err(Error::vfp(
-                        line,
-                        DATA_TYPE_MISMATCH,
-                        "Caption requires character data",
-                    ));
-                }
-                if let Value::Character(value) = &value {
-                    self.string_work(value.len(), line)?;
-                }
-                let value = FormValue::from_value(value);
-                self.form_host(line)?
-                    .host
-                    .set_property(object, name, value)
-                    .map_err(|message| Error::new(line, message))?;
+                self.set_object_property(receiver, name, value, line)?;
             }
             Command::CallMember(object, name, arguments) => {
                 self.call_member(object, name, arguments, line)?;
@@ -1628,10 +1614,7 @@ impl<'form> Runtime<'_, '_, 'form> {
             }
         }
         if !self.program.routines.contains_key(name) && self.standard.dll_stubs.contains(name) {
-            return Err(Error::new(
-                line,
-                format!("external DLL function {name} is unavailable in this session"),
-            ));
+            return Ok(Value::Number(0.0));
         }
         let routine = self.resolve_routine(name, arguments.len(), line)?;
         self.run_routine(name, &routine, arguments)
@@ -1755,6 +1738,36 @@ impl<'form> Runtime<'_, '_, 'form> {
         Ok(object)
     }
 
+    fn set_object_property(
+        &mut self,
+        receiver: Value,
+        name: &str,
+        value: Value,
+        line: usize,
+    ) -> Result<(), Error> {
+        if let Value::Object(id) = receiver {
+            return self.objects.set(id, name, value, line);
+        }
+        let object = self.form_receiver(receiver, line)?;
+        if name == "CAPTION" && !matches!(value, Value::Character(_)) {
+            return Err(Error::vfp(
+                line,
+                DATA_TYPE_MISMATCH,
+                "Caption requires character data",
+            ));
+        }
+        if let Value::Character(value) = &value {
+            self.string_work(value.len(), line)?;
+        }
+        if self.set_ole_property(object, name, &value, line)? {
+            return Ok(());
+        }
+        self.form_host(line)?
+            .host
+            .set_property(object, name, FormValue::from_value(value))
+            .map_err(|message| Error::new(line, message))
+    }
+
     fn call_member(
         &mut self,
         receiver: &Expr,
@@ -1768,16 +1781,27 @@ impl<'form> Runtime<'_, '_, 'form> {
             return self.call_scoped_method(class, method, expressions, line);
         }
         let value = self.eval(receiver)?;
+        if let Some(name) = name.strip_prefix(syntax::MEMBER_INDEX_PREFIX) {
+            return self.member_index(value, name, expressions, line);
+        }
         if let Value::Object(id) = value {
+            if matches!(self.objects.get(id, name, line), Ok(Value::Array(_))) {
+                return self.member_index(Value::Object(id), name, expressions, line);
+            }
             let arguments = self.bind_call_arguments(expressions, false)?;
             return self.invoke_object(id, name, arguments, line);
         }
         let receiver = self.form_receiver(value, receiver.line)?;
-        if matches!(name, "PAGES" | "COLUMNS" | "CONTROLS" | "BUTTONS")
-            && let Some(index) = expressions.first().filter(|_| expressions.len() == 1)
+        let reference = self.form_reference(receiver, line)?;
+        if self.form_array(&reference, name).is_some()
+            || is_form_collection(name) && expressions.len() == 1
         {
-            let value = self.eval(index)?;
-            return self.form_collection_item(receiver, name, value, line);
+            return self.member_index(
+                Value::FormObject(reference.0, reference.1),
+                name,
+                expressions,
+                line,
+            );
         }
         if self.callers.len() >= MAX_CALL_DEPTH {
             return Err(Error::new(line, "form method call depth limit exceeded"));
@@ -1903,18 +1927,54 @@ impl<'form> Runtime<'_, '_, 'form> {
         name: &str,
         line: usize,
     ) -> Result<Value, Error> {
+        let reference = self.form_reference(object, line)?;
+        if let Some(array) = self.form_array(&reference, name) {
+            return Ok(Value::Array(Arc::clone(array)));
+        }
         let host = &self.form_host(line)?.host;
         if name == "PARENT" {
-            return Ok(host.parent(object).map_or(Value::Null, |parent| {
-                Value::FormObject(parent, Arc::clone(host.identity()))
-            }));
+            return Ok(host
+                .parent(object)
+                .map_or(Value::Null, |parent| Value::FormObject(parent, reference.1)));
         }
-        if let Some(child) = host.child(object, name) {
-            return Ok(Value::FormObject(child, Arc::clone(host.identity())));
+        let child = host.child(object, name);
+        if let Some(member) = self.ole_member(&reference, name, child, line)? {
+            return Ok(member);
         }
-        host.typed_property(object, name)
+        if let Some(child) = child {
+            return Ok(Value::FormObject(child, reference.1));
+        }
+        self.form_host(line)?
+            .host
+            .typed_property(object, name)
             .map_err(|message| Error::new(line, message))?
             .into_value(line)
+    }
+
+    fn member_index(
+        &mut self,
+        receiver: Value,
+        name: &str,
+        indices: &[Expr],
+        line: usize,
+    ) -> Result<Value, Error> {
+        if is_form_collection(name)
+            && matches!(receiver, Value::FormObject(..))
+            && let [index] = indices
+        {
+            let object = self.form_receiver(receiver, line)?;
+            let value = self.eval(index)?;
+            return self.form_collection_item(object, name, value, line);
+        }
+        let (row, column) = self.indices(indices, line)?;
+        if let Value::Object(id) = receiver {
+            let Value::Array(array) = self.objects.get(id, name, line)? else {
+                return Err(Error::new(line, format!("{name} is not an array property")));
+            };
+            return standard_functions::array_cell(&array, row, column, line);
+        }
+        let object = self.form_receiver(receiver, line)?;
+        self.form_array_element(object, name, row, column, line)
     }
 
     fn eval(&mut self, expr: &Expr) -> Result<Value, Error> {

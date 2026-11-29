@@ -359,9 +359,7 @@ impl Runtime<'_, '_, '_> {
     pub(super) fn open_database(&mut self, name: &str, line: usize) -> Result<(), Error> {
         self.require_not_scanning(line)?;
         let error = |message| Error::new(line, message);
-        let path = self
-            .data_path(name, "dbc", false, line)?
-            .ok_or_else(|| error("OPEN DATABASE requires a scoped data directory".into()))?;
+        let path = self.database_container_path(name, line)?;
         let key = file_alias(name);
         {
             let mut data = self.data.lock();
@@ -395,6 +393,46 @@ impl Runtime<'_, '_, '_> {
         );
         data.active_database = Some(key);
         Ok(())
+    }
+
+    fn database_container_path(&mut self, name: &str, line: usize) -> Result<PathBuf, Error> {
+        let error = |message| Error::new(line, message);
+        let normalized = name.replace('\\', "/");
+        let operand = Path::new(&normalized);
+        let name = if operand.is_absolute() {
+            self.workspace_root()
+                .and_then(|root| operand.strip_prefix(root).ok())
+                .and_then(Path::to_str)
+                .ok_or_else(|| error("database path must be inside the selected workspace"))?
+        } else if normalized.contains(':') {
+            return Err(error("database path must be inside the selected workspace"));
+        } else {
+            &normalized
+        };
+        let original_error = match self.data_path(name, "dbc", false, line) {
+            Ok(Some(path)) => return Ok(path),
+            Ok(None) => return Err(error("OPEN DATABASE requires a scoped data directory")),
+            Err(error) => error,
+        };
+        let Some(file) = name
+            .rsplit('/')
+            .next()
+            .filter(|file| !matches!(*file, "" | "." | ".."))
+        else {
+            return Err(original_error);
+        };
+        // Resolve each fallback through the host so it enforces the workspace boundary.
+        let mut directory = String::new();
+        for _ in 0..32 {
+            let candidate = format!("{directory}Data/{file}");
+            if candidate != name
+                && let Ok(Some(path)) = self.data_path(&candidate, "dbc", false, line)
+            {
+                return Ok(path);
+            }
+            directory.push_str("../");
+        }
+        Err(original_error)
     }
 
     pub(super) fn set_database(&mut self, name: Option<&str>, line: usize) -> Result<(), Error> {
