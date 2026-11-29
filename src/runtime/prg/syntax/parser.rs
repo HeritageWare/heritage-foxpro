@@ -10,8 +10,9 @@ use super::super::{
 use super::lexer::{Line, Token, lex};
 use super::{
     AreaSelector, Argument, ArrayScope, Catch, Child, Class, Command, Expr, ExprKind,
-    FieldDefinition, ForLoop, Function, IndexTarget, Located, Mutation, Op, Program, Property,
-    Routine, StandardCommand, StandardStatement, Statement, Target, Transaction, Value,
+    FieldDefinition, ForLoop, Function, IndexTarget, Located, Mutation, NameSelection, Op, Program,
+    Property, Routine, SessionCommand, StandardCommand, StandardStatement, Statement, Target,
+    Transaction, Value,
 };
 
 pub(in crate::runtime::prg) const MAX_NESTING: usize = 64;
@@ -67,7 +68,10 @@ pub(in crate::runtime::prg) fn parse_dynamic_command(
     line: usize,
 ) -> Result<Statement, Error> {
     let parse = || {
-        let lines = lex(source, true)?;
+        let mut lines = lex(source, true)?;
+        for token in lines.iter_mut().flatten() {
+            token.line = line;
+        }
         let mut parser = Parser {
             lines: &lines,
             next: 0,
@@ -79,7 +83,13 @@ pub(in crate::runtime::prg) fn parse_dynamic_command(
             return Err(Error::new(line, "macro must expand to one command"));
         }
         let mut statement = body.remove(0);
-        statement.line = line;
+        if let Command::OnError(Some(action)) = &mut statement.value {
+            let action_source = command_head(command_head(source).1).1;
+            *action = Arc::new(Located {
+                line,
+                value: Command::Dynamic(action_source.to_owned()),
+            });
+        }
         Ok(statement)
     };
     parse().map_err(|error| Error::new(line, error.message()))
@@ -92,6 +102,14 @@ fn command_head(source: &str) -> (&str, &str) {
         .map_or((source.trim(), ""), |(head, tail)| {
             (head, tail.trim_start())
         })
+}
+
+fn set_toggle(key: &str, value: &str) -> Result<StandardCommand, String> {
+    let value = value.to_ascii_uppercase();
+    if !matches!(value.as_str(), "ON" | "OFF") {
+        return Err(format!("expected ON or OFF after SET {key}"));
+    }
+    Ok(StandardCommand::SetText(key.to_owned(), value))
 }
 
 pub(in crate::runtime::prg) fn parse_standard_command(
@@ -116,9 +134,105 @@ pub(in crate::runtime::prg) fn parse_standard_command(
                     path: path.trim_matches(['"', '\'', '[', ']']).to_owned(),
                     additive: additive.is_some(),
                 }
+            } else if matches!(
+                setting.as_str(),
+                "SYSMENU" | "STATUS" | "RESOURCE" | "NOTIFY"
+            ) {
+                let key = if setting == "STATUS" {
+                    let (bar, value) = command_head(operand);
+                    if !bar.eq_ignore_ascii_case("BAR") {
+                        return Err("expected SET STATUS BAR".into());
+                    }
+                    return set_toggle("STATUS BAR", value);
+                } else {
+                    setting
+                };
+                if key != "SYSMENU" {
+                    return set_toggle(&key, operand);
+                }
+                let value = operand
+                    .split_ascii_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_ascii_uppercase();
+                if value.is_empty() {
+                    return Err("expected SET SYSMENU option".into());
+                }
+                StandardCommand::SetText(key, value)
+            } else if matches!(setting.as_str(), "PATH" | "DEFAULT")
+                && let (to, expression) = command_head(operand)
+                && to.eq_ignore_ascii_case("TO")
+                && !expression.is_empty()
+            {
+                let path = setting == "PATH";
+                let (expression, additive) = expression
+                    .rsplit_once(char::is_whitespace)
+                    .filter(|(_, flag)| path && flag.eq_ignore_ascii_case("ADDITIVE"))
+                    .map_or((expression, false), |(value, _)| (value.trim_end(), true));
+                match parse_expression(expression, &HashSet::new()) {
+                    Ok(expression) if !matches!(expression.kind, ExprKind::Variable(_)) => {
+                        StandardCommand::SetDirectory {
+                            path,
+                            expression,
+                            additive,
+                        }
+                    }
+                    _ => StandardCommand::Set(commands::parse_set_command(source)?),
+                }
             } else {
                 StandardCommand::Set(commands::parse_set_command(source)?)
             }
+        }
+        "CREATE" => {
+            super::super::stdlib::xml_cursor::parse_create_cursor(source)
+                .map_err(|error| error.to_string())?;
+            StandardCommand::CreateCursor
+        }
+        "ON" => {
+            let (_, tail) = command_head(tail);
+            let (label, rest) = command_head(tail);
+            let (key, action) = command_head(rest);
+            if !label.eq_ignore_ascii_case("LABEL") || key.is_empty() {
+                return Err("expected ON KEY LABEL and a key name".into());
+            }
+            StandardCommand::Session(SessionCommand::OnKey(
+                key.to_ascii_uppercase(),
+                action.into(),
+            ))
+        }
+        "PRIVATE" | "RELEASE" if command_head(tail).0.eq_ignore_ascii_case("ALL") => {
+            let (qualifier, pattern) = command_head(command_head(tail).1);
+            let pattern = pattern.trim_matches(['"', '\'', '[', ']']);
+            if pattern.len() > 128 {
+                return Err("memory variable pattern exceeds length limit".into());
+            }
+            let selection = match qualifier.to_ascii_uppercase().as_str() {
+                "" => NameSelection::All,
+                "LIKE" if !pattern.is_empty() => NameSelection::Like(pattern.to_owned()),
+                "EXCEPT" if !pattern.is_empty() => NameSelection::Except(pattern.to_owned()),
+                _ => return Err("expected LIKE or EXCEPT with a memory variable pattern".into()),
+            };
+            if verb.eq_ignore_ascii_case("PRIVATE") {
+                StandardCommand::Private(selection)
+            } else {
+                StandardCommand::ReleaseVariables(selection)
+            }
+        }
+        "PRIVATE" | "PUBLIC" | "RELEASE" | "CLOSE" | "CLOS" | "CLEAR" | "PUSH" | "POP" => {
+            let lines = super::lexer::lex_command_operands(source)
+                .map_err(|error| error.message().to_owned())?;
+            let [tokens] = lines.as_slice() else {
+                return Err("expected one session command".into());
+            };
+            let routines = HashSet::new();
+            let mut cursor = Cursor::new(tokens, &routines);
+            let command = cursor
+                .session_command()
+                .map_err(|error| error.message().to_owned())?;
+            cursor
+                .finish()
+                .map_err(|error| error.message().to_owned())?;
+            command
         }
         "SUM" | "AVERAGE" | "CALCULATE" => {
             StandardCommand::Aggregate(commands::parse_aggregate_command(source)?)
@@ -522,9 +636,7 @@ impl Parser<'_> {
                 }
                 Some("CLEAR") if !cursor.starts_assignment() => {
                     cursor.next += 1;
-                    if !cursor.take_word("EVENTS") {
-                        return Err(cursor.error("expected CLEAR EVENTS"));
-                    }
+                    cursor.require("EVENTS")?;
                     Command::ClearEvents
                 }
                 Some("IF" | "DO") => {
@@ -1005,6 +1117,82 @@ impl<'a> Cursor<'a> {
         Ok(arguments)
     }
 
+    fn session_command(&mut self) -> Result<StandardCommand, Error> {
+        let verb = self.variable(false)?;
+        Ok(match verb.as_str() {
+            "PRIVATE" => StandardCommand::Private(NameSelection::Names(self.names(true)?)),
+            "PUBLIC" => StandardCommand::Public(self.names(true)?),
+            "CLEAR" => {
+                let target = if self.peek().is_some() {
+                    self.variable(false)?
+                } else {
+                    "SCREEN".into()
+                };
+                if !matches!(
+                    target.as_str(),
+                    "ALL" | "MEMORY" | "WINDOWS" | "SCREEN" | "TYPEAHEAD" | "DLLS"
+                ) {
+                    return Err(self.error("unsupported CLEAR target"));
+                }
+                StandardCommand::Session(SessionCommand::Clear(target))
+            }
+            "CLOSE" | "CLOS" => {
+                let target = self.variable(false)?;
+                let canonical = [
+                    "ALL",
+                    "DATABASES",
+                    "TABLES",
+                    "INDEXES",
+                    "ALTERNATE",
+                    "FORMAT",
+                    "PROCEDURE",
+                ]
+                .into_iter()
+                .find(|name| *name == target || target.len() >= 4 && name.starts_with(&target))
+                .ok_or_else(|| self.error("unsupported CLOSE target"))?;
+                let all = matches!(canonical, "DATABASES" | "TABLES") && self.take_word("ALL");
+                StandardCommand::Session(SessionCommand::Close(canonical.into(), all))
+            }
+            "RELEASE" => {
+                let target = self.word().unwrap_or_default();
+                if matches!(
+                    target,
+                    "CLASSLIB" | "PROCEDURE" | "WINDOWS" | "THISFORM" | "THISFORMSET"
+                ) && !matches!(
+                    self.tokens.get(self.next + 1).map(|token| &token.value),
+                    Some(Token::Comma)
+                ) {
+                    let target = self.variable(false)?;
+                    let name = if self.peek().is_some() {
+                        self.filename()?
+                    } else {
+                        String::new()
+                    };
+                    StandardCommand::Session(SessionCommand::Release(target, name))
+                } else {
+                    StandardCommand::ReleaseVariables(NameSelection::Names(self.names(true)?))
+                }
+            }
+            "PUSH" | "POP" => {
+                let push = verb == "PUSH";
+                let command = if self.take_word("KEY") {
+                    SessionCommand::Key {
+                        push,
+                        modifier: self.take_word(if push { "CLEAR" } else { "ALL" }),
+                    }
+                } else {
+                    self.require("MENU")?;
+                    SessionCommand::Menu {
+                        push,
+                        name: self.filename()?,
+                    }
+                };
+                StandardCommand::Session(command)
+            }
+            _ => unreachable!("registered session command"),
+        })
+    }
+
     fn on_error(&mut self) -> Result<Command, Error> {
         self.next += 1;
         if !self.take_word("ERROR") {
@@ -1026,7 +1214,11 @@ impl<'a> Cursor<'a> {
                 self.take_symbol(Op::Equal);
                 store_command(vec![target], self.expression(0)?)
             }
-            _ => return Err(self.error("ON ERROR supports DO, output, assignment or RETRY")),
+            Some(Token::Symbol(Op::Equal)) => {
+                self.next += 1;
+                Command::Evaluate(self.expression(0)?)
+            }
+            _ => self.simple_command()?,
         };
         Ok(Command::OnError(Some(Arc::new(Located {
             line,
@@ -1121,12 +1313,6 @@ impl<'a> Cursor<'a> {
                 };
                 Command::OpenDatabase(path)
             }
-            Some("CLOSE") if !self.starts_assignment() => {
-                self.next += 1;
-                self.require("DATABASES")?;
-                self.take_word("ALL");
-                Command::CloseDatabases
-            }
             Some("REPORT") if !self.starts_assignment() => {
                 self.next += 1;
                 self.require("FORM")?;
@@ -1144,11 +1330,13 @@ impl<'a> Cursor<'a> {
             Some("DELETE") if matches!(self.tokens.get(1).map(|token| &token.value), Some(Token::Word(word)) if word == "FROM") => {
                 self.mutation()?
             }
-            Some("CURSORSETPROP" | "TABLEUPDATE" | "TABLEREVERT")
-                if matches!(
-                    self.tokens.get(1).map(|token| &token.value),
-                    Some(Token::LeftParen)
-                ) =>
+            Some(
+                "CURSORSETPROP" | "TABLEUPDATE" | "TABLEREVERT" | "ADDPROPERTY" | "REMOVEPROPERTY"
+                | "CURSORTOXML" | "XMLTOCURSOR" | "MESSAGEBOX",
+            ) if matches!(
+                self.tokens.get(1).map(|token| &token.value),
+                Some(Token::LeftParen)
+            ) =>
             {
                 Command::Evaluate(self.expression(0)?)
             }

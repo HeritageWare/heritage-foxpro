@@ -1,6 +1,6 @@
 use crate::text::encode_windows_1252;
 
-use super::{Value, decimal};
+use super::{Destination, QueryOptions, QueryOutput, Value, decimal};
 
 const MAX_SOURCE_BYTES: usize = 1024 * 1024;
 const MAX_TOKENS: usize = 16_384;
@@ -9,14 +9,28 @@ const MAX_NESTING: usize = 64;
 
 #[derive(Debug, Clone)]
 pub(super) struct Query {
-    pub(super) top: Option<usize>,
-    pub(super) cursor: Option<String>,
+    pub(super) first: SelectCore,
+    pub(super) unions: Vec<(bool, SelectCore)>,
+    pub(super) order_by: Vec<Order>,
+    pub(super) options: QueryOptions,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct SelectCore {
+    pub(super) top: Option<Top>,
+    pub(super) distinct: bool,
     pub(super) select: Vec<Projection>,
     pub(super) from: Source,
     pub(super) predicate: Option<Predicate<Scalar>>,
     pub(super) group_by: Vec<ColumnRef>,
     pub(super) having: Option<Predicate<Scalar>>,
-    pub(super) order_by: Vec<Order>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Top {
+    Rows(usize),
+    // Hundredths of one percent.
+    Percent(usize),
 }
 
 #[derive(Debug, Clone)]
@@ -27,6 +41,9 @@ pub(super) enum Predicate<Operand> {
     Logical(Operand),
     Compare(Comparison, Operand, Operand),
     IsNull(Operand),
+    Like(Operand, Operand),
+    Between(Operand, Operand, Operand),
+    In(Operand, Vec<Operand>),
 }
 
 #[derive(Debug, Clone)]
@@ -34,6 +51,24 @@ pub(super) enum Scalar {
     Column(ColumnRef),
     Literal(Value),
     Aggregate(NumberExpr),
+    Function(Function, Vec<Self>),
+    Cast(Box<Self>, Cast),
+    Predicate(Box<Predicate<Self>>),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Function {
+    Nvl,
+    Icase,
+    Empty,
+    String(&'static str),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Cast {
+    pub(super) kind: u8,
+    pub(super) width: u8,
+    pub(super) scale: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,9 +83,8 @@ pub(super) enum Comparison {
 
 #[derive(Debug, Clone)]
 pub(super) enum Projection {
-    Column(ColumnRef, Option<String>),
+    Expression(Scalar, Option<String>),
     Wildcard(Option<String>),
-    Aggregate(NumberExpr, Option<String>),
 }
 
 #[derive(Debug, Clone)]
@@ -98,12 +132,12 @@ pub(super) struct Order {
 #[derive(Debug, Clone)]
 pub(super) enum OrderKey {
     Position(usize),
-    Column(ColumnRef),
+    Expression(Scalar),
 }
 
 pub(super) fn parse(source: &str) -> Result<Query, String> {
     Parser {
-        tokens: tokenize(source)?.into_iter().peekable(),
+        tokens: tokenize(source)?.into_iter(),
         joins: 0,
     }
     .query()
@@ -115,6 +149,7 @@ enum Token<'a> {
     Integer(&'a str),
     Decimal(&'a str),
     Text(&'a str),
+    Filename(&'a str),
     Logical(bool),
     Null,
     Comma,
@@ -125,6 +160,12 @@ enum Token<'a> {
     Comparison(Comparison),
     Open,
     Close,
+}
+
+impl Token<'_> {
+    fn is_word(&self, word: &str) -> bool {
+        matches!(self, Self::Word(value) if value.eq_ignore_ascii_case(word))
+    }
 }
 
 fn quote_end(first: u8) -> Option<u8> {
@@ -147,6 +188,23 @@ fn quoted_length(bytes: &[u8], end: u8) -> Option<usize> {
         }
     }
     None
+}
+
+fn unquote(literal: &str) -> String {
+    let text = &literal[1..literal.len() - 1];
+    match literal.as_bytes()[0] {
+        b'\'' => text.replace("''", "'"),
+        b'"' => text.replace("\"\"", "\""),
+        _ => text.to_owned(),
+    }
+}
+
+fn negate(predicate: Predicate<Scalar>, not: bool) -> Predicate<Scalar> {
+    if not {
+        Predicate::Not(Box::new(predicate))
+    } else {
+        predicate
+    }
 }
 
 fn strip_comment(line: &str) -> &str {
@@ -197,7 +255,7 @@ fn tokenize(source: &str) -> Result<Vec<Token<'_>>, String> {
         return Err("SQL source is too large".into());
     }
 
-    let mut tokens = Vec::new();
+    let mut tokens: Vec<Token<'_>> = Vec::new();
     let mut continued = false;
     let mut terminated = false;
     for (index, line) in source.lines().enumerate() {
@@ -229,7 +287,30 @@ fn tokenize(source: &str) -> Result<Vec<Token<'_>>, String> {
 
         let mut rest = statement.trim_ascii_start();
         while let Some(first) = rest.as_bytes().first().copied() {
+            let wants_filename = match tokens.as_slice() {
+                [.., into, table]
+                    if into.is_word("INTO") && (table.is_word("TABLE") || table.is_word("DBF")) =>
+                {
+                    true
+                }
+                [.., into, table, _, database]
+                    if into.is_word("INTO")
+                        && (table.is_word("TABLE") || table.is_word("DBF"))
+                        && database.is_word("DATABASE") =>
+                {
+                    true
+                }
+                [.., to, file] if to.is_word("TO") && file.is_word("FILE") => true,
+                _ => false,
+            };
             let (token, len) = match first {
+                first if wants_filename && quote_end(first).is_none() => {
+                    let len = rest
+                        .bytes()
+                        .take_while(|byte| !byte.is_ascii_whitespace())
+                        .count();
+                    (Token::Filename(&rest[..len]), len)
+                }
                 b'A'..=b'Z' | b'a'..=b'z' | b'_' => {
                     let len = rest
                         .bytes()
@@ -297,18 +378,65 @@ fn tokenize(source: &str) -> Result<Vec<Token<'_>>, String> {
 }
 
 struct Parser<'a> {
-    tokens: std::iter::Peekable<std::vec::IntoIter<Token<'a>>>,
+    tokens: std::vec::IntoIter<Token<'a>>,
     joins: usize,
 }
 
 impl Parser<'_> {
     fn query(&mut self) -> Result<Query, String> {
+        let first = self.select_core()?;
+        let mut unions = Vec::new();
+        while self.take_word("UNION") {
+            let all = self.take_word("ALL");
+            if !all {
+                self.take_word("DISTINCT");
+            }
+            unions.push((all, self.select_core()?));
+        }
+        let mut order_by = Vec::new();
+        let mut options = QueryOptions::default();
+        while !self.tokens.as_slice().is_empty() {
+            if order_by.is_empty() && self.take_word("ORDER") {
+                self.expect_word("BY")?;
+                order_by = self.comma_list(Self::order)?;
+            } else if options.destination.is_none() && self.take_word("INTO") {
+                options.destination = Some(self.destination()?);
+            } else if options.output.is_none() && self.take_word("TO") {
+                options.output = Some(self.output()?);
+            } else if options.preference.is_none() && self.take_word("PREFERENCE") {
+                options.preference = Some(self.label()?);
+            } else if !options.no_console && self.take_word("NOCONSOLE") {
+                options.no_console = true;
+            } else if !options.plain && self.take_word("PLAIN") {
+                options.plain = true;
+            } else if !options.no_wait && self.take_word("NOWAIT") {
+                options.no_wait = true;
+            } else if !options.no_filter && self.take_word("NOFILTER") {
+                options.no_filter = true;
+            } else if !options.read_write && self.take_word("READWRITE") {
+                options.read_write = true;
+            } else {
+                return Err("unexpected tokens after SQL query".into());
+            }
+        }
+        Ok(Query {
+            first,
+            unions,
+            order_by,
+            options,
+        })
+    }
+
+    fn select_core(&mut self) -> Result<SelectCore, String> {
         self.expect_word("SELECT")?;
+        self.joins = 0;
+        let mode = self.select_mode();
         let top = if self.take_word("TOP") {
-            Some(self.integer()?)
+            Some(self.top()?)
         } else {
             None
         };
+        let distinct = mode.or_else(|| self.select_mode()).unwrap_or(false);
         let select = self.comma_list(Self::projection)?;
         self.expect_word("FROM")?;
         let from = self.source(0)?;
@@ -328,31 +456,101 @@ impl Parser<'_> {
         } else {
             None
         };
-        let order_by = if self.take_word("ORDER") {
-            self.expect_word("BY")?;
-            self.comma_list(Self::order)?
-        } else {
-            Vec::new()
-        };
-        let cursor = if self.take_word("INTO") {
-            self.expect_word("CURSOR")?;
-            Some(self.identifier()?)
-        } else {
-            None
-        };
-        if self.tokens.peek().is_some() {
-            return Err("unexpected tokens after SQL query".into());
-        }
-        Ok(Query {
+        Ok(SelectCore {
             top,
-            cursor,
+            distinct,
             select,
             from,
             predicate,
             group_by,
             having,
-            order_by,
         })
+    }
+
+    fn select_mode(&mut self) -> Option<bool> {
+        if self.take_word("DISTINCT") {
+            Some(true)
+        } else if self.take_word("ALL") {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    fn top(&mut self) -> Result<Top, String> {
+        let token = self.tokens.next();
+        if self.take_word("PERCENT") {
+            let Some(Token::Integer(value) | Token::Decimal(value)) = token else {
+                return Err("expected SQL TOP percentage".into());
+            };
+            let value = decimal(value.as_bytes()).map_err(|_| "invalid SQL TOP percentage")?;
+            if !(100..=999_900).contains(&value) || value % 100 != 0 {
+                return Err(
+                    "SQL TOP PERCENT must be between 0.01 and 99.99 with at most two decimal places"
+                        .into(),
+                );
+            }
+            Ok(Top::Percent((value / 100) as usize))
+        } else if let Some(Token::Integer(value)) = token {
+            Ok(Top::Rows(
+                value.parse().map_err(|_| "SQL integer is too large")?,
+            ))
+        } else {
+            Err("expected SQL integer".into())
+        }
+    }
+
+    fn destination(&mut self) -> Result<Destination, String> {
+        if self.take_word("CURSOR") {
+            return self.identifier().map(Destination::Cursor);
+        }
+        if self.take_word("ARRAY") {
+            return self.identifier().map(Destination::Array);
+        }
+        if self.take_word("TABLE") || self.take_word("DBF") {
+            let file = self.label()?;
+            let database = if self.take_word("DATABASE") {
+                Some(self.label()?)
+            } else {
+                None
+            };
+            let name = if database.is_some() && self.take_word("NAME") {
+                Some(self.label()?)
+            } else {
+                None
+            };
+            return Ok(Destination::Table {
+                file,
+                database,
+                name,
+            });
+        }
+        Err("expected SQL CURSOR, TABLE, DBF, or ARRAY after INTO".into())
+    }
+
+    fn output(&mut self) -> Result<QueryOutput, String> {
+        if self.take_word("SCREEN") {
+            Ok(QueryOutput::Screen)
+        } else if self.take_word("FILE") {
+            Ok(QueryOutput::File {
+                file: self.label()?,
+                additive: self.take_word("ADDITIVE"),
+            })
+        } else if self.take_word("PRINTER") {
+            Ok(QueryOutput::Printer {
+                prompt: self.take_word("PROMPT"),
+            })
+        } else {
+            Err("expected SQL FILE, PRINTER, or SCREEN after TO".into())
+        }
+    }
+
+    fn label(&mut self) -> Result<String, String> {
+        match self.tokens.next() {
+            Some(Token::Word(value) | Token::Filename(value)) => Ok(value.to_owned()),
+            Some(Token::Text(value)) => Ok(unquote(value)),
+            _ => Err("expected SQL destination name".into()),
+        }
     }
 
     fn disjunction(&mut self, depth: usize, having: bool) -> Result<Predicate<Scalar>, String> {
@@ -387,62 +585,155 @@ impl Parser<'_> {
         if self.take_word("NOT") {
             return Ok(Predicate::Not(Box::new(self.predicate(depth + 1, having)?)));
         }
-        if self.take(Token::Open) {
-            let value = self.disjunction(depth + 1, having)?;
-            self.expect(Token::Close, "')'")?;
-            return Ok(value);
-        }
-
-        let left = self.scalar(having)?;
+        let left = self.scalar(depth, having)?;
         if self.take_word("IS") {
             let not = self.take_word("NOT");
-            self.expect_word("NULL")?;
-            let predicate = Predicate::IsNull(left);
-            return Ok(if not {
-                Predicate::Not(Box::new(predicate))
-            } else {
-                predicate
-            });
+            if !self.take(Token::Null) {
+                self.expect_word("NULL")?;
+            }
+            return Ok(negate(Predicate::IsNull(left), not));
         }
-        let comparison = match self.tokens.peek() {
-            Some(Token::Equal) => Comparison::Equal,
-            Some(Token::Comparison(comparison)) => *comparison,
-            _ => return Ok(Predicate::Logical(left)),
+        let not = self.take_word("NOT");
+        let predicate = if self.take_word("LIKE") {
+            Predicate::Like(left, self.scalar(depth, having)?)
+        } else if self.take_word("BETWEEN") {
+            let lower = self.scalar(depth, having)?;
+            self.expect_word("AND")?;
+            Predicate::Between(left, lower, self.scalar(depth, having)?)
+        } else if self.take_word("IN") {
+            self.expect(Token::Open, "'('")?;
+            let values = self.scalar_list(depth + 1, having)?;
+            self.expect(Token::Close, "')'")?;
+            Predicate::In(left, values)
+        } else if not {
+            return Err("expected SQL LIKE, BETWEEN, or IN after NOT".into());
+        } else {
+            let comparison = match self.tokens.as_slice().first() {
+                Some(Token::Equal) => Comparison::Equal,
+                Some(Token::Comparison(comparison)) => *comparison,
+                _ => return Ok(Predicate::Logical(left)),
+            };
+            self.tokens.next();
+            Predicate::Compare(comparison, left, self.scalar(depth, having)?)
         };
-        self.tokens.next();
-        let right = self.scalar(having)?;
-        Ok(Predicate::Compare(comparison, left, right))
+        Ok(negate(predicate, not))
     }
 
-    fn scalar(&mut self, having: bool) -> Result<Scalar, String> {
-        let value = match self.tokens.peek().copied() {
+    fn expression(&mut self, depth: usize, aggregates: bool) -> Result<Scalar, String> {
+        Ok(match self.disjunction(depth, aggregates)? {
+            Predicate::Logical(value) => value,
+            predicate => Scalar::Predicate(Box::new(predicate)),
+        })
+    }
+
+    fn scalar(&mut self, depth: usize, aggregates: bool) -> Result<Scalar, String> {
+        let value = match self.tokens.as_slice().first().copied() {
             Some(Token::Integer(literal) | Token::Decimal(literal)) => Value::Number(
                 decimal(literal.as_bytes()).map_err(|error| format!("SQL literal: {error}"))?,
             ),
-            Some(Token::Text(literal)) => {
-                let text = &literal[1..literal.len() - 1];
-                let text = match literal.as_bytes()[0] {
-                    b'\'' => text.replace("''", "'"),
-                    b'"' => text.replace("\"\"", "\""),
-                    _ => text.to_owned(),
-                };
-                Value::Text(
-                    encode_windows_1252(&text).ok_or("SQL text literal requires Windows-1252")?,
-                )
-            }
+            Some(Token::Text(literal)) => Value::Text(
+                encode_windows_1252(&unquote(literal))
+                    .ok_or("SQL text literal requires Windows-1252")?,
+            ),
             Some(Token::Logical(value)) => Value::Logical(value),
             Some(Token::Null) => Value::Null,
             Some(Token::Word(word)) if word.eq_ignore_ascii_case("NULL") => Value::Null,
-            _ => {
-                let name = self.identifier()?;
-                if having && matches!(name.as_str(), "SUM" | "COUNT") && self.take(Token::Open) {
-                    return self.aggregate_expression(&name).map(Scalar::Aggregate);
-                }
-                return self.column_after_name(name).map(Scalar::Column);
+            Some(Token::Open) => {
+                self.tokens.next();
+                let expr = self.expression(depth + 1, aggregates)?;
+                self.expect(Token::Close, "')'")?;
+                return Ok(expr);
             }
+            Some(Token::Word(name)) if self.tokens.as_slice().get(1) == Some(&Token::Open) => {
+                let name = name.to_ascii_uppercase();
+                self.tokens.next();
+                self.tokens.next();
+                return match name.as_str() {
+                    "CAST" => {
+                        let expr = self.expression(depth + 1, aggregates)?;
+                        self.expect_word("AS")?;
+                        let target = self.cast_type()?;
+                        self.expect(Token::Close, "')'")?;
+                        Ok(Scalar::Cast(Box::new(expr), target))
+                    }
+                    "SUM" | "COUNT" if aggregates => {
+                        self.aggregate_expression(&name).map(Scalar::Aggregate)
+                    }
+                    "SUM" | "COUNT" => Err("SQL WHERE does not permit aggregates".into()),
+                    _ => self.function(&name, depth + 1, aggregates),
+                };
+            }
+            _ => return self.column().map(Scalar::Column),
         };
         self.tokens.next();
         Ok(Scalar::Literal(value))
+    }
+
+    fn scalar_list(&mut self, depth: usize, aggregates: bool) -> Result<Vec<Scalar>, String> {
+        let mut args = vec![self.expression(depth, aggregates)?];
+        while self.take(Token::Comma) {
+            args.push(self.expression(depth, aggregates)?);
+        }
+        Ok(args)
+    }
+
+    fn function(&mut self, name: &str, depth: usize, aggregates: bool) -> Result<Scalar, String> {
+        let (function, min, max) = match name {
+            "NVL" => (Function::Nvl, 2, 2),
+            "ICASE" => (Function::Icase, 2, 201),
+            "EMPTY" => (Function::Empty, 1, 1),
+            "ALLTRIM" => (Function::String("ALLTRIM"), 1, 25),
+            "UPPER" => (Function::String("UPPER"), 1, 1),
+            "LOWER" => (Function::String("LOWER"), 1, 1),
+            "LEFT" => (Function::String("LEFT"), 2, 2),
+            "RIGHT" => (Function::String("RIGHT"), 2, 2),
+            "SUBSTR" => (Function::String("SUBSTR"), 2, 3),
+            _ => return Err(format!("unsupported SQL function {name}")),
+        };
+        let args = self.scalar_list(depth, aggregates)?;
+        self.expect(Token::Close, "')'")?;
+        if !(min..=max).contains(&args.len()) {
+            return Err(format!("invalid number of SQL {name} arguments"));
+        }
+        Ok(Scalar::Function(function, args))
+    }
+
+    fn cast_type(&mut self) -> Result<Cast, String> {
+        let name = self.identifier()?;
+        let (kind, default_width, default_scale) = match name.as_str() {
+            "C" | "CHAR" | "CHARACTER" => (b'C', 10, 0),
+            "V" | "VARCHAR" => (b'V', 10, 0),
+            "N" | "NUMERIC" => (b'N', 10, 0),
+            "I" | "INT" | "INTEGER" => (b'I', 4, 0),
+            "D" | "DATE" => (b'D', 8, 0),
+            "L" | "LOGICAL" => (b'L', 1, 0),
+            "Y" | "CURRENCY" => (b'Y', 8, 4),
+            _ => return Err(format!("unsupported SQL CAST type {name}")),
+        };
+        let (width, scale) = if matches!(kind, b'C' | b'V' | b'N') && self.take(Token::Open) {
+            let width = self.integer()?;
+            let scale = if kind == b'N' && self.take(Token::Comma) {
+                self.integer()?
+            } else {
+                0
+            };
+            self.expect(Token::Close, "')'")?;
+            (width, scale)
+        } else {
+            (default_width, default_scale)
+        };
+        let max_width = if kind == b'N' { 20 } else { 254 };
+        if !(1..=max_width).contains(&width)
+            || scale > 19
+            || (kind == b'N' && scale > 0 && scale + 2 > width)
+        {
+            return Err("invalid SQL CAST width or precision".into());
+        }
+        Ok(Cast {
+            kind,
+            width: width as u8,
+            scale: scale as u8,
+        })
     }
 
     fn source(&mut self, depth: usize) -> Result<Source, String> {
@@ -522,23 +813,17 @@ impl Parser<'_> {
         if self.take(Token::Star) {
             return Ok(Projection::Wildcard(None));
         }
-        let name = self.identifier()?;
-        if matches!(name.as_str(), "SUM" | "COUNT") && self.take(Token::Open) {
-            let expr = self.aggregate_expression(&name)?;
-            return Ok(Projection::Aggregate(expr, self.projection_alias()?));
+        if matches!(
+            self.tokens.as_slice(),
+            [Token::Word(_), Token::Dot, Token::Star, ..]
+        ) {
+            let name = self.identifier()?;
+            self.tokens.next();
+            self.tokens.next();
+            return Ok(Projection::Wildcard(Some(name)));
         }
-        let column = if self.take(Token::Dot) {
-            if self.take(Token::Star) {
-                return Ok(Projection::Wildcard(Some(name)));
-            }
-            ColumnRef {
-                table: Some(name),
-                name: self.identifier()?,
-            }
-        } else {
-            ColumnRef { table: None, name }
-        };
-        Ok(Projection::Column(column, self.projection_alias()?))
+        let expr = self.expression(0, true)?;
+        Ok(Projection::Expression(expr, self.projection_alias()?))
     }
 
     fn projection_alias(&mut self) -> Result<Option<String>, String> {
@@ -590,14 +875,14 @@ impl Parser<'_> {
     }
 
     fn order(&mut self) -> Result<Order, String> {
-        let key = if matches!(self.tokens.peek(), Some(Token::Integer(_))) {
+        let key = if matches!(self.tokens.as_slice().first(), Some(Token::Integer(_))) {
             let position = self.integer()?;
             if position == 0 {
                 return Err("SQL ORDER BY positions start at 1".into());
             }
             OrderKey::Position(position)
         } else {
-            OrderKey::Column(self.column()?)
+            OrderKey::Expression(self.expression(0, true)?)
         };
         let descending = self.take_word("DESC");
         if !descending {
@@ -625,6 +910,9 @@ impl Parser<'_> {
                     name.as_str(),
                     "SELECT"
                         | "TOP"
+                        | "DISTINCT"
+                        | "ALL"
+                        | "UNION"
                         | "FROM"
                         | "AS"
                         | "JOIN"
@@ -672,7 +960,11 @@ impl Parser<'_> {
     }
 
     fn take_word(&mut self, word: &str) -> bool {
-        if matches!(self.tokens.peek(), Some(Token::Word(value)) if value.eq_ignore_ascii_case(word))
+        if self
+            .tokens
+            .as_slice()
+            .first()
+            .is_some_and(|token| token.is_word(word))
         {
             self.tokens.next();
             return true;
@@ -689,7 +981,12 @@ impl Parser<'_> {
     }
 
     fn take(&mut self, token: Token<'static>) -> bool {
-        self.tokens.next_if_eq(&token).is_some()
+        if self.tokens.as_slice().first() == Some(&token) {
+            self.tokens.next();
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -710,21 +1007,25 @@ mod tests {
         ))
         .unwrap();
 
-        assert_eq!(query.top, Some(3));
-        assert!(matches!(query.select[0], Projection::Wildcard(None)));
-        assert!(matches!(&query.select[1], Projection::Wildcard(Some(alias)) if alias == "IT"));
+        assert_eq!(query.first.top, Some(Top::Rows(3)));
+        assert!(matches!(query.first.select[0], Projection::Wildcard(None)));
         assert!(
-            matches!(&query.select[2], Projection::Column(col, None) if col.table.as_deref() == Some("IT") && col.name == "CATEGORY")
+            matches!(&query.first.select[1], Projection::Wildcard(Some(alias)) if alias == "IT")
         );
-        let Projection::Aggregate(NumberExpr::Multiply(lhs, rhs), None) = &query.select[3] else {
+        assert!(
+            matches!(&query.first.select[2], Projection::Expression(Scalar::Column(col), None) if col.table.as_deref() == Some("IT") && col.name == "CATEGORY")
+        );
+        let Projection::Expression(Scalar::Aggregate(NumberExpr::Multiply(lhs, rhs)), None) =
+            &query.first.select[3]
+        else {
             panic!("expected SUM of a product");
         };
         assert!(matches!(lhs.as_ref(), NumberExpr::Column(col) if col.name == "QTY"));
         assert!(matches!(rhs.as_ref(), NumberExpr::Column(col) if col.name == "PRICE"));
         assert!(
-            matches!(query.from, Source::Table { database: Some(db), name, alias: Some(alias) } if db == "STOCK" && name == "ITEMS" && alias == "IT")
+            matches!(query.first.from, Source::Table { database: Some(db), name, alias: Some(alias) } if db == "STOCK" && name == "ITEMS" && alias == "IT")
         );
-        assert_eq!(query.group_by[0].name, "CATEGORY");
+        assert_eq!(query.first.group_by[0].name, "CATEGORY");
         assert!(matches!(
             query.order_by[0],
             Order {
@@ -733,7 +1034,7 @@ mod tests {
             }
         ));
         assert!(
-            matches!(&query.order_by[1], Order { key: OrderKey::Column(col), descending: false } if col.name == "CATEGORY")
+            matches!(&query.order_by[1], Order { key: OrderKey::Expression(Scalar::Column(col)), descending: false } if col.name == "CATEGORY")
         );
     }
 
@@ -750,7 +1051,7 @@ mod tests {
             left,
             right,
             on,
-        } = query.from
+        } = query.first.from
         else {
             panic!("expected outermost RIGHT JOIN");
         };
@@ -801,6 +1102,28 @@ mod tests {
             "SELECT x; FROM a",
             "SELECT * FROM a; SELECT * FROM b",
             "SELECT * FROM a;\n;",
+        ] {
+            assert!(parse(source).is_err(), "accepted {source:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_compound_queries_and_expressions() {
+        for source in [
+            "SELECT DISTINCT ALL id FROM data",
+            "SELECT TOP 0.001 PERCENT id FROM data",
+            "SELECT TOP 100 PERCENT id FROM data",
+            "SELECT id FROM data UNION ALL",
+            "SELECT id FROM data INTO CURSOR",
+            "SELECT id FROM data INTO TABLE output DATABASE",
+            "SELECT id FROM data TO FILE",
+            "SELECT id FROM data WHERE id IN ()",
+            "SELECT id FROM data WHERE id IN (1,)",
+            "SELECT id FROM data WHERE id BETWEEN 1 OR 2",
+            "SELECT id FROM data WHERE id NOT 1",
+            "SELECT CAST(id AS N(3,2)) FROM data",
+            "SELECT CAST(id AS C(0)) FROM data",
+            "SELECT NVL(id) FROM data",
         ] {
             assert!(parse(source).is_err(), "accepted {source:?}");
         }

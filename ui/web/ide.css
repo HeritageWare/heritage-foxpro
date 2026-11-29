@@ -532,6 +532,13 @@ dialog:focus-visible { outline: none; }
 }
 .mdi-window.is-collapsed .pm-panel { display: none; }
 .pm-main { display: flex; flex: 1; gap: 7px; min-height: 0; }
+.pm-members { display: flex; flex: 1; flex-direction: column; gap: 3px; min-width: 0; }
+.pm-filter-row { display: flex; align-items: center; gap: 6px; }
+.quick-filter { flex: none; min-width: 0; padding-inline: 5px; }
+.pm-filter-row .quick-filter { flex: 1; width: 0; }
+.quick-filter::placeholder { color: var(--gray-text); opacity: 1; }
+.quick-filter:focus-visible { outline: 1px dotted var(--highlight); outline-offset: -3px; }
+#project-filter-count { color: var(--gray-text); font-size: 0.91em; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .pm-buttons { display: flex; flex: none; flex-direction: column; gap: 5px; overflow: hidden; }
 .pm-footer { display: grid; flex: none; gap: 3px; margin-top: 6px; }
 .pm-field { display: grid; grid-template-columns: 62px minmax(0, 1fr); align-items: center; }
@@ -691,6 +698,8 @@ li[aria-selected="true"] > .tree-row .tree-label { background: var(--btn-face); 
 }
 .props-grid input::-webkit-inner-spin-button, .props-grid input::-webkit-outer-spin-button { appearance: none; margin: 0; }
 .props-grid input:disabled { color: var(--gray-text); background: var(--window); }
+.props-grid input[readonly]::placeholder { color: var(--gray-text); opacity: 1; }
+#property-filter-empty { margin: 4px 6px; }
 .props-grid label.is-set :is(.prop-name, input) { font-weight: bold; }
 .props-grid label.is-current .prop-name { background: var(--highlight); color: var(--highlight-text); }
 .props-description {
@@ -701,6 +710,17 @@ li[aria-selected="true"] > .tree-row .tree-label { background: var(--btn-face); 
   box-shadow: var(--thin-sunken);
 }
 .props-description strong { display: block; }
+
+/* Form Designer Data Environment */
+.data-environment-body { padding: 6px; overflow: auto; background: var(--window); box-shadow: var(--sunken); }
+.data-environment-body p { margin: 3px 4px; }
+#data-environment-cursors, #data-environment-cursors ul { margin: 0; padding: 0; list-style: none; }
+#data-environment-cursors > li { padding: 4px; border-bottom: 1px solid var(--grid-line); overflow-wrap: anywhere; }
+#data-environment-cursors strong { display: flex; align-items: center; gap: 4px; }
+#data-environment-cursors .vfp-icon { flex: none; width: 16px; height: 16px; }
+#data-environment-cursors :is(ul, .cursor-source, .pane-empty) { display: block; margin: 2px 0 2px 20px; }
+#data-environment-cursors ul { line-height: 1.5; }
+.cursor-source { color: var(--gray-text); }
 
 /* Properties window: Methods tab (VFP 9 lists events and methods with [Default] or [User Procedure]). */
 .props-methods { outline: 0; }
@@ -1848,6 +1868,8 @@ li[aria-selected="true"] > .tree-row .tree-label { background: var(--btn-face); 
 :root[data-theme="modern"] .pm-collapse:focus-visible { outline: 0; box-shadow: var(--focus-ring); }
 :root[data-theme="modern"] .pm-panel { padding: 8px 0 0; background: transparent; box-shadow: none; }
 :root[data-theme="modern"] .pm-main { gap: 10px; }
+:root[data-theme="modern"] .pm-members { gap: 6px; }
+:root[data-theme="modern"] .quick-filter { height: 23px; padding-inline: 7px; }
 :root[data-theme="modern"] .pm-buttons { gap: 6px; padding: 3px; margin: -3px; }
 :root[data-theme="modern"] .pm-footer { gap: 4px; margin-top: 8px; padding-top: 8px; box-shadow: inset 0 1px var(--hairline); }
 :root[data-theme="modern"] .pm-field { grid-template-columns: 74px minmax(0, 1fr); }
@@ -1916,6 +1938,8 @@ li[aria-selected="true"] > .tree-row .tree-label { background: var(--btn-face); 
 
 /* Form Designer */
 :root[data-theme="modern"] .designer-body { padding: 0; background: var(--surface); box-shadow: none; }
+:root[data-theme="modern"] .data-environment-body { padding: 8px 10px; box-shadow: none; }
+:root[data-theme="modern"] #data-environment-cursors > li { padding: 6px 4px; }
 
 /* Properties window */
 :root[data-theme="modern"] .props-body { gap: 6px; padding: 6px; }

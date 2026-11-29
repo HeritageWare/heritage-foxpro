@@ -98,11 +98,42 @@ impl ScopeCursor for LiveCursor {
 impl Runtime<'_, '_, '_> {
     pub(super) fn standard_command(
         &mut self,
-        command: &StandardCommand,
+        statement: &syntax::StandardStatement,
         line: usize,
     ) -> Result<(), Error> {
         let error = |message: String| Error::new(line, message);
-        match command {
+        match &statement.command {
+            StandardCommand::Private(names) => self.private_variables(names),
+            StandardCommand::Public(names) => self.public_variables(names, line)?,
+            StandardCommand::ReleaseVariables(names) => self.release_variables(names),
+            StandardCommand::Session(command) => self.run_session_command(command, line)?,
+            StandardCommand::CreateCursor => self.create_cursor(&statement.source, line)?,
+            StandardCommand::SetText(setting, value) => {
+                self.standard
+                    .extra_settings
+                    .insert(setting.clone(), value.clone());
+            }
+            StandardCommand::SetDirectory {
+                path,
+                expression,
+                additive,
+            } => {
+                let Value::Character(value) = self.eval(expression)? else {
+                    return Err(Error::new(
+                        line,
+                        "SET DEFAULT and SET PATH require character data",
+                    ));
+                };
+                let action = if *path {
+                    commands::SetAction::Path {
+                        value: value.to_string(),
+                        additive: *additive,
+                    }
+                } else {
+                    commands::SetAction::DefaultDirectory(value.to_string())
+                };
+                self.standard.settings.apply(action).map_err(error)?;
+            }
             StandardCommand::Set(action) => {
                 self.standard
                     .settings
@@ -295,13 +326,28 @@ impl Runtime<'_, '_, '_> {
         body: &[Statement],
         line: usize,
     ) -> Result<Flow, Error> {
-        let Value::Array(array) = self.eval(collection)? else {
-            return Err(Error::new(line, "FOR EACH requires an array"));
+        let collection = self.eval(collection)?;
+        let values: Box<dyn Iterator<Item = Result<Value, Error>>> = match &collection {
+            Value::Array(array) => {
+                let count = arrays::alen(array, None).map_err(|error| array_error(line, error))?;
+                Box::new((1..=count).map(|index| {
+                    array
+                        .get_1d(index)
+                        .map(from_array_value)
+                        .map_err(|error| array_error(line, error))
+                }))
+            }
+            Value::Object(id) => Box::new(
+                self.objects
+                    .collection_items(*id, line)?
+                    .into_iter()
+                    .map(Ok),
+            ),
+            _ => return Err(Error::new(line, "FOR EACH requires an array or Collection")),
         };
-        let error = |err| array_error(line, err);
-        for index in 1..=arrays::alen(&array, None).map_err(error)? {
+        for value in values {
             self.step(line)?;
-            self.store(name, from_array_value(array.get_1d(index).map_err(error)?));
+            self.store(name, value?);
             match self.block(body)? {
                 Flow::Next | Flow::Loop => {}
                 Flow::Exit => break,

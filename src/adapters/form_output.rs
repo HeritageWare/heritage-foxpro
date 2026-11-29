@@ -1,6 +1,8 @@
+use std::collections::HashMap;
 use std::io::{self, Write};
 
-use crate::form_engine::runtime::{List, Lists};
+use crate::form_engine::controls_catalog::BaseControlClass;
+use crate::form_engine::runtime::{Grids, List, Lists, value_list};
 use heritage_foxpro::forms::Object;
 
 pub(crate) fn preview(
@@ -36,7 +38,29 @@ body { margin: 8px; color: #161616; }
 .checkbox[data-push] input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; }
 .checkbox[data-push]:focus-within { outline: 1px solid #507caa; }
 .shape { border: 1px solid; background: white; }
-.container { border: 1px solid #9b978e; }
+.container, .optiongroup, .commandgroup { border: 1px solid #9b978e; }
+.optionbutton { display: flex; align-items: center; gap: 4px; white-space: nowrap; }
+.optionbutton input { margin: 0; }
+.optionbutton[data-disabled] { color: GrayText; }
+.grid { overflow: auto; background: white; border: 1px solid #8c8c8c; }
+.grid table { width: 100%; border-collapse: collapse; text-align: left; }
+.grid th, .grid td { border: 1px solid #b8b8b8; padding: 2px 4px; font-weight: normal; white-space: nowrap; }
+.grid th { position: sticky; top: 0; background: #e5e5e5; }
+.grid th button { width: 100%; border: 0; background: transparent; color: inherit; font: inherit; text-align: inherit; }
+.pageframe { --tab-height: 22px; display: flex; flex-wrap: wrap; align-content: flex-start; overflow: hidden; }
+.pageframe[data-no-tabs] { --tab-height: 0px; }
+.page-tab-toggle { position: absolute; opacity: 0; }
+.page-tab { display: grid; place-items: center; box-sizing: border-box; height: var(--tab-height); padding: 0 7px; border: 1px solid #9b978e; border-radius: 3px 3px 0 0; background: #dedede; font: inherit; cursor: pointer; }
+.page-tab-toggle:focus-visible + .page-tab { outline: 1px dotted currentColor; outline-offset: -3px; }
+.page-tab[aria-selected="true"], .page-tab-toggle:checked + .page-tab { background: #efefef; }
+.page-tab-toggle:disabled + .page-tab { color: GrayText; cursor: default; }
+.pageframe[data-no-tabs] > .page-tab, .pageframe[data-no-tabs] > .page-tab-toggle { display: none; }
+.page-panel { position: absolute; inset: var(--tab-height) 0 0; overflow: hidden; border: 1px solid #9b978e; background: #efefef; }
+.page-tab-toggle:not(:checked) + .page-tab + .page-panel { display: none; }
+.image { object-fit: contain; overflow: hidden; }
+.image[data-stretch] { object-fit: fill; }
+.line { pointer-events: none; }
+.timer { display: none; }
 .textbox, .editbox, .listbox, .combobox { min-width: 0; padding: 1px 2px; }
 .editbox { resize: none; }
 .commandbutton { padding: 0 2px; }
@@ -65,6 +89,7 @@ pub struct Live<'a> {
     pub window_type: u8,
     pub record: Option<(usize, usize)>,
     pub revision: u64,
+    pub grids: &'a Grids,
     pub click_targets: Vec<&'a str>,
     pub has_record_buttons: bool,
     pub program_output: &'a str,
@@ -103,7 +128,7 @@ fn render(
     output.write_all(HEAD.as_bytes())?;
     write!(
         output,
-        "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'"
+        "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'"
     )?;
     if live.is_some() {
         write!(output, "; script-src 'self'; connect-src 'self'")?;
@@ -138,69 +163,92 @@ fn render(
     writeln!(output, "\">")?;
 
     let form_enabled = !is_false(form, "enabled");
-    let items: Vec<_> = controls
+    let by_name: HashMap<_, _> = controls
         .iter()
         .enumerate()
-        .filter_map(|(index, object)| Control::new(index, object))
+        .map(|(index, object)| (object.name.to_ascii_lowercase(), index))
         .collect();
-    let enabled_input =
-        |item: &Control<'_>| form_enabled && item.focusable() && !is_false(item.object, "enabled");
-    if live.is_some() {
-        let labels: Vec<_> = items
-            .iter()
-            .filter(|label| label.class == "label" && label.caption.key.is_some())
-            .filter_map(|label| {
-                items
-                    .iter()
-                    .filter(|control| {
-                        enabled_input(control)
-                            && control.class == "combobox"
-                            && lists.contains_key(&control.object.name)
-                            && control.left >= label.left + label.width
-                            && control.top < label.top + label.height
-                            && label.top < control.top + control.height
-                    })
-                    .min_by_key(|control| control.left)
-                    .map(|control| (label.index, control.index))
-            })
-            .collect();
-        for control in &items {
-            control.write(
-                form_enabled,
-                labels
-                    .iter()
-                    .find_map(|&(label, target)| (label == control.index).then_some(target)),
-                labels.iter().any(|&(_, target)| target == control.index),
-                lists.get(&control.object.name),
-                live.as_ref(),
-                output,
-            )?;
-        }
-    } else {
-        for group in items.split_inclusive(enabled_input) {
-            let target = group
-                .last()
-                .filter(|item| enabled_input(item))
-                .map(|item| item.index);
-            let mut associated_label = false;
-            for control in group {
-                let label_target = target.filter(|_| {
-                    control.class == "label"
-                        && control.caption.key.is_some()
-                        && !is_false(control.object, "enabled")
-                });
-                associated_label |= label_target.is_some();
-                control.write(
-                    form_enabled,
-                    label_target,
-                    associated_label && target == Some(control.index),
-                    lists.get(&control.object.name),
-                    None,
-                    output,
-                )?;
+    let parents: Vec<_> = controls
+        .iter()
+        .map(|object| {
+            if object.parent.eq_ignore_ascii_case(&form.name) {
+                None
+            } else {
+                by_name.get(&object.parent.to_ascii_lowercase()).copied()
             }
+        })
+        .collect();
+    let mut items: Vec<_> = controls
+        .iter()
+        .enumerate()
+        .map(|(index, object)| Control::new(index, object))
+        .collect();
+    let mut panel_items = vec![Vec::new(); controls.len() + 1];
+    for (index, control) in items.iter_mut().enumerate() {
+        let Some(control) = control else { continue };
+        if matches!(control.class, "page" | "column" | "header") {
+            continue;
+        }
+        if control.class == "optionbutton"
+            && let Some(group) = parents[index].filter(|&parent| {
+                controls[parent]
+                    .base_class
+                    .eq_ignore_ascii_case("optiongroup")
+            })
+        {
+            let choice = controls[..index]
+                .iter()
+                .zip(&parents)
+                .filter(|(peer, parent)| {
+                    **parent == Some(group) && peer.base_class.eq_ignore_ascii_case("optionbutton")
+                })
+                .count() as i32
+                + 1;
+            control.radio = Some((
+                group,
+                property(controls[group], "value").and_then(number) == Some(choice),
+            ));
+        }
+        let mut parent = parents[index];
+        let mut panel = 0;
+        let mut visible = true;
+        for _ in 0..controls.len() {
+            let Some(index) = parent else { break };
+            let ancestor = controls[index];
+            if is_false(ancestor, "visible") {
+                visible = false;
+                break;
+            }
+            if is_false(ancestor, "enabled") {
+                control.ancestor_disabled = true;
+            }
+            if panel == 0
+                && ["page", "optiongroup", "commandgroup"]
+                    .iter()
+                    .any(|class| ancestor.base_class.eq_ignore_ascii_case(class))
+            {
+                panel = index + 1;
+            }
+            if ancestor.base_class.eq_ignore_ascii_case("grid") {
+                visible = false;
+                break;
+            }
+            parent = parents[index];
+        }
+        if visible {
+            panel_items[panel].push(index);
         }
     }
+    let scene = Scene {
+        controls,
+        items,
+        parents,
+        panel_items,
+        lists,
+        live: live.as_ref(),
+        form_enabled,
+    };
+    scene.panel(0, (0, 0), output)?;
     write!(output, "</div>")?;
     if let Some(live) = live {
         if let Some((position, total)) = live.record {
@@ -241,6 +289,305 @@ fn render(
     writeln!(output, "</main></body></html>")
 }
 
+struct Scene<'a, 'live> {
+    controls: &'a [&'a Object],
+    items: Vec<Option<Control<'a>>>,
+    parents: Vec<Option<usize>>,
+    panel_items: Vec<Vec<usize>>,
+    lists: &'a Lists,
+    live: Option<&'live Live<'a>>,
+    form_enabled: bool,
+}
+
+impl Scene<'_, '_> {
+    fn panel(&self, panel: usize, origin: (i32, i32), output: &mut impl Write) -> io::Result<()> {
+        let items: Vec<_> = self.panel_items[panel]
+            .iter()
+            .filter_map(|&index| self.items[index].as_ref())
+            .collect();
+        let enabled_input = |item: &Control<'_>| {
+            self.form_enabled
+                && item.focusable()
+                && !is_false(item.object, "enabled")
+                && !item.ancestor_disabled
+        };
+        if self.live.is_some() {
+            let labels: Vec<_> = items
+                .iter()
+                .filter(|label| label.class == "label" && label.caption.key.is_some())
+                .filter_map(|label| {
+                    items
+                        .iter()
+                        .filter(|control| {
+                            enabled_input(control)
+                                && control.class == "combobox"
+                                && self.lists.contains_key(&control.object.name)
+                                && control.left >= label.left + label.width
+                                && control.top < label.top + label.height
+                                && label.top < control.top + control.height
+                        })
+                        .min_by_key(|control| control.left)
+                        .map(|control| (label.index, control.index))
+                })
+                .collect();
+            for control in items {
+                self.write(
+                    control,
+                    origin,
+                    (
+                        labels.iter().find_map(|&(label, target)| {
+                            (label == control.index).then_some(target)
+                        }),
+                        labels.iter().any(|&(_, target)| target == control.index),
+                    ),
+                    output,
+                )?;
+            }
+        } else {
+            for group in items.split_inclusive(|item| enabled_input(item)) {
+                let target = group
+                    .last()
+                    .filter(|item| enabled_input(item))
+                    .map(|item| item.index);
+                let mut associated = false;
+                for control in group {
+                    let label = target.filter(|_| {
+                        control.class == "label"
+                            && control.caption.key.is_some()
+                            && !is_false(control.object, "enabled")
+                    });
+                    associated |= label.is_some();
+                    self.write(
+                        control,
+                        origin,
+                        (label, associated && target == Some(control.index)),
+                        output,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn write(
+        &self,
+        control: &Control<'_>,
+        origin: (i32, i32),
+        labels: (Option<usize>, bool),
+        output: &mut impl Write,
+    ) -> io::Result<()> {
+        let mut placed = (*control).clone();
+        placed.left = placed.left.saturating_sub(origin.0);
+        placed.top = placed.top.saturating_sub(origin.1);
+        match placed.class {
+            "grid" => self.grid(&placed, output),
+            "pageframe" => self.pageframe(&placed, (control.left, control.top), output),
+            "optiongroup" | "commandgroup" => {
+                placed.open("div", output)?;
+                attribute("aria-label", &placed.object.name, output)?;
+                write!(output, " role=\"group\">")?;
+                self.panel(control.index + 1, (control.left, control.top), output)?;
+                writeln!(output, "</div>")
+            }
+            _ => {
+                let stored = value_list(control.object).map(|items| {
+                    let selected = property(control.object, "listindex")
+                        .and_then(number)
+                        .and_then(|index| index.checked_sub(1))
+                        .and_then(|index| usize::try_from(index).ok());
+                    List::from_items(items, selected)
+                });
+                placed.write(
+                    self.form_enabled,
+                    labels.0,
+                    labels.1,
+                    self.lists.get(&control.object.name).or(stored.as_ref()),
+                    self.live,
+                    output,
+                )
+            }
+        }
+    }
+
+    fn children<'a>(
+        &'a self,
+        parent: usize,
+        class: &'a str,
+    ) -> impl Iterator<Item = (usize, &'a Object)> {
+        self.controls
+            .iter()
+            .enumerate()
+            .filter_map(move |(index, &object)| {
+                (self.parents[index] == Some(parent)
+                    && object.base_class.eq_ignore_ascii_case(class))
+                .then_some((index, object))
+            })
+    }
+
+    fn grid(&self, control: &Control<'_>, output: &mut impl Write) -> io::Result<()> {
+        control.open("div", output)?;
+        attribute("aria-label", &control.object.name, output)?;
+        write!(output, "><table><thead><tr>")?;
+        let data = self
+            .live
+            .and_then(|live| live.grids.get(&control.object.name));
+        let columns: Vec<_> = self
+            .children(control.index, "column")
+            .filter(|(_, column)| !is_false(column, "visible"))
+            .take(32)
+            .collect();
+        let count = data.map_or(columns.len(), |grid| grid.headers.len());
+        for offset in 0..count {
+            let column = columns.get(offset);
+            let header = column.and_then(|(index, _)| self.children(*index, "header").next());
+            write!(output, "<th scope=\"col\"")?;
+            if let Some(width) = column.and_then(|(_, column)| dimension(column, "width")) {
+                write!(output, " style=\"width:{width}px\"")?;
+            }
+            write!(output, ">")?;
+            let clickable = header.filter(|(_, header)| {
+                self.live
+                    .is_some_and(|live| live.click_targets.contains(&header.name.as_str()))
+            });
+            if let Some((_, header)) = clickable {
+                write!(output, "<button type=\"button\" data-form-click")?;
+                attribute("data-vfp-name", &header.name, output)?;
+                if !self.form_enabled
+                    || control.ancestor_disabled
+                    || is_false(control.object, "enabled")
+                    || is_false(header, "enabled")
+                    || column.is_some_and(|(_, column)| is_false(column, "enabled"))
+                {
+                    write!(output, " disabled")?;
+                }
+                write!(output, ">")?;
+            }
+            let caption = header
+                .and_then(|(_, header)| property(header, "caption"))
+                .map(literal)
+                .or_else(|| data.and_then(|grid| grid.headers.get(offset).map(String::as_str)))
+                .or_else(|| column.map(|(_, column)| display_name(column)))
+                .unwrap_or("");
+            Caption::new(caption).write(output)?;
+            if clickable.is_some() {
+                write!(output, "</button>")?;
+            }
+            write!(output, "</th>")?;
+        }
+        write!(output, "</tr></thead><tbody>")?;
+        if let Some(data) = data {
+            for row in &data.rows {
+                write!(output, "<tr>")?;
+                for value in row {
+                    write!(output, "<td>")?;
+                    escape(value, output)?;
+                    write!(output, "</td>")?;
+                }
+                write!(output, "</tr>")?;
+            }
+        }
+        writeln!(output, "</tbody></table></div>")
+    }
+
+    fn pageframe(
+        &self,
+        control: &Control<'_>,
+        origin: (i32, i32),
+        output: &mut impl Write,
+    ) -> io::Result<()> {
+        control.open("div", output)?;
+        if is_false(control.object, "tabs") {
+            write!(output, " data-no-tabs")?;
+        }
+        write!(output, ">")?;
+        let pages: Vec<_> = self
+            .children(control.index, "page")
+            .enumerate()
+            .filter(|(_, (_, page))| !is_false(page, "visible"))
+            .collect();
+        let active = property(control.object, "activepage")
+            .and_then(number)
+            .unwrap_or(1);
+        let active = pages
+            .iter()
+            .position(|(index, _)| *index as i32 + 1 == active)
+            .unwrap_or(0);
+        for (position, (_, (index, page))) in pages.into_iter().enumerate() {
+            let caption =
+                Caption::new(property(page, "caption").map_or_else(|| display_name(page), literal));
+            let selected = position == active;
+            let disabled = !self.form_enabled
+                || control.ancestor_disabled
+                || is_false(control.object, "enabled")
+                || is_false(page, "enabled");
+            if self.live.is_some() {
+                write!(
+                    output,
+                    "<button type=\"button\" class=\"page-tab\" role=\"tab\" aria-selected=\"{selected}\" aria-controls=\"page-panel-{index}\" id=\"page-tab-{index}\" data-form-click"
+                )?;
+                attribute("data-vfp-name", &page.name, output)?;
+                if disabled {
+                    write!(output, " disabled")?;
+                }
+                write!(output, ">")?;
+                caption.write(output)?;
+                write!(output, "</button>")?;
+            } else {
+                write!(
+                    output,
+                    "<input type=\"radio\" class=\"page-tab-toggle\" name=\"pages-{}\" id=\"page-tab-{index}\"",
+                    control.index
+                )?;
+                if selected {
+                    write!(output, " checked")?;
+                }
+                if disabled {
+                    write!(output, " disabled")?;
+                }
+                write!(
+                    output,
+                    "><label class=\"page-tab\" for=\"page-tab-{index}\">"
+                )?;
+                caption.write(output)?;
+                write!(output, "</label>")?;
+            }
+            write!(
+                output,
+                "<div class=\"page-panel\" id=\"page-panel-{index}\""
+            )?;
+            attribute("data-vfp-name", &page.name, output)?;
+            if self.live.is_some() {
+                write!(
+                    output,
+                    " role=\"tabpanel\" aria-labelledby=\"page-tab-{index}\""
+                )?;
+                if !selected {
+                    write!(output, " hidden")?;
+                }
+            }
+            write!(output, " style=\"")?;
+            appearance(page, "page", output)?;
+            write!(output, "\">")?;
+            let page_origin = (
+                origin
+                    .0
+                    .saturating_add(property(page, "left").and_then(number).unwrap_or(0)),
+                origin
+                    .1
+                    .saturating_add(property(page, "top").and_then(number).unwrap_or(0)),
+            );
+            // Stored child coordinates were flattened against the form by the loader.
+            let page_origin = self.items[index]
+                .as_ref()
+                .map_or(page_origin, |page| (page.left, page.top));
+            self.panel(index + 1, page_origin, output)?;
+            write!(output, "</div>")?;
+        }
+        writeln!(output, "</div>")
+    }
+}
+
+#[derive(Clone)]
 struct Control<'a> {
     index: usize,
     object: &'a Object,
@@ -250,6 +597,8 @@ struct Control<'a> {
     top: i32,
     width: i32,
     height: i32,
+    ancestor_disabled: bool,
+    radio: Option<(usize, bool)>,
 }
 
 impl<'a> Control<'a> {
@@ -257,35 +606,87 @@ impl<'a> Control<'a> {
         if is_false(object, "visible") {
             return None;
         }
-        let class = [
-            "label",
-            "shape",
-            "textbox",
-            "editbox",
-            "listbox",
-            "checkbox",
-            "combobox",
-            "commandbutton",
-            "container",
-        ]
-        .into_iter()
-        .find(|class| object.base_class.eq_ignore_ascii_case(class))?;
+        let metadata = BaseControlClass::from_name(&object.base_class)?.metadata();
+        let class = match metadata.class {
+            BaseControlClass::Label => "label",
+            BaseControlClass::TextBox => "textbox",
+            BaseControlClass::EditBox => "editbox",
+            BaseControlClass::ListBox => "listbox",
+            BaseControlClass::ComboBox => "combobox",
+            BaseControlClass::CheckBox => "checkbox",
+            BaseControlClass::CommandButton => "commandbutton",
+            BaseControlClass::Container | BaseControlClass::Control => "container",
+            BaseControlClass::Grid => "grid",
+            BaseControlClass::Column => "column",
+            BaseControlClass::Header => "header",
+            BaseControlClass::PageFrame => "pageframe",
+            BaseControlClass::Page => "page",
+            BaseControlClass::OptionGroup => "optiongroup",
+            BaseControlClass::CommandGroup => "commandgroup",
+            BaseControlClass::OptionButton => "optionbutton",
+            BaseControlClass::Spinner => "spinner",
+            BaseControlClass::Image => "image",
+            BaseControlClass::Shape => "shape",
+            BaseControlClass::Line => "line",
+            BaseControlClass::Timer => "timer",
+            BaseControlClass::Form | BaseControlClass::FormSet => return None,
+        };
+        let default_caption = if class == "optionbutton" {
+            display_name(object)
+        } else {
+            ""
+        };
         Some(Self {
             index,
             object,
             class,
-            caption: Caption::new(property(object, "caption").map_or("", literal)),
+            caption: Caption::new(property(object, "caption").map_or(default_caption, literal)),
             left: number(property(object, "left").unwrap_or("0"))?,
             top: number(property(object, "top").unwrap_or("0"))?,
-            width: dimension(object, "width")?,
-            height: dimension(object, "height")?,
+            width: control_dimension(object, "width", metadata.defaults.width.unwrap_or(0))?,
+            height: control_dimension(object, "height", metadata.defaults.height.unwrap_or(0))?,
+            ancestor_disabled: false,
+            radio: None,
         })
+    }
+
+    fn open(&self, tag: &str, output: &mut impl Write) -> io::Result<()> {
+        let Self {
+            left,
+            top,
+            width,
+            height,
+            class,
+            object,
+            ..
+        } = self;
+        write!(
+            output,
+            "<{tag} class=\"control {class}\" style=\"left:{left}px;top:{top}px;width:{width}px;height:{height}px;"
+        )?;
+        appearance(object, class, output)?;
+        write!(output, "\"")?;
+        attribute("data-vfp-name", &object.name, output)?;
+        if let Some(anchor) = property(object, "anchor")
+            .and_then(number)
+            .and_then(|value| u8::try_from(value).ok())
+        {
+            write!(output, " data-vfp-anchor=\"{anchor}\"")?;
+        }
+        Ok(())
     }
 
     fn focusable(&self) -> bool {
         matches!(
             self.class,
-            "textbox" | "editbox" | "listbox" | "checkbox" | "combobox" | "commandbutton"
+            "textbox"
+                | "editbox"
+                | "listbox"
+                | "checkbox"
+                | "combobox"
+                | "commandbutton"
+                | "optionbutton"
+                | "spinner"
         )
     }
 
@@ -302,43 +703,39 @@ impl<'a> Control<'a> {
         let class = self.class;
         let caption = &self.caption;
         let value = property(object, "value").map_or("", literal);
-        let select = class == "combobox" && list.is_some();
+        let select = matches!(class, "combobox" | "listbox")
+            && list.is_some_and(|list| !list.items.is_empty())
+            && !is_true(object, "readonly");
         let click =
             live.is_some_and(|session| session.click_targets.contains(&object.name.as_str()));
-        let dispatchable = select || click;
+        let input = matches!(class, "optionbutton" | "spinner");
+        let dispatchable = select || click || input;
         let disabled = !form_enabled
+            || self.ancestor_disabled
             || is_false(object, "enabled")
             || (live.is_some() && self.focusable() && !dispatchable);
         let tag = match class {
             "label" if label_target.is_some() => "label",
             "label" => "span",
-            "textbox" => "input",
+            "textbox" | "spinner" => "input",
             "editbox" => "textarea",
             "listbox" | "combobox" => "select",
-            "checkbox" => "label",
+            "checkbox" | "optionbutton" => "label",
             "commandbutton" => "button",
+            "image" if property(object, "_picturedata").is_some() => "img",
+            "timer" => "span",
             _ => "div",
         };
 
-        let Self {
-            left,
-            top,
-            width,
-            height,
-            ..
-        } = self;
-        write!(
-            output,
-            "<{tag} class=\"control {class}\" style=\"left:{left}px;top:{top}px;width:{width}px;height:{height}px;"
-        )?;
-        appearance(object, class, output)?;
-        write!(output, "\"")?;
-        attribute("data-vfp-name", &object.name, output)?;
+        self.open(tag, output)?;
         if live.is_some() && select {
             write!(output, " data-form-select")?;
         }
         if click {
             write!(output, " data-form-click")?;
+        }
+        if live.is_some() && class == "spinner" {
+            write!(output, " data-form-input data-form-click")?;
         }
         if live.is_some() && class == "checkbox" {
             attribute("data-vfp-value", value, output)?;
@@ -346,7 +743,7 @@ impl<'a> Control<'a> {
         if let Some(tooltip) = property(object, "tooltiptext").map(literal) {
             attribute("title", tooltip, output)?;
         }
-        if disabled && matches!(class, "label" | "checkbox") {
+        if disabled && matches!(class, "label" | "checkbox" | "optionbutton") {
             write!(output, " data-disabled")?;
         }
         if class == "checkbox" && property(object, "style") == Some("1") {
@@ -356,11 +753,80 @@ impl<'a> Control<'a> {
             write!(output, " for=\"control-{target}\"")?;
             caption.access_key(output)?;
         }
-        if self.focusable() && class != "checkbox" {
+        if self.focusable() && !matches!(class, "checkbox" | "optionbutton") {
             self.input_attributes(disabled, associated_label, output)?;
         }
 
         match class {
+            "spinner" => {
+                write!(output, " type=\"number\"")?;
+                for (name, property_name, default) in [
+                    ("min", "keyboardlowvalue", -2_147_483_647.0),
+                    ("max", "keyboardhighvalue", 2_147_483_647.0),
+                    ("step", "increment", 1.0),
+                    ("value", "value", 0.0),
+                ] {
+                    let number = property(object, property_name)
+                        .map(literal)
+                        .and_then(|value| value.parse::<f64>().ok())
+                        .filter(|value| value.is_finite())
+                        .unwrap_or(default);
+                    write!(output, " {name}=\"{number}\"")?;
+                }
+                writeln!(output, ">")
+            }
+            "optionbutton" => {
+                write!(output, "><input type=\"radio\"")?;
+                self.input_attributes(disabled, associated_label, output)?;
+                if live.is_some() {
+                    write!(output, " data-form-input data-form-click")?;
+                    attribute("data-vfp-name", &object.name, output)?;
+                }
+                let (group, checked) = self.radio.unwrap_or((self.index, is_true(object, "value")));
+                write!(output, " name=\"options-{group}\"")?;
+                if checked {
+                    write!(output, " checked")?;
+                }
+                write!(output, "><span>")?;
+                caption.write(output)?;
+                writeln!(output, "</span></label>")
+            }
+            "image" if tag == "img" => {
+                if property(object, "stretch").and_then(number) == Some(2) {
+                    write!(output, " data-stretch")?;
+                }
+                attribute(
+                    "src",
+                    property(object, "_picturedata").unwrap_or_default(),
+                    output,
+                )?;
+                attribute(
+                    "alt",
+                    property(object, "tooltiptext").map_or(&object.name, literal),
+                    output,
+                )?;
+                writeln!(output, ">")
+            }
+            "line" => {
+                let angle = f64::from(self.height)
+                    .atan2(f64::from(self.width))
+                    .to_degrees();
+                let angle = if property(object, "lineslant").map(literal) == Some("/") {
+                    -angle
+                } else {
+                    angle
+                };
+                let offset = if angle < 0.0 { self.height } else { 0 };
+                let length = f64::from(self.width).hypot(f64::from(self.height));
+                writeln!(
+                    output,
+                    " aria-hidden=\"true\"><span style=\"position:absolute;top:{offset}px;width:{length}px;border-top:1px solid currentColor;transform-origin:left;transform:rotate({angle}deg)\"></span></div>"
+                )
+            }
+            "timer" => {
+                let interval = property(object, "interval").and_then(number).unwrap_or(0);
+                writeln!(output, " hidden data-interval=\"{interval}\"></span>")
+            }
             "textbox" => {
                 write!(output, " type=\"text\"")?;
                 attribute("value", value, output)?;
@@ -428,7 +894,8 @@ impl<'a> Control<'a> {
         write!(output, " id=\"control-{}\"", self.index)?;
         let label = self.caption.plain();
         let captionless = label.trim().is_empty();
-        let has_native_caption = matches!(self.class, "checkbox" | "commandbutton") && !captionless;
+        let has_native_caption =
+            matches!(self.class, "checkbox" | "commandbutton" | "optionbutton") && !captionless;
         if !associated_label && !has_native_caption {
             let fallback = property(self.object, "tooltiptext")
                 .map(literal)
@@ -445,11 +912,17 @@ impl<'a> Control<'a> {
         } else {
             self.caption.access_key(output)?;
         }
-        if matches!(self.class, "textbox" | "editbox") && is_true(self.object, "readonly") {
+        if matches!(self.class, "textbox" | "editbox" | "spinner")
+            && is_true(self.object, "readonly")
+        {
             write!(output, " readonly")?;
         }
         Ok(())
     }
+}
+
+fn display_name(object: &Object) -> &str {
+    object.name.rsplit('.').next().unwrap_or(&object.name)
 }
 
 fn property<'a>(object: &'a Object, key: &str) -> Option<&'a str> {
@@ -475,6 +948,16 @@ fn number(raw: &str) -> Option<i32> {
         _ => raw,
     };
     integral.parse().ok()
+}
+
+fn control_dimension(object: &Object, key: &str, default: i32) -> Option<i32> {
+    if property(object, key).is_none() {
+        Some(default)
+    } else if let Some(0) = property(object, key).and_then(number) {
+        Some(0)
+    } else {
+        dimension(object, key)
+    }
 }
 
 fn dimension(object: &Object, key: &str) -> Option<i32> {
@@ -568,6 +1051,7 @@ fn rgb(raw: &str) -> Option<[u8; 3]> {
     ])
 }
 
+#[derive(Clone)]
 struct Caption<'a> {
     before: &'a str,
     key: Option<char>,

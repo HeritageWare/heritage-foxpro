@@ -364,3 +364,397 @@ fn having_binds_before_evaluation_and_rejects_unsupported_grouping() {
             .contains("SQL HAVING predicate is nested too deeply"),
     );
 }
+
+fn select(source: &str, catalog: &Catalog) -> heritage_foxpro::sql::Relation {
+    Select::parse(source).unwrap().execute(catalog).unwrap()
+}
+
+#[test]
+fn distinct_deduplicates_projected_values_before_top() {
+    let mut catalog = Catalog::default();
+    let codes = dbf(
+        &[("CODE", b'C', 3, 0), ("ID", b'N', 1, 0)],
+        &[b" A  1", b" A  2", b" B  2", b" a  1", b" C  1"],
+    );
+    catalog.insert_dbf(None, "codes", &codes).unwrap();
+    for query in [
+        "SELECT DISTINCT TOP 50 PERCENT code FROM codes ORDER BY code",
+        "SELECT TOP 50.00 PERCENT DISTINCT code FROM codes ORDER BY code",
+    ] {
+        let result = select(query, &catalog);
+        assert_eq!(
+            result.rows,
+            [
+                vec![Value::Text(b"A  ".to_vec())],
+                vec![Value::Text(b"B  ".to_vec())]
+            ],
+        );
+    }
+    for query in [
+        "SELECT ALL TOP 2 code FROM codes ORDER BY code",
+        "SELECT TOP 2 ALL code FROM codes ORDER BY code",
+    ] {
+        let result = select(query, &catalog);
+        assert_eq!(result.rows, vec![vec![Value::Text(b"A  ".to_vec())]; 2]);
+    }
+    let pairs = select("SELECT DISTINCT code, id FROM codes", &catalog);
+    assert_eq!(pairs.rows.len(), 5);
+    let rounded = select(
+        "SELECT TOP 50.01 PERCENT DISTINCT code FROM codes ORDER BY 1",
+        &catalog,
+    );
+    assert_eq!(rounded.rows.len(), 3);
+}
+
+#[test]
+fn union_uses_first_projection_names_and_respects_all_at_each_boundary() {
+    let mut catalog = Catalog::default();
+    catalog
+        .insert_dbf(
+            None,
+            "short",
+            &dbf(&[("CODE", b'C', 1, 0)], &[b" A", b" A", b" B"]),
+        )
+        .unwrap();
+    catalog
+        .insert_dbf(
+            None,
+            "wide",
+            &dbf(&[("KEY", b'C', 3, 0)], &[b" A  ", b" C  "]),
+        )
+        .unwrap();
+
+    let statement = "SELECT code AS key FROM short UNION SELECT key FROM wide
+                     UNION ALL SELECT key FROM wide ORDER BY key DESC
+                     INTO CURSOR result NOFILTER READWRITE";
+    let query = Select::parse(statement).unwrap();
+    assert_eq!(query.tables(), ["SHORT", "WIDE"]);
+    assert_eq!(query.cursor_alias(), Some("RESULT"));
+    let result = query.execute(&catalog).unwrap();
+    assert_eq!(result.columns[0].name, "KEY");
+    assert_eq!(result.columns[0].width, 3);
+    assert_eq!(
+        result.rows,
+        [b"C  ".as_slice(), b"C  ", b"B", b"A", b"A  "]
+            .map(|text| vec![Value::Text(text.to_vec())]),
+    );
+
+    let result = select(
+        "SELECT code FROM short UNION ALL SELECT key FROM wide
+         UNION DISTINCT SELECT NULL FROM wide ORDER BY 1",
+        &catalog,
+    );
+    assert!(result.columns[0].nullable);
+    assert_eq!(
+        result.rows,
+        [
+            vec![Value::Null],
+            vec![Value::Text(b"A".to_vec())],
+            vec![Value::Text(b"B".to_vec())],
+            vec![Value::Text(b"C  ".to_vec())],
+        ]
+    );
+
+    for (query, expected) in [
+        (
+            "SELECT code FROM short UNION SELECT key,key FROM wide",
+            "column counts differ",
+        ),
+        (
+            "SELECT code FROM short UNION SELECT 1 FROM wide",
+            "column types",
+        ),
+        (
+            "SELECT code FROM short UNION SELECT key FROM wide ORDER BY key",
+            "unknown SQL column KEY",
+        ),
+    ] {
+        let error = Select::parse(query).unwrap().execute(&catalog).unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+}
+
+#[test]
+fn sql_predicates_preserve_nulls_and_evaluate_on_windows_1252_text() {
+    let mut catalog = Catalog::default();
+    let people = dbf(
+        &[("NAME", b'C', 4, 0), ("ID", b'N', 1, 0)],
+        &[b" Abe 1", b" Ann 2", b" Bob 3", b" \xC9va 4", b"     5"],
+    );
+    catalog.insert_dbf(None, "people", &people).unwrap();
+    for (predicate, expected) in [
+        ("name LIKE 'Ab_' AND id BETWEEN 1 AND 2", &[1][..]),
+        ("name NOT LIKE 'A%' AND id NOT BETWEEN 4 AND 5", &[3][..]),
+        ("name LIKE '_va' AND id IN (2, 4, NULL)", &[4][..]),
+        ("id NOT IN (1, NULL)", &[][..]),
+        ("id IN (1, NULL) OR id BETWEEN NULL AND 2", &[1][..]),
+        ("NOT (id BETWEEN NULL AND 2)", &[3, 4, 5][..]),
+        ("NULL NOT LIKE '%'", &[][..]),
+        ("EMPTY(name) OR NOT EMPTY(NULL) AND .F.", &[5][..]),
+    ] {
+        let query = format!("SELECT id FROM people WHERE {predicate} ORDER BY 1");
+        let result = select(&query, &catalog);
+        let expected = expected
+            .iter()
+            .map(|&id| vec![Value::Number(id * 10_000)])
+            .collect::<Vec<_>>();
+        assert_eq!(result.rows, expected, "{predicate}");
+    }
+    let result = select(
+        "SELECT name LIKE 'A%' AS matches, id IN (2, NULL) AS included FROM people
+         WHERE id <= 2 ORDER BY 2 DESC",
+        &catalog,
+    );
+    assert_eq!(
+        result.rows,
+        [
+            vec![Value::Logical(true), Value::Logical(true)],
+            vec![Value::Logical(true), Value::Null]
+        ],
+    );
+}
+
+#[test]
+fn cast_preserves_result_types_and_scalar_functions_work_across_clauses() {
+    let mut catalog = Catalog::default();
+    let data = dbf(
+        &[("NAME", b'C', 4, 0), ("QTY", b'N', 4, 2)],
+        &[b" Abe 1.25", b" Ann 2.50", b" Bob 3.75"],
+    );
+    catalog.insert_dbf(None, "people", &data).unwrap();
+    let result = select(
+        "SELECT CAST(UPPER(LEFT(name, 2)) AS C(3)) AS prefix,
+                CAST(LOWER(RIGHT(ALLTRIM(name), 2)) AS V(5)) AS tail,
+                CAST(qty AS N(6,1)) AS rounded, CAST(qty AS I) AS whole,
+                CAST('2024-02-29' AS D) AS day, CAST('YES' AS L) AS flag,
+                CAST('922337203685477.5807' AS Y) AS amount
+         FROM people WHERE SUBSTR(name, 1, 1) LIKE 'A'
+         HAVING NVL(rounded, 0) BETWEEN 1 AND 3
+         ORDER BY LOWER(name) DESC",
+        &catalog,
+    );
+    assert_eq!(
+        result
+            .columns
+            .iter()
+            .map(|col| col.kind)
+            .collect::<Vec<_>>(),
+        b"CVNIDLY"
+    );
+    assert_eq!((result.columns[2].width, result.columns[2].scale), (6, 1));
+    assert_eq!(
+        result.rows,
+        [
+            vec![
+                Value::Text(b"AN ".to_vec()),
+                Value::Text(b"nn".to_vec()),
+                Value::Number(25_000),
+                Value::Number(30_000),
+                Value::Date(*b"20240229"),
+                Value::Logical(true),
+                Value::Currency(i64::MAX),
+            ],
+            vec![
+                Value::Text(b"AB ".to_vec()),
+                Value::Text(b"be".to_vec()),
+                Value::Number(13_000),
+                Value::Number(10_000),
+                Value::Date(*b"20240229"),
+                Value::Logical(true),
+                Value::Currency(i64::MAX),
+            ],
+        ]
+    );
+    let result = select(
+        "SELECT ICASE(SUM(qty) > 3, CAST(SUM(qty) AS I), 0) AS total,
+                NVL(NULL, ALLTRIM(name)) AS label
+         FROM people GROUP BY name
+         HAVING NOT EMPTY(label) ORDER BY total DESC, LOWER(label)",
+        &catalog,
+    );
+    assert_eq!(
+        result.rows,
+        [
+            vec![Value::Number(40_000), Value::Text(b"Bob".to_vec())],
+            vec![Value::Number(0), Value::Text(b"Abe".to_vec())],
+            vec![Value::Number(0), Value::Text(b"Ann".to_vec())],
+        ]
+    );
+    let result = select(
+        "SELECT ICASE(.T., CAST(NULL AS I), .F., CAST('99999999999' AS I), 0)
+         FROM people WHERE name = 'Abe'",
+        &catalog,
+    );
+    assert_eq!(result.rows, [vec![Value::Null]]);
+}
+
+#[test]
+fn destinations_expose_options_and_materialize_typed_results() {
+    use heritage_foxpro::{
+        dbf::Table,
+        prg::stdlib::arrays::{ArrayValue, alen},
+        sql::{Destination, QueryOutput},
+    };
+
+    let mut catalog = Catalog::default();
+    let data = dbf(&[("NAME", b'C', 4, 0)], &[b" Abe ", b" Ann "]);
+    catalog.insert_dbf(None, "people", &data).unwrap();
+
+    let source = "SELECT DISTINCT ALLTRIM(name) AS longfieldname, CAST(NULL AS I) AS absent ;
+                  FROM people; && continued
+                  * QPR heading
+                  ORDER BY 1;
+                  PREFERENCE 'Stored Layout' NOWAIT NOCONSOLE ;
+                  INTO CURSOR result READWRITE PLAIN NOFILTER; && trailing
+                  NOTE Generated query";
+    let query = Select::parse(source).unwrap();
+    let options = query.options();
+    assert_eq!(options.preference.as_deref(), Some("Stored Layout"));
+    assert!(options.no_wait && options.no_console && options.plain);
+    assert!(options.read_write && options.no_filter);
+    let data = DataSession::default();
+    let result = query.execute_in_session(&catalog, &data).unwrap();
+    result
+        .bind_cursor(&data, query.cursor_alias().unwrap())
+        .unwrap();
+    let cursor = data.table("result").unwrap();
+    assert_eq!(cursor.fields[0].name, "LONGFIELDNAME");
+    assert_eq!(cursor.record_count, 2);
+    assert!(cursor.fields[1].nullable());
+    assert_eq!(data.snapshot().selected.as_deref(), Some("RESULT"));
+
+    let array_query = Select::parse("SELECT name, NULL FROM people INTO ARRAY Matches").unwrap();
+    assert_eq!(
+        array_query.options().destination,
+        Some(Destination::Array("MATCHES".into()))
+    );
+    let array_result = array_query.execute_for_host(&catalog, &data).unwrap();
+    let (name, array) = array_result.array.unwrap();
+    assert_eq!(name, "MATCHES");
+    assert_eq!(alen(&array, Some(1)).unwrap(), 2);
+    assert_eq!(alen(&array, Some(2)).unwrap(), 2);
+    assert_eq!(array.get_2d(1, 1).unwrap(), &ArrayValue::from("Abe "));
+    assert_eq!(array.get_2d(1, 2).unwrap(), &ArrayValue::Null);
+    let single = select("SELECT name FROM people INTO ARRAY names", &catalog);
+    assert_eq!(
+        alen(&single.to_array().unwrap().unwrap(), Some(2)).unwrap(),
+        0
+    );
+    let empty = select(
+        "SELECT name FROM people WHERE .F. INTO ARRAY names",
+        &catalog,
+    );
+    assert!(empty.to_array().unwrap().is_none());
+
+    let bytes = result.to_dbf().unwrap();
+    let table = Table::parse(&bytes).unwrap();
+    assert_eq!(table.fields[0].name, "LONGFIELDN");
+    assert_eq!(table.fields[1].kind, b'I');
+    assert_eq!(table.record_count, 2);
+    assert_eq!(
+        table.record(0).unwrap().value(&table.fields[1]).unwrap(),
+        heritage_foxpro::dbf::Value::Null
+    );
+
+    let table_query = Select::parse(
+        "SELECT name FROM people INTO TABLE output.dbf DATABASE 'data.dbc' NAME [Long Name]",
+    )
+    .unwrap();
+    assert_eq!(
+        table_query.options().destination,
+        Some(Destination::Table {
+            file: "output.dbf".into(),
+            database: Some("data.dbc".into()),
+            name: Some("Long Name".into()),
+        })
+    );
+    for (clause, output) in [
+        ("TO PRINTER PROMPT", QueryOutput::Printer { prompt: true }),
+        ("TO SCREEN", QueryOutput::Screen),
+        (
+            "TO FILE export.txt ADDITIVE",
+            QueryOutput::File {
+                file: "export.txt".into(),
+                additive: true,
+            },
+        ),
+    ] {
+        let source = format!("SELECT name FROM people PLAIN {clause} NOCONSOLE");
+        assert_eq!(
+            Select::parse(&source).unwrap().options().output,
+            Some(output)
+        );
+    }
+}
+
+#[test]
+fn qpr_cli_executes_destinations_and_continuations() {
+    use std::{fs, path::PathBuf, process::Command};
+
+    struct Fixture(PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let directory = Fixture(std::env::temp_dir().join(format!(
+        "heritage-foxpro-sql-destinations-{}",
+        std::process::id()
+    )));
+    fs::create_dir(&directory.0).unwrap();
+    fs::write(
+        directory.0.join("people.dbf"),
+        dbf(&[("NAME", b'C', 3, 0)], &[b" Ann", b" Abe", b" Abe"]),
+    )
+    .unwrap();
+    let path = directory.0.join("people.qpr");
+    let run = |source: &str| {
+        fs::write(&path, source).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_heritage-foxpro"))
+            .args(["sql", "query"])
+            .arg(&path)
+            .arg("--data-dir")
+            .arg(&directory.0)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    let output = run(concat!(
+        "* Independently authored query\r\n",
+        "SELECT DISTINCT name FROM people; && continued\r\n",
+        "ORDER BY 1 INTO DBF [result with spaces] NOCONSOLE PLAIN;\r\n",
+        "NOTE end of query\r\n",
+    ));
+    assert!(output.ends_with("VAbe\nVAnn\n"), "{output:?}");
+    let bytes = fs::read(directory.0.join("result with spaces.dbf")).unwrap();
+    let table = heritage_foxpro::dbf::Table::parse(&bytes).unwrap();
+    assert_eq!(table.record_count, 2);
+
+    assert_eq!(
+        run("SELECT DISTINCT name FROM people ORDER BY 1 INTO CURSOR Found READWRITE NOFILTER"),
+        output,
+    );
+    assert_eq!(
+        run(
+            "SELECT DISTINCT name FROM people ORDER BY 1 INTO ARRAY Found PREFERENCE layout NOWAIT"
+        ),
+        output,
+    );
+    assert!(!directory.0.join("ignored.txt").exists());
+    for clause in ["", " ADDITIVE"] {
+        let source = format!(
+            "SELECT DISTINCT name FROM people ORDER BY 1 PLAIN TO FILE results.txt{clause}"
+        );
+        assert_eq!(run(&source), output);
+    }
+    assert_eq!(
+        fs::read(directory.0.join("results.txt")).unwrap(),
+        b"VAbe\nVAnn\nVAbe\nVAnn\n",
+    );
+}

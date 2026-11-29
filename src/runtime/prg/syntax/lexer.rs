@@ -49,17 +49,22 @@ pub(in crate::runtime::prg) fn starts_text(code: &str) -> bool {
 pub(super) type Line<'a> = Vec<Located<Token<'a>>>;
 
 pub(super) fn lex(source: &str, form_method: bool) -> Result<Vec<Line<'_>>, Error> {
-    lex_with_commands(source, form_method, true)
+    lex_with_commands(source, form_method, true, true)
 }
 
 pub(super) fn lex_expression(source: &str) -> Result<Vec<Line<'_>>, Error> {
-    lex_with_commands(source, true, false)
+    lex_with_commands(source, true, false, false)
+}
+
+pub(super) fn lex_command_operands(source: &str) -> Result<Vec<Line<'_>>, Error> {
+    lex_with_commands(source, true, true, false)
 }
 
 fn lex_with_commands(
     source: &str,
     form_method: bool,
     commands: bool,
+    raw_commands: bool,
 ) -> Result<Vec<Line<'_>>, Error> {
     if source.len() > MAX_SOURCE_BYTES {
         return Err(Error::new(1, "source size limit exceeded"));
@@ -113,7 +118,7 @@ fn lex_with_commands(
             continue;
         }
         let code = rest[..preprocessor::code_end(rest)].trim_ascii_end();
-        if commands && raw.is_none() && tokens.is_empty() {
+        if raw_commands && raw.is_none() && tokens.is_empty() {
             let keyword = first_word.unwrap_or_default().to_ascii_uppercase();
             let tail = code.get(keyword.len()..).unwrap_or("").trim_ascii_start();
             let select = keyword == "SELECT"
@@ -131,31 +136,42 @@ fn lex_with_commands(
                 text_block = Some((line, text));
                 continue;
             }
+            let operand = tail
+                .split_ascii_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_ascii_uppercase();
             let standard = !tail.starts_with('=')
                 && match keyword.as_str() {
-                    "SET" => !tail.split_ascii_whitespace().next().is_some_and(|word| {
-                        matches!(
-                            word.to_ascii_uppercase().as_str(),
-                            "EXACT"
-                                | "DELETED"
-                                | "ENGINEBEHAVIOR"
-                                | "MULTILOCKS"
-                                | "ORDER"
-                                | "DATABASE"
-                        )
-                    }),
+                    "SET" => !matches!(
+                        operand.as_str(),
+                        "EXACT"
+                            | "DELETED"
+                            | "ENGINEBEHAVIOR"
+                            | "MULTILOCKS"
+                            | "ORDER"
+                            | "DATABASE"
+                    ),
                     "SCAN" | "SUM" | "AVERAGE" | "CALCULATE" | "SCATTER" | "GATHER" | "COPY"
-                    | "ZAP" | "ASSERT" | "WAIT" => true,
-                    "APPEND" => tail
-                        .split_ascii_whitespace()
-                        .next()
-                        .is_some_and(|word| word.eq_ignore_ascii_case("FROM")),
+                    | "ZAP" | "ASSERT" | "WAIT" | "CLOSE" | "CLOS" | "PUSH" | "POP" | "RELEASE" => {
+                        true
+                    }
+                    "APPEND" => operand == "FROM",
+                    "ON" => operand == "KEY",
+                    "CREATE" => operand == "CURSOR",
+                    "PRIVATE" | "PUBLIC" => operand != "ARRAY",
+                    "CLEAR" => operand != "EVENTS",
                     _ => false,
                 };
-            let kind = if standard {
-                Some(Raw::Standard)
-            } else if dynamic {
+            let kind = if dynamic
+                && (!standard
+                    || matches!(
+                        keyword.as_str(),
+                        "SET" | "ON" | "CREATE" | "PRIVATE" | "PUBLIC" | "RELEASE"
+                    )) {
                 Some(Raw::Dynamic)
+            } else if standard {
+                Some(Raw::Standard)
             } else if select {
                 Some(Raw::Sql)
             } else {
@@ -265,6 +281,12 @@ fn command_path<'a>(tokens: &[Located<Token<'_>>], rest: &'a str) -> Option<&'a 
             .iter()
             .any(|word| operand.eq_ignore_ascii_case(word)),
         [verb, table] if keyword(verb, "CREATE") && keyword(table, "TABLE") => true,
+        [verb, target]
+            if keyword(verb, "RELEASE")
+                && (keyword(target, "CLASSLIB") || keyword(target, "PROCEDURE")) =>
+        {
+            true
+        }
         [verb, database] if keyword(verb, "OPEN") && keyword(database, "DATABASE") => true,
         [verb, database, to]
             if keyword(verb, "SET") && keyword(database, "DATABASE") && keyword(to, "TO") =>

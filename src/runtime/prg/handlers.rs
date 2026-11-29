@@ -11,6 +11,7 @@ use super::{
 #[derive(Clone)]
 pub(super) struct RegisteredHandler {
     statement: Arc<Statement>,
+    pub(super) source: Arc<str>,
     program: Arc<ProgramFrame>,
     procedure: Arc<str>,
     procedure_line: usize,
@@ -54,17 +55,44 @@ impl Runtime<'_, '_, '_> {
         error
     }
 
-    pub(super) fn register_handler(&mut self, statement: Option<&Arc<Statement>>) {
+    pub(super) fn register_handler(&mut self, statement: Option<&Arc<Statement>>, line: usize) {
         self.handlers.on_error = if self.handlers.active.is_some() {
             None
         } else {
             statement.map(|statement| RegisteredHandler {
                 statement: Arc::clone(statement),
+                source: match &statement.value {
+                    super::syntax::Command::Dynamic(source) => Arc::from(source.as_str()),
+                    _ => self.handler_source(line),
+                },
                 program: Arc::clone(&self.program),
                 procedure: Arc::clone(&self.procedure),
                 procedure_line: self.procedure_line,
             })
         };
+    }
+
+    fn handler_source(&self, line: usize) -> Arc<str> {
+        let mut source = String::new();
+        for line in line.. {
+            let Some(contents) = self.program.line_contents(line) else {
+                break;
+            };
+            let code = contents[..super::preprocessor::code_end(&contents)].trim_ascii();
+            let continuation = code.strip_suffix(';');
+            source.push_str(continuation.unwrap_or(code));
+            if continuation.is_none() {
+                break;
+            }
+            source.push(' ');
+        }
+        let mut action = source.as_str();
+        for _ in 0..2 {
+            action = action
+                .find(char::is_whitespace)
+                .map_or("", |index| action[index..].trim_ascii_start());
+        }
+        Arc::from(action)
     }
 
     // A handled error resumes after this statement, or repeats it after RETRY.
@@ -293,12 +321,56 @@ impl Runtime<'_, '_, '_> {
         })
     }
 
+    pub(super) fn program_info(&self, path: bool, level: Option<i32>) -> Value {
+        if level == Some(-1) {
+            return Value::Number(self.execution_stack.len() as f64);
+        }
+        if let Some(level) = level {
+            let index = level.saturating_sub(1).max(0) as usize;
+            let value = self
+                .execution_stack
+                .get(index)
+                .map(|(name, source)| if path { source } else { name })
+                .cloned()
+                .unwrap_or_default();
+            return Value::Character(value);
+        }
+        let error = self.handlers.active.as_ref();
+        let current = if path {
+            error
+                .and_then(Error::program)
+                .map(Arc::from)
+                .unwrap_or_else(|| Arc::clone(&self.program.name))
+        } else {
+            error.and_then(|error| error.context.as_ref()).map_or_else(
+                || Arc::clone(&self.procedure),
+                |context| Arc::clone(&context.procedure),
+            )
+        };
+        Value::Character(current)
+    }
+
     pub(super) fn error_function(
         &mut self,
         function: Function,
         args: &[Expr],
         line: usize,
     ) -> Result<Value, Error> {
+        if matches!(function, Function::ProgramName) {
+            let level = args
+                .first()
+                .map(|argument| match self.eval(argument)? {
+                    Value::Number(value)
+                        if value.fract() == 0.0
+                            && (-1.0..=f64::from(i32::MAX)).contains(&value) =>
+                    {
+                        Ok(value as i32)
+                    }
+                    _ => Err(Error::new(line, "PROGRAM requires a valid stack level")),
+                })
+                .transpose()?;
+            return Ok(self.program_info(false, level));
+        }
         let relative_or_source = if let Some(argument) = args.first() {
             if !matches!(self.eval(argument)?, Value::Number(1.0)) {
                 return Err(Error::new(
@@ -334,10 +406,6 @@ impl Runtime<'_, '_, '_> {
                 };
                 Value::Number(line as f64)
             }
-            Function::ProgramName => Value::Character(context.map_or_else(
-                || Arc::clone(&self.procedure),
-                |context| Arc::clone(&context.procedure),
-            )),
             _ => unreachable!("diagnostic function dispatch"),
         })
     }

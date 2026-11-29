@@ -1,7 +1,7 @@
 //! Extract named procedures and functions from Visual FoxPro 9.0 SP2 SCX METHODS memos.
 //! The parser's implementation coverage comes from synthetic inputs.
 
-use heritage_foxpro::prg::FormMethod;
+use heritage_foxpro::{forms::method_identifier, prg::FormMethod};
 
 const MAX_SOURCE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_INSTRUCTIONS: usize = 4_096;
@@ -40,8 +40,7 @@ pub fn method<'a>(source: &'a str, event: &str) -> Result<Option<Method<'a>>, St
     if source.len() > MAX_SOURCE_BYTES {
         return Err(format!("METHODS exceeds the {MAX_SOURCE_BYTES}-byte limit"));
     }
-    let mut event_name = event;
-    if take_identifier(&mut event_name) != Some(event) {
+    if !method_identifier(event) {
         return Err("event name must be an ASCII identifier".into());
     }
 
@@ -73,7 +72,7 @@ pub fn method<'a>(source: &'a str, event: &str) -> Result<Option<Method<'a>>, St
                 return Err(error(&format!("expected {end} before the next {first}")));
             }
             let mut rest = rest.trim_ascii_start();
-            let name = take_identifier(&mut rest)
+            let name = take_method_name(&mut rest)
                 .ok_or_else(|| error("expected a method declaration followed by an identifier"))?;
             let selected = name.eq_ignore_ascii_case(event);
             if !(rest.is_empty() || rest.starts_with("&&") || !selected && rest.starts_with('(')) {
@@ -121,18 +120,18 @@ pub fn method<'a>(source: &'a str, event: &str) -> Result<Option<Method<'a>>, St
     Ok(instructions)
 }
 
-fn take_identifier<'a>(rest: &mut &'a str) -> Option<&'a str> {
+fn take_method_name<'a>(rest: &mut &'a str) -> Option<&'a str> {
     let first = *rest.as_bytes().first()?;
     if !(first.is_ascii_alphabetic() || first == b'_') {
         return None;
     }
     let end = rest
         .bytes()
-        .position(|byte| !(byte.is_ascii_alphanumeric() || byte == b'_'))
+        .position(|byte| !(byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.')))
         .unwrap_or(rest.len());
     let (name, suffix) = rest.split_at(end);
     *rest = suffix.trim_ascii_start();
-    Some(name)
+    method_identifier(name).then_some(name)
 }
 
 #[cfg(test)]

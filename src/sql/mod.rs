@@ -1,11 +1,16 @@
 //! SELECT and scoped SQL mutations over Visual FoxPro tables.
+//!
+//! Trailing clauses and TOP limits follow the published Visual FoxPro 9 SP2
+//! [SELECT clauses], with independently authored test fixtures.
+//!
+//! [SELECT clauses]: https://www.vfphelp.com/help/_5wn12pep5.htm
 
 mod execution;
 mod parser;
 
 pub use crate::prg::sql_mutation::Mutation;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
@@ -13,6 +18,8 @@ use std::sync::Arc;
 use crate::data_session::{DataSession, EngineBehavior};
 
 use crate::dbf;
+use crate::prg::stdlib::arrays::{ArrayValue, VfpArray};
+use crate::text::decode_windows_1252;
 
 const MAX_CELLS: usize = 2_000_000;
 const MAX_TEXT_BYTES: usize = 32 * 1024 * 1024;
@@ -42,6 +49,154 @@ pub enum Value {
 pub struct Relation {
     pub columns: Vec<Column>,
     pub rows: Vec<Vec<Value>>,
+}
+
+impl Relation {
+    /// Encode a result as a free DBF. Field names are shortened to fit its descriptors.
+    pub fn to_dbf(&self) -> Result<Vec<u8>, SqlError> {
+        let mut used = HashSet::new();
+        let names = self
+            .columns
+            .iter()
+            .map(|column| {
+                let base = column
+                    .name
+                    .chars()
+                    .map(|ch| {
+                        if ch.is_ascii_alphanumeric() || ch == '_' {
+                            ch
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect::<String>();
+                let root = if base.is_empty() || base.starts_with(|ch: char| ch.is_ascii_digit()) {
+                    format!("_{base}")
+                } else {
+                    base
+                };
+                let mut name = root[..root.len().min(10)].to_ascii_uppercase();
+                let mut suffix = 1;
+                while !used.insert(name.clone()) {
+                    let suffix_text = format!("_{suffix}");
+                    let width = root.len().min(10 - suffix_text.len());
+                    name = format!("{}{suffix_text}", root[..width].to_ascii_uppercase());
+                    suffix += 1;
+                }
+                name
+            })
+            .collect::<Vec<_>>();
+        self.dbf_bytes(&names).map_err(SqlError)
+    }
+
+    /// Install an independently materialized result in the session's work areas.
+    pub fn bind_cursor(&self, data: &DataSession, alias: &str) -> Result<(), SqlError> {
+        let names = (1..=self.columns.len())
+            .map(|index| format!("COL{index}"))
+            .collect::<Vec<_>>();
+        let bytes = self.dbf_bytes(&names).map_err(SqlError)?;
+        let mut table = dbf::Table::parse(&bytes).map_err(|error| SqlError(error.to_string()))?;
+        for (field, column) in table.fields.iter_mut().zip(&self.columns) {
+            field.name.clone_from(&column.name);
+        }
+        data.bind(alias, table).map_err(SqlError)
+    }
+
+    fn dbf_bytes(&self, names: &[String]) -> Result<Vec<u8>, String> {
+        let fields = self
+            .columns
+            .iter()
+            .zip(names)
+            .map(|(column, name)| {
+                let kind = if column.kind == b'V' {
+                    b'C'
+                } else {
+                    column.kind
+                };
+                let width = u8::try_from(column.width).map_err(|_| {
+                    format!(
+                        "SQL result field {} exceeds the DBF width limit",
+                        column.name
+                    )
+                })?;
+                Ok((name.as_str(), kind, width, column.scale))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let mut nullable = self
+            .columns
+            .iter()
+            .map(|column| column.nullable)
+            .collect::<Vec<_>>();
+        for row in &self.rows {
+            if row.len() != fields.len() {
+                return Err("SQL result row width differs from its columns".into());
+            }
+            for (nullable, value) in nullable.iter_mut().zip(row) {
+                *nullable |= matches!(value, Value::Null);
+            }
+        }
+        let (bytes, _) = dbf::create_with_nullable(&fields, &nullable)?;
+        let mut editor = dbf::Editor::new(bytes)?;
+        for values in &self.rows {
+            let row = editor.append_blank()?;
+            for (&(name, kind, _, scale), value) in fields.iter().zip(values) {
+                match (kind, value) {
+                    (_, Value::Null) => editor.set_null(row, name)?,
+                    (b'C', Value::Text(bytes)) => editor.set(row, name, bytes, false)?,
+                    (b'L', Value::Logical(flag)) => {
+                        editor.set(row, name, if *flag { b"T" } else { b"F" }, false)?
+                    }
+                    (b'D', Value::Date(date)) => editor.set(row, name, date, false)?,
+                    (b'Y', Value::Currency(units)) => {
+                        editor.set(row, name, &units.to_le_bytes(), false)?
+                    }
+                    (b'I', Value::Number(units)) => {
+                        let integer = i32::try_from(units / 10_000)
+                            .map_err(|_| "SQL result Integer overflow")?;
+                        editor.set(row, name, &integer.to_le_bytes(), false)?;
+                    }
+                    (b'N' | b'F', Value::Number(units)) => {
+                        editor.set(row, name, format_number(*units, scale).as_bytes(), true)?
+                    }
+                    _ => {
+                        return Err(format!(
+                            "SQL result value is incompatible with field {name}"
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(editor.finish())
+    }
+
+    /// Capture nonempty results in a VFP array. Empty results leave the target alone.
+    pub fn to_array(&self) -> Result<Option<VfpArray>, SqlError> {
+        if self.rows.is_empty() {
+            return Ok(None);
+        }
+        let columns = self.columns.len();
+        if columns == 0 || self.rows.iter().any(|row| row.len() != columns) {
+            return Err(SqlError(
+                "SQL result row width differs from its columns".into(),
+            ));
+        }
+        let mut array = VfpArray::new(self.rows.len(), if columns == 1 { 0 } else { columns })
+            .map_err(|error| SqlError(error.to_string()))?;
+        for (index, value) in self.rows.iter().flatten().enumerate() {
+            let value = match value {
+                Value::Null => ArrayValue::Null,
+                Value::Text(bytes) => ArrayValue::Character(decode_windows_1252(bytes).into()),
+                Value::Number(units) => ArrayValue::Number(*units as f64 / 10_000.0),
+                Value::Currency(units) => ArrayValue::Currency(*units),
+                Value::Logical(flag) => ArrayValue::Logical(*flag),
+                Value::Date(date) => ArrayValue::Date(*date),
+            };
+            array
+                .set_1d(index + 1, value)
+                .map_err(|error| SqlError(error.to_string()))?;
+        }
+        Ok(Some(array))
+    }
 }
 
 #[derive(Debug)]
@@ -184,6 +339,55 @@ impl QueryTables {
     }
 }
 
+/// The named destination of a SELECT result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Destination {
+    Cursor(String),
+    Table {
+        file: String,
+        database: Option<String>,
+        name: Option<String>,
+    },
+    Array(String),
+}
+
+/// The display or file destination requested by a SELECT.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QueryOutput {
+    Screen,
+    File { file: String, additive: bool },
+    Printer { prompt: bool },
+}
+
+/// Trailing SELECT clauses for hosts that present or store the result.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QueryOptions {
+    pub destination: Option<Destination>,
+    pub output: Option<QueryOutput>,
+    pub preference: Option<String>,
+    pub no_console: bool,
+    pub plain: bool,
+    pub no_wait: bool,
+    pub no_filter: bool,
+    pub read_write: bool,
+}
+
+/// The result and routing information of a query run by a standalone host.
+pub struct QueryResult {
+    pub relation: Relation,
+    pub options: QueryOptions,
+    /// The name and contents of a populated INTO ARRAY destination.
+    pub array: Option<(String, VfpArray)>,
+}
+
+impl std::ops::Deref for QueryResult {
+    type Target = Relation;
+
+    fn deref(&self) -> &Relation {
+        &self.relation
+    }
+}
+
 pub struct Select(parser::Query);
 
 impl Select {
@@ -193,7 +397,15 @@ impl Select {
 
     /// The optional destination of a SELECT embedded in a PRG.
     pub fn cursor_alias(&self) -> Option<&str> {
-        self.0.cursor.as_deref()
+        match &self.options().destination {
+            Some(Destination::Cursor(alias)) => Some(alias),
+            _ => None,
+        }
+    }
+
+    /// Host-facing options parsed from the final clauses.
+    pub fn options(&self) -> &QueryOptions {
+        &self.0.options
     }
 
     /// Collect the base table names needed to execute this SELECT.
@@ -207,7 +419,8 @@ impl Select {
         tables
     }
 
-    pub(crate) fn table_sources(&self) -> Vec<(Option<&str>, &str)> {
+    /// Collect database qualifiers and base table names in source order.
+    pub fn table_sources(&self) -> Vec<(Option<&str>, &str)> {
         fn collect<'a>(source: &'a parser::Source, tables: &mut Vec<(Option<&'a str>, &'a str)>) {
             match source {
                 parser::Source::Table { name, database, .. } => {
@@ -223,7 +436,10 @@ impl Select {
             }
         }
         let mut tables = Vec::new();
-        collect(&self.0.from, &mut tables);
+        collect(&self.0.first.from, &mut tables);
+        for (_, operand) in &self.0.unions {
+            collect(&operand.from, &mut tables);
+        }
         tables
     }
 
@@ -240,6 +456,27 @@ impl Select {
     ) -> Result<Relation, SqlError> {
         let (deleted, behavior) = data.sql_settings();
         self.execute_with_settings(catalog, deleted, behavior)
+    }
+
+    /// Execute a query and prepare its output for a host.
+    pub fn execute_for_host(
+        &self,
+        catalog: &Catalog,
+        data: &DataSession,
+    ) -> Result<QueryResult, SqlError> {
+        let relation = self.execute_in_session(catalog, data)?;
+        let options = self.options().clone();
+        let array = match &options.destination {
+            Some(Destination::Array(name)) => {
+                relation.to_array()?.map(|array| (name.clone(), array))
+            }
+            _ => None,
+        };
+        Ok(QueryResult {
+            relation,
+            options,
+            array,
+        })
     }
 
     fn execute_with_settings(
@@ -286,4 +523,21 @@ fn decimal(raw: &[u8]) -> Result<i128, &'static str> {
                 .checked_add(if negative { -digit } else { digit })
         });
     value.ok_or("decimal field overflow")
+}
+
+fn format_number(units: i128, scale: u8) -> String {
+    let magnitude = units.unsigned_abs();
+    let sign = if units < 0 { "-" } else { "" };
+    let whole = magnitude / 10_000;
+    if scale == 0 {
+        return format!("{sign}{whole}");
+    }
+    let fraction = format!("{:04}", magnitude % 10_000);
+    let digits = usize::from(scale);
+    let padding = digits.saturating_sub(4);
+    format!(
+        "{sign}{whole}.{}{:0>padding$}",
+        &fraction[..digits.min(4)],
+        ""
+    )
 }

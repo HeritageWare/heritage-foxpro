@@ -10,10 +10,272 @@ use crate::dbf::Table;
 use crate::formats::vfp::dbc;
 
 use super::data_commands::field_value;
-use super::syntax::{Expr, SessionFunction, Transaction, Value};
+use super::syntax::{Expr, NameSelection, SessionCommand, SessionFunction, Transaction, Value};
 use super::{Error, Runtime, WorkArea, truth};
 
 impl Runtime<'_, '_, '_> {
+    pub(super) fn private_variables(&mut self, selection: &NameSelection) {
+        let names = if let NameSelection::Names(names) = selection {
+            names.clone()
+        } else {
+            self.callers
+                .iter()
+                .flat_map(|frame| frame.iter())
+                .filter(|(_, variable)| !variable.local)
+                .map(|(name, _)| name)
+                .chain(self.inherited.keys())
+                .filter(|name| selection.matches(name))
+                .cloned()
+                .collect()
+        };
+        for name in names {
+            self.variables
+                .entry(name)
+                .or_insert_with(|| super::Variable {
+                    reservation: Some(std::cell::Cell::new(true)),
+                    ..super::Variable::new(false, Value::Logical(false))
+                });
+        }
+    }
+
+    pub(super) fn public_variables(&mut self, names: &[String], line: usize) -> Result<(), Error> {
+        for name in names {
+            if self
+                .variables
+                .get(name)
+                .is_some_and(super::Variable::is_defined)
+                || self.callers.iter().any(|frame| {
+                    frame
+                        .get(name)
+                        .is_some_and(|variable| !variable.local && variable.is_defined())
+                })
+            {
+                return Err(Error::new(
+                    line,
+                    format!("memory variable {name} already exists"),
+                ));
+            }
+        }
+        for name in names {
+            self.inherited
+                .entry(name.clone())
+                .or_insert_with(|| super::Variable::new(false, Value::Logical(false)));
+        }
+        Ok(())
+    }
+
+    pub(super) fn release_variables(&mut self, selection: &NameSelection) {
+        let release = |variable: &super::Variable| {
+            if let Some(reservation) = &variable.reservation {
+                reservation.set(true);
+                *variable.value.borrow_mut() = Value::Logical(false);
+                false
+            } else {
+                true
+            }
+        };
+        if let NameSelection::Names(names) = selection {
+            for name in names {
+                let frame = if self.variables.contains_key(name) {
+                    &mut self.variables
+                } else {
+                    self.callers
+                        .iter_mut()
+                        .rev()
+                        .find(|frame| frame.get(name).is_some_and(|variable| !variable.local))
+                        .unwrap_or(&mut self.inherited)
+                };
+                if frame.get(name).is_some_and(release) {
+                    frame.remove(name);
+                }
+            }
+        } else {
+            self.variables
+                .retain(|name, variable| !selection.matches(name) || !release(variable));
+            if self.program.name.is_empty() && self.callers.is_empty() {
+                self.inherited.retain(|name, _| !selection.matches(name));
+            }
+        }
+    }
+
+    pub(super) fn run_session_command(
+        &mut self,
+        command: &SessionCommand,
+        line: usize,
+    ) -> Result<(), Error> {
+        const MAX_STACK: usize = 32;
+        match command {
+            SessionCommand::Clear(target) => match target.as_str() {
+                "ALL" => {
+                    self.close_tables(true, false, line)?;
+                    self.clear_memory();
+                    self.standard.key_labels.clear();
+                    self.standard.key_stack.clear();
+                    self.standard.menu_stack.clear();
+                    self.handlers.on_error = None;
+                    self.handlers.last_message = None;
+                    self.standard.last_error = None;
+                }
+                "MEMORY" => self.clear_memory(),
+                _ => {}
+            },
+            SessionCommand::Close(target, all) => match target.as_str() {
+                "ALL" => {
+                    self.close_tables(true, true, line)?;
+                    self.standard.class_libraries.clear();
+                    self.standard.procedures.clear();
+                    if let Some(files) = &mut self.files {
+                        self.file_handles.retain(|handle| !files.close(*handle));
+                    }
+                }
+                "DATABASES" if *all => self.close_tables(true, true, line)?,
+                "DATABASES" => self.close_databases(line)?,
+                "TABLES" => self.close_tables(*all, false, line)?,
+                "INDEXES" => {
+                    self.require_not_scanning(line)?;
+                    let number = self.data.lock().active;
+                    self.flush_row(number, line)?;
+                    if let Some(area) = self.data.lock().areas.get_mut(&number) {
+                        if area.buffered.is_some() {
+                            return Err(Error::new(line, "work area has pending buffered edits"));
+                        }
+                        let structural = area
+                            .disk
+                            .as_ref()
+                            .filter(|_| area.table.table_flags & 1 != 0)
+                            .map(|disk| disk.path.with_extension("cdx"));
+                        area.indexes = Arc::from(
+                            area.indexes
+                                .iter()
+                                .filter(|index| {
+                                    index.compound
+                                        && structural.as_ref().is_some_and(|path| {
+                                            index
+                                                .path
+                                                .to_string_lossy()
+                                                .eq_ignore_ascii_case(&path.to_string_lossy())
+                                        })
+                                })
+                                .cloned()
+                                .collect::<Vec<_>>(),
+                        );
+                        area.order = None;
+                    }
+                }
+                "PROCEDURE" => self.standard.procedures.clear(),
+                _ => {}
+            },
+            SessionCommand::Release(target, name) => match target.as_str() {
+                "CLASSLIB" => self.standard.class_libraries.retain(|(path, resolved)| {
+                    !library_matches(name, path) && !library_matches(name, resolved)
+                }),
+                "PROCEDURE" => self.standard.procedures.retain(|(path, frame)| {
+                    !library_matches(name, path) && !library_matches(name, &frame.name)
+                }),
+                "THISFORM" | "THISFORMSET" if self.form_method.is_some() => {
+                    self.form_host(line)?
+                        .host
+                        .native_method(super::FormObject::ROOT, "RELEASE", &[])
+                        .map_err(|error| Error::new(line, error))?;
+                }
+                _ => {}
+            },
+            SessionCommand::Key {
+                push: true,
+                modifier,
+            } => {
+                if self.standard.key_stack.len() == MAX_STACK {
+                    return Err(Error::new(line, "PUSH KEY stack limit exceeded"));
+                }
+                let labels = if *modifier {
+                    std::mem::take(&mut self.standard.key_labels)
+                } else {
+                    self.standard.key_labels.clone()
+                };
+                self.standard.key_stack.push(labels);
+            }
+            SessionCommand::Key {
+                push: false,
+                modifier: true,
+            } => {
+                self.standard.key_stack.clear();
+                self.standard.key_labels.clear();
+            }
+            SessionCommand::Key {
+                push: false,
+                modifier: false,
+            } => {
+                if let Some(labels) = self.standard.key_stack.pop() {
+                    self.standard.key_labels = labels;
+                }
+            }
+            SessionCommand::Menu { push: true, name } => {
+                if self.standard.menu_stack.len() == MAX_STACK {
+                    return Err(Error::new(line, "PUSH MENU stack limit exceeded"));
+                }
+                self.standard.menu_stack.push(name.clone());
+            }
+            SessionCommand::Menu { push: false, name } => {
+                if let Some(index) = self
+                    .standard
+                    .menu_stack
+                    .iter()
+                    .rposition(|menu| menu.eq_ignore_ascii_case(name))
+                {
+                    self.standard.menu_stack.remove(index);
+                }
+            }
+            SessionCommand::OnKey(key, handler) => {
+                if handler.is_empty() {
+                    self.standard.key_labels.remove(key);
+                } else {
+                    if self.standard.key_labels.len() == 256
+                        && !self.standard.key_labels.contains_key(key)
+                    {
+                        return Err(Error::new(line, "ON KEY LABEL limit exceeded"));
+                    }
+                    self.standard
+                        .key_labels
+                        .insert(key.clone(), handler.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn clear_memory(&mut self) {
+        self.variables.clear();
+        self.inherited.clear();
+        for frame in &mut self.callers {
+            frame.clear();
+        }
+    }
+
+    fn close_tables(&mut self, all: bool, databases: bool, line: usize) -> Result<(), Error> {
+        self.require_not_scanning(line)?;
+        let mut data = self.data.lock();
+        let catalog = data
+            .active_database
+            .as_ref()
+            .and_then(|name| data.databases.get(name))
+            .map(|database| database.path.clone());
+        let affected = |area: &super::WorkArea| all || area.database == catalog;
+        if data
+            .areas
+            .values()
+            .any(|area| affected(area) && area.buffered.is_some())
+        {
+            return Err(Error::new(line, "tables have pending buffered edits"));
+        }
+        data.areas.retain(|_, area| !affected(area));
+        data.active = 1;
+        if databases {
+            data.databases.clear();
+            data.active_database = None;
+        }
+        Ok(())
+    }
+
     pub(super) fn set_multilocks(&mut self, on: bool, line: usize) -> Result<(), Error> {
         let mut data = self.data.lock();
         if !on && data.areas.values().any(|area| area.buffering >= 4) {
@@ -95,18 +357,26 @@ impl Runtime<'_, '_, '_> {
     pub(super) fn close_databases(&mut self, line: usize) -> Result<(), Error> {
         self.require_not_scanning(line)?;
         let mut data = self.data.lock();
+        let current = data.active_database.clone();
+        let path = current
+            .as_ref()
+            .and_then(|name| data.databases.get(name))
+            .map(|database| database.path.clone());
+        let affected = |area: &super::WorkArea| area.database == path;
         if data
             .areas
             .values()
-            .any(|area| area.database.is_some() && area.buffered.is_some())
+            .any(|area| affected(area) && area.buffered.is_some())
         {
             return Err(Error::new(
                 line,
                 "database tables have pending buffered edits",
             ));
         }
-        data.areas.retain(|_, area| area.database.is_none());
-        data.databases.clear();
+        data.areas.retain(|_, area| !affected(area));
+        if let Some(name) = current {
+            data.databases.remove(&name);
+        }
         data.active_database = None;
         Ok(())
     }
@@ -259,7 +529,11 @@ impl Runtime<'_, '_, '_> {
                 if mode >= 4.0 && !multilocks {
                     return Ok(Value::Logical(false));
                 }
-                if mode > 1.0 && area.disk.as_ref().is_none_or(|disk| !disk.writable)
+                if mode > 1.0
+                    && area
+                        .disk
+                        .as_ref()
+                        .is_none_or(|disk| !disk.writable || disk.path.as_os_str().is_empty())
                     || area.buffered.is_some() && f64::from(area.buffering) != mode
                 {
                     return Ok(Value::Logical(false));
@@ -471,4 +745,19 @@ impl Runtime<'_, '_, '_> {
         }
         Ok(())
     }
+}
+
+fn library_matches(requested: &str, path: &str) -> bool {
+    let requested = requested.replace('\\', "/");
+    let path = path.replace('\\', "/");
+    path.eq_ignore_ascii_case(&requested)
+        || requested.rsplit('/').next().is_some_and(|name| {
+            path.rsplit('/').next().is_some_and(|candidate| {
+                candidate.eq_ignore_ascii_case(name)
+                    || !name.contains('.')
+                        && candidate
+                            .rsplit_once('.')
+                            .is_some_and(|(stem, _)| stem.eq_ignore_ascii_case(name))
+            })
+        })
 }

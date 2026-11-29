@@ -190,3 +190,232 @@ fn standard_commands_and_array_instructions_round_trip_through_native_ir() {
         .unwrap();
     assert_eq!(actual, output(source).into_bytes());
 }
+
+#[test]
+fn live_headless_metrics_windows_and_dialogs_use_the_session_profile() {
+    assert_eq!(
+        output(
+            r#"
+            ? FONTMETRIC(1), FONTMETRIC(2), FONTMETRIC(3), FONTMETRIC(4)
+            ? FONTMETRIC(5), FONTMETRIC(6), FONTMETRIC(7)
+            ? FONTMETRIC(1, "Arial", 16), FONTMETRIC(6, "Arial", 16)
+            ? FONTMETRIC(8, "Arial", 8, "BI"), FONTMETRIC(9, "Arial", 8, "BI")
+            ? SYSMETRIC(1), SYSMETRIC(2), SYSMETRIC(17), SYSMETRIC(23), SYSMETRIC(34)
+            ? WCOLS(), WROWS("_SCREEN"), WTITLE(), WEXIST("SCREEN"), WEXIST("absent")
+            ? WVISIBLE(""), WVISIBLE("absent"), WOUTPUT(), WONTOP("screen"), EMPTY(WCHILD())
+            ? WFONT(1), WFONT(2), WFONT(3), VARTYPE(_SCREEN), VARTYPE(_VFP)
+            ? _SCREEN.Width, _SCREEN.Height, _TALLY, _PAGENO, _MLINE
+            _SCREEN.Caption = "Updated"
+            _SCREEN.Visible = .F.
+            ? WTITLE("screen"), WVISIBLE("_SCREEN")
+            ? MESSAGEBOX("notice"), MESSAGEBOX("yes?", 4), MESSAGEBOX("no?", 4 + 256)
+            ? MESSAGEBOX("cancel?", 3 + 512, "title", 100)
+        "#
+        ),
+        "\r\n13 11 2 2\r\n0 6 12\r\n26 12\r\n700 1\r\n1280 800 778 0 22\r\n120 40 Heritage FoxPro .T. .F.\r\n.T. .F. _SCREEN .T. .T.\r\nArial 8 N O O\r\n1280 800 0 1 0\r\nUpdated .F.\r\n1 6 7\r\n2"
+    );
+}
+
+#[test]
+fn live_mline_updates_the_session_offset() {
+    assert_eq!(
+        output(
+            r#"
+            SET MEMOWIDTH TO 8
+            memo = "abcd efgh" + CHR(13) + CHR(10) + "last"
+            ? MLINE(memo, 1), _MLINE
+            ? MLINE(memo, 1, _MLINE), _MLINE
+            ? MLINE(memo, 1, _MLINE), _MLINE
+        "#
+        ),
+        "\r\nabcd 5\r\nefgh 11\r\nlast 15"
+    );
+}
+
+#[test]
+fn live_home_and_sys_have_headless_defaults() {
+    let sep = std::path::MAIN_SEPARATOR;
+    assert_eq!(
+        output(
+            r#"
+            ? HOME(), HOME(0), HOME(1), HOME(2), HOME(4), HOME(7)
+            ? SYS(2004) == HOME(1), LEN(SYS(2023)) > 0, SYS(5), SYS(2003)
+            firstId = SYS(2015)
+            ? LEN(firstId), LEFT(firstId, 1), firstId <> SYS(2015)
+            ? EMPTY(GETENV("HERITAGEWARE_UNIT_TEST_MISSING_VARIABLE")), " # " $ SYS(0)
+        "#
+        ),
+        format!(
+            "\r\n.{sep} .{sep} .{sep} .{sep}samples{sep} .{sep}graphics{sep} .{sep}appdata{sep}\r\n.T. .T. . .\r\n10 _ .T.\r\n.T. .T."
+        )
+    );
+}
+
+#[test]
+fn live_private_reservations_and_public_variables_survive_nested_calls() {
+    assert_eq!(
+        output(
+            r#"
+            PUBLIC shared
+            PUBLIC ARRAY bits(2)
+            ? shared, bits(1)
+            shared = 3
+            keep = 10
+            hidden = 20
+            DO nested
+            ? shared, bits(2), keep, hidden, TYPE("nestedOnly")
+            RELEASE shared, m.bits
+            ? TYPE("shared"), TYPE("bits")
+            RETURN
+            PROCEDURE nested
+                PRIVATE ALL LIKE hid*
+                PRIVATE m.nestedOnly
+                ? TYPE("hidden"), TYPE("nestedOnly"), keep
+                hidden = 40
+                nestedOnly = 80
+                shared = shared + 1
+                bits(2) = 5
+                DO deeper
+                RELEASE ALL EXCEPT nested*
+                ? TYPE("hidden"), nestedOnly, keep
+            ENDPROC
+            PROCEDURE deeper
+                PRIVATE ALL EXCEPT keep
+                ? TYPE("shared"), TYPE("hidden"), keep
+                hidden = 99
+            ENDPROC
+        "#
+        ),
+        "\r\n.F. .F.\r\nU U 10\r\nU U 10\r\nU 80 10\r\n4 5 10 20 U\r\nU U"
+    );
+}
+
+#[test]
+fn live_session_commands_keep_and_restore_key_and_set_state() {
+    let mut session = CommandSession::default();
+    let mut bytes = Vec::new();
+    session
+        .execute(
+            r#"
+        ON KEY LABEL F1 ? "first"
+        PUSH KEY CLEAR
+        ? EMPTY(ON("KEY", "F1"))
+        ON KEY LABEL F1 ? "second"
+        PUSH KEY
+        ON KEY LABEL F1
+        ? EMPTY(ON("KEY", "F1"))
+        POP KEY
+        ? ON("KEY", "f1")
+        POP KEY
+        ? ON("KEY", "F1")
+        POP KEY ALL
+        PUSH MENU _MSYSMENU
+        POP MENU _MSYSMENU
+        SET STATUS BAR OFF
+        SET SYSMENU TO DEFAULT
+        SET RESOURCE OFF
+        SET NOTIFY OFF
+        SET ASSERTS ON
+        SET EXCLUSIVE OFF
+        SET SAFETY OFF
+        SET TALK OFF
+        SET BELL OFF
+        SET ESCAPE OFF
+        SET CONFIRM ON
+        SET CENTURY ON
+        SET EXACT ON
+        dir = "relative folder"
+        macroPath = '"first path"'
+        SET DEFAULT TO (dir)
+        SET DEFAULT TO &macroPath
+        SET DEFAULT TO (dir)
+        SET PATH TO &macroPath
+        SET PATH TO ("second" + " path") ADDITIVE
+    "#,
+            &mut bytes,
+        )
+        .unwrap();
+    session
+        .execute(
+            r#"
+        ? EMPTY(ON("KEY", "F1")), SET("STATUS BAR"), SET("SYSMENU"), SET("RESOURCE"), SET("NOTIFY")
+        ? SET("ASSERTS"), SET("EXCLUSIVE"), SET("SAFETY"), SET("TALK"), SET("BELL"), SET("ESCAPE")
+        ? SET("CONFIRM"), SET("CENTURY"), SET("EXACT"), SET("DEFAULT"), SET("PATH")
+        SET PATH TO
+        SET DEFAULT TO
+        ? EMPTY(SET("PATH")), EMPTY(SET("DEFAULT"))
+        PUBLIC kept
+        CLEAR WINDOWS
+        CLEAR SCREEN
+        CLEAR TYPEAHEAD
+        CLEAR DLLS
+        CLEAR
+        ? TYPE("kept")
+        CLEAR MEMORY
+        ? TYPE("kept")
+    "#,
+            &mut bytes,
+        )
+        .unwrap();
+    assert_eq!(bytes,
+        b"\r\n.T.\r\n.T.\r\n? \"second\"\r\n? \"first\"\r\n.T. OFF TO DEFAULT OFF OFF\r\nON OFF OFF OFF OFF OFF\r\nON ON ON relative folder first path;second path\r\n.T. .T.\r\nL\r\nU"
+    );
+}
+
+#[test]
+fn live_xml_round_trips_a_cursor_and_appends_to_an_existing_work_area() {
+    assert_eq!(
+        output(
+            r#"
+            SET NULL ON
+            CREATE CURSOR stock (id I NOT NULL, title C(8), price Y, notes M, whenMade D, ratio B)
+            INSERT INTO stock VALUES (1, "<gift>", 2.25, "a & b", {^2026-01-03}, 0.125)
+            INSERT INTO stock VALUES (2, .NULL., 8, "refill", {^2026-11-22}, 1.5)
+            nbytes = CURSORTOXML("stock", "m.xmlText", 1, 1 + 8, 0, "1")
+            ? nbytes = LEN(xmlText), "<![CDATA[a & b]]>" $ xmlText
+            ? XMLTOCURSOR(xmlText, "restored"), ALIAS(), RECCOUNT(), FCOUNT()
+            ? restored.id, ALLTRIM(restored.title), restored.price, restored.notes, DTOS(restored.whenMade), restored.ratio
+            SKIP
+            ? restored.id, ISNULL(restored.title), _TALLY
+            ? XMLTOCURSOR(xmlText, "restored", 8192), RECCOUNT()
+            CLOSE DATA ALL
+            ? USED()
+            CLOSE TABL ALL
+            ? USED()
+            CREATE CURSOR other (id I)
+            CLOSE ALL
+            ? USED()
+        "#
+        ),
+        "\r\n.T. .T.\r\n2 RESTORED 2 6\r\n1 <gift> 2.25 a & b 20260103 0.125\r\n2 .T. 2\r\n2 4\r\n.F.\r\n.F.\r\n.F."
+    );
+}
+
+#[test]
+fn live_native_oop_uses_collection_identity_and_dynamic_member_metadata() {
+    assert_eq!(
+        output(
+            r#"
+            items = CREATEOBJECT("Collection")
+            recordObject = CREATEOBJECT("Empty")
+            ? ADDPROPERTY(recordObject, "label", "first"), ADDPROPERTY(recordObject, "active")
+            ? PEMSTATUS(recordObject, "label", 3), PEMSTATUS(recordObject, "label", 4)
+            recordObject.label = "changed"
+            ? PEMSTATUS(recordObject, "label", 0), PEMSTATUS(recordObject, "missing", 5)
+            items.Add(recordObject, "z")
+            items.Add("second", "a")
+            ? items.Count, items.Item("z").label, items.GetKey(1), items.GetKey("a")
+            ? PEMSTATUS(items, "Add", 3), PEMSTATUS(items, "Count", 1)
+            items.KeySort = 2
+            FOR EACH entry IN items
+                ? VARTYPE(entry)
+            ENDFOR
+            items.Remove("z")
+            ? items.Count, REMOVEPROPERTY(recordObject, "label"), PEMSTATUS(recordObject, "label", 5)
+            err = CREATEOBJECT("Exception")
+            ? err.ErrorNo, EMPTY(err.Message), ISNULL(err.UserValue), PEMSTATUS(err, "Message", 5)
+        "#
+        ),
+        "\r\n.T. .T.\r\nProperty .T.\r\n.T. .F.\r\n2 changed z 2\r\nMethod .T.\r\nC\r\nO\r\n1 .T. .F.\r\n0 .T. .T. .T."
+    );
+}

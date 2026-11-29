@@ -5,6 +5,10 @@ use std::sync::Arc;
 
 use crate::forms::{self, Object};
 
+use super::stdlib::oop_events::{
+    DynamicObject, GetKeyResult, IndexOrKey, KeySort, MemberKind, OopError, PemStatus,
+    PropertyValue, VfpCollection, VfpException, VfpValue,
+};
 use super::syntax::{self, Child, Class, Expr, Property, Value};
 use super::{Error, MAX_CALL_DEPTH, ProgramFrame, Runtime, Variable};
 
@@ -59,6 +63,8 @@ struct Resolved {
 struct Instance {
     class: Option<Arc<Resolved>>,
     properties: HashMap<String, Value>,
+    dynamic: HashMap<String, Value>,
+    collection: Option<VfpCollection<Value>>,
 }
 
 pub(super) struct MethodContext {
@@ -89,6 +95,8 @@ pub(super) struct Objects {
     libraries: HashMap<(Arc<str>, String), Arc<str>>,
     instances: HashMap<ObjectId, Instance>,
     next_id: usize,
+    screen: Option<ObjectId>,
+    application: Option<ObjectId>,
 }
 
 impl Objects {
@@ -143,7 +151,15 @@ impl Objects {
     }
 
     pub(super) fn get(&self, id: ObjectId, name: &str, line: usize) -> Result<Value, Error> {
-        self.instance(id, line)?
+        let instance = self.instance(id, line)?;
+        if let Some(collection) = &instance.collection {
+            match name {
+                "COUNT" => return Ok(Value::Number(collection.count() as f64)),
+                "KEYSORT" => return Ok(Value::Number(f64::from(collection.key_sort as u8))),
+                _ => {}
+            }
+        }
+        instance
             .properties
             .get(name)
             .cloned()
@@ -157,11 +173,25 @@ impl Objects {
         value: Value,
         line: usize,
     ) -> Result<(), Error> {
-        let properties = &mut self
-            .instances
-            .get_mut(&id)
-            .ok_or_else(|| Error::new(line, "object is no longer available"))?
-            .properties;
+        let instance = self.instance_mut(id, line)?;
+        if let Some(collection) = &mut instance.collection {
+            match name {
+                "COUNT" => return Err(oop_error(line, OopError::ReadOnlyProperty)),
+                "KEYSORT" => {
+                    let Value::Number(value) = value else {
+                        return Err(oop_error(line, OopError::InvalidArgument));
+                    };
+                    if !(0.0..=3.0).contains(&value) || value.fract() != 0.0 {
+                        return Err(oop_error(line, OopError::InvalidArgument));
+                    }
+                    collection.key_sort =
+                        KeySort::try_from(value as u8).map_err(|error| oop_error(line, error))?;
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        let properties = &mut instance.properties;
         if properties.len() >= MAX_MEMBERS && !properties.contains_key(name) {
             return Err(Error::new(line, "object member limit exceeded"));
         }
@@ -175,12 +205,60 @@ impl Objects {
             .ok_or_else(|| Error::new(line, "object is no longer available"))
     }
 
+    fn instance_mut(&mut self, id: ObjectId, line: usize) -> Result<&mut Instance, Error> {
+        self.instances
+            .get_mut(&id)
+            .ok_or_else(|| Error::new(line, "object is no longer available"))
+    }
+
+    pub(super) fn collection_items(&self, id: ObjectId, line: usize) -> Result<Vec<Value>, Error> {
+        self.instance(id, line)?
+            .collection
+            .as_ref()
+            .map(|collection| collection.iter().cloned().collect())
+            .ok_or_else(|| Error::new(line, "FOR EACH requires an array or Collection"))
+    }
+
+    fn system_object(&mut self, screen: bool, line: usize) -> Result<ObjectId, Error> {
+        if let Some(id) = if screen {
+            self.screen
+        } else {
+            self.application
+        } {
+            return Ok(id);
+        }
+        let id = self.empty_object(line)?;
+        let instance = self.instance_mut(id, line)?;
+        if screen {
+            instance.properties.extend([
+                ("NAME".into(), Value::Character("_SCREEN".into())),
+                ("CAPTION".into(), Value::Character("Heritage FoxPro".into())),
+                ("WIDTH".into(), Value::Number(1280.0)),
+                ("HEIGHT".into(), Value::Number(800.0)),
+                ("BACKCOLOR".into(), Value::Number(16_777_215.0)),
+                ("VISIBLE".into(), Value::Logical(true)),
+                ("FONTNAME".into(), Value::Character("Arial".into())),
+                ("FONTSIZE".into(), Value::Number(8.0)),
+            ]);
+            self.screen = Some(id);
+        } else {
+            instance.properties.extend([
+                ("NAME".into(), Value::Character("Visual FoxPro".into())),
+                ("VERSION".into(), Value::Character("09.00".into())),
+                ("ACTIVEFORM".into(), Value::Null),
+                ("LANGUAGEOPTIONS".into(), Value::Number(0.0)),
+                ("VISIBLE".into(), Value::Logical(true)),
+            ]);
+            self.application = Some(id);
+        }
+        Ok(id)
+    }
+
     pub(super) fn members(
         &self,
         id: ObjectId,
         line: usize,
     ) -> Result<Vec<(String, super::stdlib::arrays::MemberKind)>, Error> {
-        use super::stdlib::arrays::MemberKind;
         let instance = self.instance(id, line)?;
         let mut members = std::collections::BTreeMap::new();
         for (name, value) in &instance.properties {
@@ -190,6 +268,16 @@ impl Objects {
                 MemberKind::Property
             };
             members.insert(name.clone(), kind);
+        }
+        if instance.collection.is_some() {
+            members.extend([
+                ("COUNT".into(), MemberKind::Property),
+                ("KEYSORT".into(), MemberKind::Property),
+                ("ADD".into(), MemberKind::Method),
+                ("ITEM".into(), MemberKind::Method),
+                ("REMOVE".into(), MemberKind::Method),
+                ("GETKEY".into(), MemberKind::Method),
+            ]);
         }
         let mut class = instance.class.as_ref();
         while let Some(definition) = class {
@@ -215,6 +303,8 @@ impl Objects {
             Instance {
                 class: None,
                 properties: HashMap::new(),
+                dynamic: HashMap::new(),
+                collection: None,
             },
         );
         Ok(id)
@@ -233,6 +323,196 @@ impl Objects {
 }
 
 impl Runtime<'_, '_, '_> {
+    pub(super) fn system_variable(
+        &mut self,
+        name: &str,
+        line: usize,
+    ) -> Result<Option<Value>, Error> {
+        if let Some(value) = self.standard.system_variables.get(name) {
+            return Ok(Some(value.clone()));
+        }
+        Ok(Some(match name {
+            "_TALLY" | "_MLINE" => Value::Number(0.0),
+            "_PAGENO" => Value::Number(1.0),
+            "_SCREEN" | "_VFP" => {
+                Value::Object(self.objects.system_object(name == "_SCREEN", line)?)
+            }
+            _ => return Ok(None),
+        }))
+    }
+
+    pub(super) fn object_function(
+        &mut self,
+        name: &str,
+        arguments: &[Value],
+        line: usize,
+    ) -> Result<Value, Error> {
+        let fail = |error| oop_error(line, error);
+        let [object, Value::Character(property), options @ ..] = arguments else {
+            return Err(fail(OopError::InvalidArgument));
+        };
+        if name == "PEMSTATUS" {
+            let [Value::Number(attribute)] = options else {
+                return Err(fail(OopError::InvalidArgument));
+            };
+            if !(0.0..=6.0).contains(attribute) || attribute.fract() != 0.0 {
+                return Err(fail(OopError::InvalidArgument));
+            }
+            return self.pem_status(object, property, *attribute as u8, line);
+        }
+        let Value::Object(id) = object else {
+            return Err(fail(OopError::InvalidArgument));
+        };
+        let instance = self.objects.instance_mut(*id, line)?;
+        if name == "REMOVEPROPERTY" {
+            let property = property.to_ascii_uppercase();
+            let removed = instance.dynamic.remove(&property).is_some();
+            if removed {
+                instance.properties.remove(&property);
+            }
+            return Ok(Value::Logical(removed));
+        }
+
+        // The standalone object validates the property name and array declaration.
+        let mut probe = DynamicObject::empty();
+        probe.add_property(property, None).map_err(fail)?;
+        let name = property
+            .split(['(', '['])
+            .next()
+            .unwrap_or_default()
+            .trim_ascii()
+            .to_ascii_uppercase();
+        let value = options.first().cloned().unwrap_or(Value::Logical(false));
+        let property = match probe.property(&name).map_err(fail)? {
+            PropertyValue::Scalar(_) => value,
+            PropertyValue::Array(array) => {
+                let (rows, columns) = array.dimensions();
+                let mut array = super::stdlib::arrays::VfpArray::new(rows, columns.unwrap_or(0))
+                    .map_err(|error| super::standard_functions::array_error(line, error))?;
+                let initial = super::standard_functions::array_value(value, line)?;
+                for index in 1..=rows * columns.unwrap_or(1) {
+                    array
+                        .set_1d(index, initial.clone())
+                        .map_err(|error| super::standard_functions::array_error(line, error))?;
+                }
+                Value::Array(Arc::new(array))
+            }
+        };
+        if !instance.properties.contains_key(&name) {
+            if instance.properties.len() >= MAX_MEMBERS {
+                return Err(Error::new(line, "object member limit exceeded"));
+            }
+            instance.dynamic.insert(name.clone(), property.clone());
+        } else if options.is_empty() && !matches!(property, Value::Array(_)) {
+            return Ok(Value::Logical(true));
+        }
+        self.objects.set(*id, &name, property, line)?;
+        Ok(Value::Logical(true))
+    }
+
+    fn pem_status(
+        &mut self,
+        object: &Value,
+        name: &str,
+        attribute: u8,
+        line: usize,
+    ) -> Result<Value, Error> {
+        let fail = |error| oop_error(line, error);
+        let name = name.to_ascii_uppercase();
+        let (kind, user, inherited, read_only, change) = match object {
+            Value::Object(id) => {
+                let instance = self.objects.instance(*id, line)?;
+                let original = instance.dynamic.get(&name);
+                if let Some(original) = original {
+                    let mut metadata = DynamicObject::empty();
+                    metadata
+                        .add_property(&name, oop_value(original))
+                        .map_err(fail)?;
+                    if let Some(value) = instance.properties.get(&name).and_then(oop_value) {
+                        metadata.set_property(&name, value).map_err(fail)?;
+                    }
+                    return metadata
+                        .pem_status(&name, attribute)
+                        .map(pem_value)
+                        .map_err(fail);
+                }
+                let kind = self
+                    .objects
+                    .members(*id, line)?
+                    .into_iter()
+                    .find_map(|(member, kind)| (member == name).then_some(kind));
+                let mut definition = instance.class.as_ref();
+                let mut declared = false;
+                let mut inherited = false;
+                while let Some(class) = definition {
+                    if class
+                        .definition
+                        .class
+                        .properties
+                        .iter()
+                        .any(|property| property.path.first() == Some(&name))
+                        || class.definition.class.methods.contains_key(&name)
+                        || class
+                            .definition
+                            .class
+                            .children
+                            .iter()
+                            .any(|child| child.name == name)
+                    {
+                        declared = true;
+                        break;
+                    }
+                    inherited = true;
+                    definition = class.parent.as_ref();
+                }
+                (
+                    kind,
+                    declared,
+                    declared && inherited,
+                    instance.collection.is_some() && name == "COUNT",
+                    false,
+                )
+            }
+            Value::FormObject(object, identity) => {
+                let object = self.check_receiver(*object, identity, line)?;
+                let host = &mut self.form_host(line)?.host;
+                let kind = if host.child(object, &name).is_some() {
+                    Some(MemberKind::Object)
+                } else if host.property(object, &name).is_ok() {
+                    Some(MemberKind::Property)
+                } else if host
+                    .method(object, &name)
+                    .is_ok_and(|method| method.is_some())
+                {
+                    Some(MemberKind::Method)
+                } else {
+                    None
+                };
+                (kind, false, false, false, false)
+            }
+            Value::Exception(_) => {
+                let kind = VfpException::default()
+                    .property(&name)
+                    .map(|_| MemberKind::Property);
+                (kind, false, false, true, false)
+            }
+            _ => return Err(fail(OopError::InvalidArgument)),
+        };
+        if attribute == 5 {
+            return Ok(Value::Logical(kind.is_some()));
+        }
+        let kind = kind.ok_or_else(|| fail(OopError::PropertyNotFound))?;
+        Ok(pem_value(match attribute {
+            0 => PemStatus::Logical(change),
+            1 => PemStatus::Logical(read_only),
+            2 => PemStatus::Logical(false),
+            3 => PemStatus::Type(kind),
+            4 => PemStatus::Logical(user),
+            6 => PemStatus::Logical(inherited),
+            _ => unreachable!("validated PEMSTATUS attribute"),
+        }))
+    }
+
     pub(super) fn new_object(
         &mut self,
         external: bool,
@@ -443,15 +723,43 @@ impl Runtime<'_, '_, '_> {
             ("BASECLASS".to_owned(), Value::Character(base.into())),
             ("PARENT".to_owned(), parent),
         ]);
+        let mut properties = properties;
+        if base == "EMPTY" && class.is_none() {
+            properties.clear();
+        }
+        if base == "EXCEPTION" {
+            let exception = VfpException::default();
+            for name in [
+                "ERRORNO",
+                "MESSAGE",
+                "PROCEDURE",
+                "LINENO",
+                "LINECONTENTS",
+                "DETAILS",
+                "STACKLEVEL",
+                "USERVALUE",
+            ] {
+                if let Some(value) = exception.property(name) {
+                    properties.insert(name.to_owned(), from_oop_value(value));
+                }
+            }
+        }
+        let collection = (base == "COLLECTION").then(VfpCollection::new);
         let id = ObjectId(self.objects.next_id);
         self.objects.next_id = self
             .objects
             .next_id
             .checked_add(1)
             .ok_or_else(|| Error::new(line, "object identity limit exceeded"))?;
-        self.objects
-            .instances
-            .insert(id, Instance { class, properties });
+        self.objects.instances.insert(
+            id,
+            Instance {
+                class,
+                properties,
+                dynamic: HashMap::new(),
+                collection,
+            },
+        );
         construction.allocated.push(id);
         self.enter(line)?;
         let result = self.build_members(id, &chain, construction, depth, line);
@@ -636,6 +944,12 @@ impl Runtime<'_, '_, '_> {
             }
             class = current.parent.clone();
         }
+        if let Some(collection) = &mut self.objects.instance_mut(receiver, line)?.collection
+            && matches!(name, "ADD" | "ITEM" | "REMOVE" | "GETKEY")
+        {
+            return collection_method(collection, name, &arguments)
+                .map_err(|error| oop_error(line, error));
+        }
         if name == "INIT" {
             return Ok(Value::Logical(true));
         }
@@ -643,10 +957,95 @@ impl Runtime<'_, '_, '_> {
     }
 }
 
+fn collection_selector(value: &Value) -> Result<IndexOrKey<'_>, OopError> {
+    match value {
+        Value::Number(index)
+            if index.fract() == 0.0 && (i32::MIN as f64..=i32::MAX as f64).contains(index) =>
+        {
+            Ok(IndexOrKey::Index(*index as isize))
+        }
+        Value::Character(key) => Ok(IndexOrKey::Key(key)),
+        _ => Err(OopError::InvalidArgument),
+    }
+}
+
+fn collection_method(
+    collection: &mut VfpCollection<Value>,
+    name: &str,
+    arguments: &[Value],
+) -> Result<Value, OopError> {
+    let anchor = |index| {
+        arguments
+            .get(index)
+            .filter(|value| !matches!(value, Value::Null))
+            .map(collection_selector)
+            .transpose()
+    };
+    match (name, arguments) {
+        ("ADD", [item, rest @ ..]) if rest.len() <= 3 && collection.count() < 16_384 => {
+            let key = match rest.first() {
+                None | Some(Value::Null) => None,
+                Some(Value::Character(key)) => Some(key.to_string()),
+                _ => return Err(OopError::InvalidArgument),
+            };
+            collection.add(item.clone(), key, anchor(2)?, anchor(3)?)?;
+            Ok(Value::Logical(true))
+        }
+        ("ITEM", [item]) => collection.item(collection_selector(item)?).cloned(),
+        ("REMOVE", [item]) => {
+            collection.remove(collection_selector(item)?)?;
+            Ok(Value::Logical(true))
+        }
+        ("GETKEY", [item]) => Ok(match collection.get_key(collection_selector(item)?) {
+            GetKeyResult::Key(key) => Value::Character(key.into()),
+            GetKeyResult::Index(index) => Value::Number(index as f64),
+        }),
+        _ => Err(OopError::InvalidArgument),
+    }
+}
+
+fn oop_error(line: usize, error: OopError) -> Error {
+    match error.code() {
+        Some(code) => Error::vfp(line, code, error.to_string()),
+        None => Error::new(line, error.to_string()),
+    }
+}
+
+fn pem_value(status: PemStatus) -> Value {
+    match status {
+        PemStatus::Logical(value) => Value::Logical(value),
+        status => Value::Character(status.type_name().unwrap_or_default().into()),
+    }
+}
+
+fn oop_value(value: &Value) -> Option<VfpValue> {
+    Some(match value {
+        Value::Character(value) => VfpValue::Character(Arc::clone(value)),
+        Value::Number(value) => VfpValue::Number(*value),
+        Value::Logical(value) => VfpValue::Logical(*value),
+        Value::Date(value) => VfpValue::Date(*value),
+        Value::Currency(value) => VfpValue::Currency(*value),
+        Value::Binary(value) => VfpValue::Binary(Arc::clone(value)),
+        Value::Null => VfpValue::Null,
+        _ => return None,
+    })
+}
+
+fn from_oop_value(value: VfpValue) -> Value {
+    match value {
+        VfpValue::Character(value) => Value::Character(value),
+        VfpValue::Number(value) => Value::Number(value),
+        VfpValue::Logical(value) => Value::Logical(value),
+        _ => Value::Null,
+    }
+}
+
 fn native_class(name: &str) -> bool {
     matches!(
         name,
         "EMPTY"
+            | "COLLECTION"
+            | "EXCEPTION"
             | "CUSTOM"
             | "SESSION"
             | "FORM"

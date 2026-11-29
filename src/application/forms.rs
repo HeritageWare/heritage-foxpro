@@ -1,8 +1,9 @@
 //! Load and prepare a form for either desktop or command-line use.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::ffi::OsStr;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use heritage_foxpro::{
@@ -11,12 +12,16 @@ use heritage_foxpro::{
 };
 
 use super::paths::{has_extension, read_input, resolve, scoped_path, sidecar as scoped_sidecar};
-use crate::form_engine::events;
+use crate::form_engine::controls_catalog::BaseControlClass;
 
 pub(crate) const MAX_LIBRARY_COUNT: usize = 16;
 pub(crate) const MAX_INITIALIZERS: usize = 16;
 const MAX_FORM_BYTES: usize = 32 * 1024 * 1024;
 const MAX_CLASS_DEPTH: usize = 16;
+const MAX_FORM_CURSORS: usize = 32;
+const MAX_LAYOUT_CONTROLS: usize = 4_096;
+const MAX_WORKSPACE_ENTRIES: usize = 16_384;
+const MAX_WORKSPACE_DEPTH: usize = 8;
 
 pub(crate) struct FormSource {
     pub path: PathBuf,
@@ -33,15 +38,18 @@ pub(crate) struct TableBinding {
 
 pub(crate) struct LoadedForm {
     pub form: Object,
+    pub formset: Option<Object>,
     pub controls: Vec<Object>,
-    pub binding: Option<LoadedBinding>,
+    pub bindings: Vec<LoadedBinding>,
+    pub initial_alias: Option<String>,
     pub initializers: Vec<String>,
 }
 
 pub(crate) struct LoadedBinding {
     pub alias: String,
     pub path: Option<String>,
-    bytes: Vec<u8>,
+    pub(crate) bytes: Vec<u8>,
+    pub memo: Vec<u8>,
 }
 
 impl LoadedBinding {
@@ -55,124 +63,374 @@ impl LoadedBinding {
 }
 
 pub(crate) fn load(input: FormSource, live: bool) -> Result<LoadedForm, Box<dyn Error>> {
-    let mut libraries = HashMap::new();
+    let root = input.project_root.as_deref();
+    let form_file = input.path.canonicalize()?;
+    let mut libraries = Libraries {
+        root,
+        entries: Vec::new(),
+    };
     for path in &input.libraries {
-        let library = load_pair(path, "vcx", "vct", live, input.project_root.as_deref())?;
-        let name = library_key(
-            path.file_name()
-                .and_then(OsStr::to_str)
-                .ok_or("expected a UTF-8 class library filename")?,
-        );
-        if libraries.insert(name.clone(), library).is_some() {
-            return Err(format!("duplicate class library {name}").into());
+        let path = scoped_path(&path.canonicalize()?, root)?;
+        let definitions = load_pair(&path, "vcx", "vct", live, root)?;
+        libraries.entries.push((path, definitions));
+    }
+    let mut objects = load_pair(&input.path, "scx", "sct", live, root)?;
+    let (index, formset) = primary_form(objects.iter())?;
+    let mut formset = formset.map(|index| objects[index].clone());
+    let mut form = objects.remove(index);
+    let layers = libraries.inherit(&mut form, &form_file)?;
+    if let Some(formset) = &mut formset {
+        libraries.inherit(formset, &form_file)?;
+        for key in ["datasession", "windowtype"] {
+            if let Some(value) = formset.properties.get(key) {
+                form.properties
+                    .entry(key.into())
+                    .or_insert_with(|| value.clone());
+            }
         }
     }
-    let mut objects = load_pair(
-        &input.path,
-        "scx",
-        "sct",
-        live,
-        input.project_root.as_deref(),
-    )?;
-    let mut roots = objects.iter().enumerate().filter(|(_, object)| {
-        object.parent.is_empty() && object.base_class.eq_ignore_ascii_case("form")
-    });
-    let (index, _) = roots.next().ok_or("form has no top-level Form record")?;
-    if roots.next().is_some() {
-        return Err("multiple top-level forms are outside the preview profile".into());
-    }
-    let mut form = objects.remove(index);
-    inherit(&mut form, &libraries, 0)?;
-    let mut by_parent: HashMap<String, Vec<Object>> = HashMap::new();
-    for object in objects
+
+    let workspace = root.or_else(|| form_file.parent());
+    let bindings = if live {
+        workspace.map_or_else(
+            || Ok(Vec::new()),
+            |root| form_binding(root, &form_file, &objects),
+        )?
+    } else {
+        Vec::new()
+    };
+    let initial_alias = objects
+        .iter()
+        .filter(|object| object.base_class.eq_ignore_ascii_case("dataenvironment"))
+        .find_map(|environment| stored_text(environment, "initialselectedalias"))
+        .or_else(|| stored_text(&form, "dataenvironment.initialselectedalias"))
+        .map(str::to_owned);
+    let bindings = load_bindings(bindings, input.binding, root, workspace)?;
+
+    let form_path = object_path(&form);
+    let mut tree = ControlTree {
+        by_parent: HashMap::new(),
+        libraries: &libraries,
+        controls: Vec::new(),
+    };
+    for mut object in objects
         .into_iter()
         .filter(|object| visual_class(&object.base_class))
     {
-        by_parent
+        if !form.parent.is_empty() {
+            let lower = object.parent.to_ascii_lowercase();
+            let name = form.name.to_ascii_lowercase();
+            if let Some(suffix) = lower.strip_prefix(&name)
+                && (suffix.is_empty() || suffix.starts_with('.'))
+            {
+                object.parent = format!("{form_path}{suffix}");
+            }
+        }
+        tree.by_parent
             .entry(object.parent.to_ascii_lowercase())
             .or_default()
-            .push(object);
+            .push((object, &form_file));
     }
-    let mut controls = Vec::new();
-    collect_controls(
-        &form,
-        &form.name,
-        0,
-        live,
-        &mut by_parent,
-        &libraries,
-        &mut controls,
-    )?;
-    let binding = input
-        .binding
-        .map(|binding| {
-            let path = scoped_path(&binding.path, input.project_root.as_deref())?;
-            let bytes = read_input(&path, MAX_FORM_BYTES)?;
-            Ok::<_, std::io::Error>(LoadedBinding {
-                alias: binding.alias,
-                path: input
-                    .project_root
-                    .as_deref()
-                    .and_then(|root| path.strip_prefix(root).ok())
-                    .or_else(|| path.file_name().map(Path::new))
-                    .map(|path| path.to_string_lossy().into_owned()),
-                bytes,
-            })
-        })
-        .transpose()?;
+    tree.add_class_children(&form_path, layers);
+    tree.collect(&form_path, &form.name, None, 0)?;
+    if let Some(root) = workspace {
+        load_pictures(root, &form_file, &mut tree.controls);
+    }
     Ok(LoadedForm {
         form,
-        controls,
-        binding,
+        formset,
+        controls: tree.controls,
+        bindings,
+        initial_alias,
         initializers: input.initializers,
     })
 }
 
-fn collect_controls(
-    parent: &Object,
-    path: &str,
-    depth: usize,
-    live: bool,
-    by_parent: &mut HashMap<String, Vec<Object>>,
-    libraries: &HashMap<String, Vec<Object>>,
-    controls: &mut Vec<Object>,
-) -> Result<(), String> {
-    if depth == MAX_CLASS_DEPTH {
-        return Err("form control nesting limit exceeded".into());
-    }
-    let children = by_parent
-        .remove(&path.to_ascii_lowercase())
-        .unwrap_or_default();
-    for mut object in children {
-        let path = format!("{path}.{}", object.name);
-        let is_container = object.base_class.eq_ignore_ascii_case("container");
-        let mut inherited = if live && is_container {
-            inherited_buttons(&object, libraries)?
-        } else {
-            Vec::new()
+fn load_pictures(root: &Path, form: &Path, controls: &mut [Object]) {
+    let Some(directory) = form.parent() else {
+        return;
+    };
+    let mut remaining = 2 * 1024 * 1024;
+    for image in controls
+        .iter_mut()
+        .filter(|object| object.base_class.eq_ignore_ascii_case("image"))
+    {
+        image.properties.remove("_picturedata");
+        let Some(path) =
+            stored_text(image, "picture").and_then(|picture| resolve(root, directory, picture))
+        else {
+            continue;
         };
-        inherit(&mut object, libraries, 0)?;
-        if depth > 0 {
-            place_child(parent, &mut object)?;
+        let Ok(bytes) = read_input(&path, remaining.min(256 * 1024)) else {
+            continue;
+        };
+        let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            "png"
+        } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+            "gif"
+        } else if bytes.starts_with(b"\xff\xd8\xff") {
+            "jpeg"
+        } else if bytes.starts_with(b"BM") {
+            "bmp"
+        } else {
+            continue;
+        };
+        remaining -= bytes.len();
+        let mut data = format!("data:image/{mime};base64,");
+        const BASE64: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        for chunk in bytes.chunks(3) {
+            let a = chunk[0];
+            let b = chunk.get(1).copied().unwrap_or_default();
+            let c = chunk.get(2).copied().unwrap_or_default();
+            data.push(char::from(BASE64[usize::from(a >> 2)]));
+            data.push(char::from(BASE64[usize::from((a & 3) << 4 | b >> 4)]));
+            data.push(if chunk.len() > 1 {
+                char::from(BASE64[usize::from((b & 15) << 2 | c >> 6)])
+            } else {
+                '='
+            });
+            data.push(if chunk.len() > 2 {
+                char::from(BASE64[usize::from(c & 63)])
+            } else {
+                '='
+            });
         }
-        for child in &mut inherited {
-            place_child(&object, child)?;
+        image.properties.insert("_picturedata".into(), data);
+    }
+}
+
+fn load_bindings(
+    mut bindings: Vec<TableBinding>,
+    explicit: Option<TableBinding>,
+    root: Option<&Path>,
+    workspace: Option<&Path>,
+) -> Result<Vec<LoadedBinding>, Box<dyn Error>> {
+    let mut budget = 2 * MAX_FORM_BYTES;
+    if let Some(explicit) = explicit {
+        bindings.retain(|binding| !binding.alias.eq_ignore_ascii_case(&explicit.alias));
+        bindings.insert(0, explicit);
+    }
+    bindings
+        .into_iter()
+        .map(|binding| {
+            let path = scoped_path(&binding.path, root)?;
+            let bytes = read_input(&path, MAX_FORM_BYTES.min(budget))?;
+            budget -= bytes.len();
+            let memo_path = workspace
+                .and_then(|root| scoped_sidecar(root, &path, "fpt"))
+                .or_else(|| {
+                    if root.is_some() {
+                        return None;
+                    }
+                    let path = path.canonicalize().ok()?;
+                    scoped_sidecar(path.parent()?, &path, "fpt")
+                });
+            let memo = memo_path
+                .map(|path| read_input(&path, MAX_FORM_BYTES.min(budget)))
+                .transpose()?
+                .unwrap_or_default();
+            budget -= memo.len();
+            Ok(LoadedBinding {
+                alias: binding.alias,
+                path: root
+                    .and_then(|root| path.strip_prefix(root).ok())
+                    .or_else(|| path.file_name().map(Path::new))
+                    .map(|path| path.to_string_lossy().into_owned()),
+                bytes,
+                memo,
+            })
+        })
+        .collect()
+}
+
+pub(super) fn primary_form<'a>(
+    objects: impl Iterator<Item = &'a Object> + Clone,
+) -> Result<(usize, Option<usize>), String> {
+    let mut roots = objects.clone().enumerate().filter(|(_, object)| {
+        object.parent.is_empty() && object.base_class.eq_ignore_ascii_case("form")
+    });
+    if let Some((index, _)) = roots.next() {
+        if roots.next().is_some() {
+            return Err("multiple top-level forms are outside the preview profile".into());
         }
-        controls.push(object.clone());
-        if is_container {
-            controls.append(&mut inherited);
-            collect_controls(
-                &object,
-                &path,
-                depth + 1,
-                live,
-                by_parent,
-                libraries,
-                controls,
-            )?;
+        return Ok((index, None));
+    }
+    for (index, formset) in objects.clone().enumerate().filter(|(_, object)| {
+        object.parent.is_empty() && object.base_class.eq_ignore_ascii_case("formset")
+    }) {
+        if let Some(child) = objects.clone().position(|object| {
+            object.parent.eq_ignore_ascii_case(&formset.name)
+                && object.base_class.eq_ignore_ascii_case("form")
+        }) {
+            return Ok((child, Some(index)));
         }
     }
-    Ok(())
+    Err("form has no top-level Form or FormSet child Form record".into())
+}
+
+pub(super) fn object_path(object: &Object) -> String {
+    if object.parent.is_empty() {
+        object.name.clone()
+    } else {
+        format!("{}.{}", object.parent, object.name)
+    }
+}
+
+type ClassLayer<'a> = (&'a Path, &'a Object);
+
+struct Libraries<'a> {
+    root: Option<&'a Path>,
+    entries: Vec<(PathBuf, Vec<Object>)>,
+}
+
+struct ControlTree<'a> {
+    by_parent: HashMap<String, Vec<(Object, &'a Path)>>,
+    libraries: &'a Libraries<'a>,
+    controls: Vec<Object>,
+}
+
+impl<'a> ControlTree<'a> {
+    fn collect(
+        &mut self,
+        path: &str,
+        instance: &str,
+        parent: Option<&Object>,
+        depth: usize,
+    ) -> Result<(), String> {
+        let Some(children) = self.by_parent.remove(&path.to_ascii_lowercase()) else {
+            return Ok(());
+        };
+        if depth == MAX_CLASS_DEPTH {
+            return Err("form control nesting limit exceeded".into());
+        }
+        for (mut object, owner) in children {
+            if self.controls.len() == MAX_LAYOUT_CONTROLS {
+                return Err("form control limit exceeded".into());
+            }
+            let path = format!("{path}.{}", object.name);
+            let layers = self.libraries.inherit(&mut object, owner)?;
+            if let Some(parent) = parent {
+                place_child(parent, &mut object)?;
+            } else {
+                object.parent = instance.to_owned();
+            }
+            self.controls.push(object.clone());
+            self.add_class_children(&path, layers);
+            self.add_native_children(&path, &object, owner);
+            self.collect(&path, &object.name, Some(&object), depth + 1)?;
+        }
+        Ok(())
+    }
+
+    fn add_native_children(&mut self, path: &str, object: &Object, owner: &'a Path) {
+        let base = BaseControlClass::from_name(&object.base_class);
+        let (class, prefix, count_property, default_count) = match base {
+            Some(BaseControlClass::PageFrame) => ("page", "Page", "pagecount", 2),
+            Some(BaseControlClass::OptionGroup) => ("optionbutton", "Option", "buttoncount", 2),
+            Some(BaseControlClass::CommandGroup) => ("commandbutton", "Command", "buttoncount", 2),
+            Some(BaseControlClass::Grid) => ("column", "Column", "columncount", 0),
+            Some(BaseControlClass::Column) => ("header", "Header", "", 1),
+            _ => return,
+        };
+        let count = object
+            .properties
+            .get(count_property)
+            .and_then(|value| value.parse::<i32>().ok())
+            .unwrap_or(default_count)
+            .clamp(0, 32);
+        let children = self.by_parent.entry(path.to_ascii_lowercase()).or_default();
+        if children
+            .iter()
+            .any(|(child, _)| child.base_class.eq_ignore_ascii_case(class))
+        {
+            return;
+        }
+        for index in 1..=count {
+            let name = format!("{prefix}{index}");
+            let root = format!("{}.", name.to_ascii_lowercase());
+            let mut properties = object
+                .properties
+                .range(root.clone()..)
+                .map_while(|(key, value)| {
+                    key.strip_prefix(&root)
+                        .map(|key| (key.to_owned(), value.clone()))
+                })
+                .collect::<std::collections::BTreeMap<_, _>>();
+            if matches!(class, "commandbutton" | "optionbutton") {
+                properties
+                    .entry("caption".into())
+                    .or_insert_with(|| name.clone());
+                let height = if class == "commandbutton" { 27 } else { 17 };
+                properties
+                    .entry("top".into())
+                    .or_insert_with(|| (4 + (index - 1) * height).to_string());
+                properties
+                    .entry("left".into())
+                    .or_insert_with(|| "4".into());
+            }
+            children.push((
+                Object {
+                    class: class.into(),
+                    class_location: String::new(),
+                    base_class: class.into(),
+                    name,
+                    parent: path.into(),
+                    properties,
+                    methods: String::new(),
+                    inherited_methods: Vec::new(),
+                },
+                owner,
+            ));
+        }
+    }
+
+    fn add_class_children(&mut self, instance: &str, layers: Vec<ClassLayer<'a>>) {
+        for (library, definition) in layers {
+            let (_, objects) = self
+                .libraries
+                .entries
+                .iter()
+                .find(|(path, _)| path == library)
+                .expect("class definition belongs to a loaded library");
+            for object in objects
+                .iter()
+                .filter(|object| visual_class(&object.base_class))
+            {
+                let Some(suffix) = child_suffix(&object.parent, &definition.name) else {
+                    continue;
+                };
+                let children = self
+                    .by_parent
+                    .entry(format!("{instance}{suffix}").to_ascii_lowercase())
+                    .or_default();
+                if let Some((child, _)) = children
+                    .iter_mut()
+                    .find(|(child, _)| child.name.eq_ignore_ascii_case(&object.name))
+                {
+                    for (name, value) in &object.properties {
+                        child
+                            .properties
+                            .entry(name.clone())
+                            .or_insert_with(|| value.clone());
+                    }
+                    if !object.methods.is_empty() {
+                        child.inherited_methods.push(object.methods.clone());
+                    }
+                } else {
+                    children.push((object.clone(), library));
+                }
+            }
+        }
+    }
+}
+
+fn child_suffix<'a>(parent: &'a str, name: &str) -> Option<&'a str> {
+    if !parent.get(..name.len())?.eq_ignore_ascii_case(name) {
+        return None;
+    }
+    let suffix = &parent[name.len()..];
+    (suffix.is_empty() || suffix.starts_with('.')).then_some(suffix)
 }
 
 pub(crate) fn window_type(form: &Object) -> u8 {
@@ -249,71 +507,107 @@ fn library_key(path: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn inherit(
-    object: &mut Object,
-    libraries: &HashMap<String, Vec<Object>>,
-    depth: usize,
-) -> Result<(), String> {
-    if object.class_location.is_empty() {
-        if !object.class.eq_ignore_ascii_case(&object.base_class) {
-            return Err(format!("unsupported inline class {}", object.class));
+impl Libraries<'_> {
+    fn definition(&self, object: &Object, owner: &Path) -> Result<ClassLayer<'_>, String> {
+        let location = &object.class_location;
+        let key = library_key(location);
+        let exact = if location.is_empty() {
+            Some(owner.to_owned())
+        } else if let Some(root) = self.root {
+            direct_library(root, owner, location)
+        } else {
+            owner.parent().and_then(|directory| {
+                directory
+                    .join(location.replace('\\', "/"))
+                    .canonicalize()
+                    .ok()
+            })
+        };
+        let mut libraries = self
+            .entries
+            .iter()
+            .filter(|(path, _)| {
+                if let Some(exact) = &exact {
+                    path == exact
+                } else {
+                    path.file_name()
+                        .and_then(OsStr::to_str)
+                        .is_some_and(|name| name.eq_ignore_ascii_case(&key))
+                }
+            })
+            .peekable();
+        if libraries.peek().is_none() {
+            return Err(if location.is_empty() {
+                format!("unsupported inline class {}", object.class)
+            } else {
+                format!("supply class library {key} with --library")
+            });
         }
-        return Ok(());
+        let mut best = None;
+        let mut ambiguous = false;
+        for (path, definitions) in libraries {
+            for definition in definitions
+                .iter()
+                .filter(|definition| class_matches(definition, object))
+            {
+                let score = location_suffix(path, location);
+                match best {
+                    Some((_, previous)) if previous > score => {}
+                    Some((_, previous)) if previous == score => ambiguous = true,
+                    _ => {
+                        best = Some(((path.as_path(), definition), score));
+                        ambiguous = false;
+                    }
+                }
+            }
+        }
+        if ambiguous {
+            return Err(format!("ambiguous class {} in library {key}", object.class));
+        }
+        best.map(|(definition, _)| definition)
+            .ok_or_else(|| format!("class {} was not found in library {key}", object.class))
     }
-    if depth == MAX_CLASS_DEPTH {
-        return Err("form class inheritance limit exceeded".into());
+
+    fn inherit(&self, object: &mut Object, owner: &Path) -> Result<Vec<ClassLayer<'_>>, String> {
+        let mut layers = Vec::new();
+        if !native_class(object) {
+            let mut layer = self.definition(object, owner)?;
+            loop {
+                if layers.len() == MAX_CLASS_DEPTH {
+                    return Err("form class inheritance limit exceeded".into());
+                }
+                layers.push(layer);
+                if native_class(layer.1) {
+                    break;
+                }
+                layer = self.definition(layer.1, layer.0)?;
+            }
+        }
+        for (_, definition) in &layers {
+            if !definition.methods.is_empty() {
+                object.inherited_methods.push(definition.methods.clone());
+            }
+            for (name, value) in &definition.properties {
+                object
+                    .properties
+                    .entry(name.clone())
+                    .or_insert_with(|| value.clone());
+            }
+        }
+        Ok(layers)
     }
-    let library = library_key(&object.class_location);
-    let definitions = libraries
-        .get(&library)
-        .ok_or_else(|| format!("supply class library {library} with --library"))?;
-    let mut matches = definitions.iter().filter(|definition| {
-        definition.parent.is_empty()
-            && definition.name.eq_ignore_ascii_case(&object.class)
-            && definition
-                .base_class
-                .eq_ignore_ascii_case(&object.base_class)
-    });
-    let mut definition = matches
-        .next()
-        .ok_or_else(|| format!("class {} was not found in library {library}", object.class))?
-        .clone();
-    if matches.next().is_some() {
-        return Err(format!(
-            "ambiguous class {} in library {library}",
-            object.class
-        ));
-    }
-    inherit(&mut definition, libraries, depth + 1)?;
-    if !definition.methods.is_empty() {
-        object.inherited_methods.push(definition.methods);
-    }
-    object
-        .inherited_methods
-        .extend(definition.inherited_methods);
-    definition.properties.append(&mut object.properties);
-    object.properties = definition.properties;
-    Ok(())
 }
 
-fn inherited_buttons(
-    container: &Object,
-    libraries: &HashMap<String, Vec<Object>>,
-) -> Result<Vec<Object>, String> {
-    let library = library_key(&container.class_location);
-    let Some(definitions) = libraries.get(&library) else {
-        return Ok(Vec::new());
-    };
-    let mut buttons = Vec::new();
-    for child in definitions.iter().filter(|object| {
-        object.parent.eq_ignore_ascii_case(&container.class)
-            && object.base_class.eq_ignore_ascii_case("commandbutton")
-    }) {
-        let mut child = child.clone();
-        inherit(&mut child, libraries, 0)?;
-        buttons.push(child);
-    }
-    Ok(buttons)
+fn native_class(object: &Object) -> bool {
+    object.class_location.is_empty() && object.class.eq_ignore_ascii_case(&object.base_class)
+}
+
+fn class_matches(definition: &Object, object: &Object) -> bool {
+    definition.parent.is_empty()
+        && definition.name.eq_ignore_ascii_case(&object.class)
+        && definition
+            .base_class
+            .eq_ignore_ascii_case(&object.base_class)
 }
 
 fn place_child(container: &Object, child: &mut Object) -> Result<(), String> {
@@ -323,8 +617,14 @@ fn place_child(container: &Object, child: &mut Object) -> Result<(), String> {
                 .properties
                 .get(key)
                 .map_or("0", String::as_str)
-                .parse::<i32>()
-                .map_err(|_| format!("unsupported {key} coordinate for {}", object.name))
+                .parse::<f64>()
+                .ok()
+                .filter(|value| {
+                    value.fract() == 0.0
+                        && (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(value)
+                })
+                .map(|value| value as i32)
+                .ok_or_else(|| format!("unsupported {key} coordinate for {}", object.name))
         };
         let position = read(container)?
             .checked_add(read(child)?)
@@ -337,19 +637,10 @@ fn place_child(container: &Object, child: &mut Object) -> Result<(), String> {
 }
 
 pub(crate) fn visual_class(class: &str) -> bool {
-    [
-        "label",
-        "shape",
-        "textbox",
-        "editbox",
-        "listbox",
-        "checkbox",
-        "combobox",
-        "commandbutton",
-        "container",
-    ]
-    .iter()
-    .any(|supported| class.eq_ignore_ascii_case(supported))
+    BaseControlClass::from_name(class).is_some_and(|class| {
+        class == BaseControlClass::Timer
+            || class != BaseControlClass::Form && class.metadata().is_visual
+    })
 }
 
 pub(crate) fn project_source(
@@ -359,141 +650,653 @@ pub(crate) fn project_source(
     members: &[&Path],
 ) -> Result<FormSource, Box<dyn Error>> {
     let objects = load_pair(path, "scx", "sct", live, Some(root))?;
-    let mut libraries = Vec::new();
-    form_libraries(root, path, &objects, &mut libraries, members)?;
-    let mut initializers = Vec::new();
-    let binding = if live {
-        let binding = form_binding(root, path, &objects)?;
-        for object in objects
-            .iter()
-            .filter(|object| object.base_class.eq_ignore_ascii_case("combobox"))
-        {
-            if events::method(&object.methods, "init")
-                .is_ok_and(|body| body.is_some_and(|method| method.compile().is_ok()))
-            {
-                if !identifier(&object.name) || initializers.len() == MAX_INITIALIZERS {
-                    return Err("Unsupported form options.".into());
-                }
-                initializers.push(object.name.clone());
-            }
-        }
-        binding
-    } else {
-        None
+    let (index, formset) = primary_form(objects.iter())?;
+    let form = &objects[index];
+    let path_prefix = object_path(form);
+    let mut reachable = objects.iter().enumerate().filter_map(|(row, object)| {
+        (row == index
+            || Some(row) == formset
+            || visual_class(&object.base_class)
+                && (child_suffix(&object.parent, &path_prefix).is_some()
+                    || child_suffix(&object.parent, &form.name).is_some()))
+        .then_some(object)
+    });
+    let mut discovery = LibraryDiscovery {
+        root,
+        members,
+        workspace: None,
+        libraries: Vec::new(),
+        references: HashSet::new(),
     };
+    discovery.collect(path, &mut reachable)?;
     Ok(FormSource {
         path: path.to_owned(),
-        libraries,
-        binding,
-        initializers,
+        libraries: discovery.libraries,
+        binding: None,
+        initializers: Vec::new(),
         project_root: Some(root.to_owned()),
     })
 }
 
-fn form_libraries(
-    root: &Path,
-    owner: &Path,
-    objects: &[heritage_foxpro::forms::Object],
-    libraries: &mut Vec<PathBuf>,
-    members: &[&Path],
-) -> Result<(), Box<dyn Error>> {
-    for location in objects
-        .iter()
-        .map(|object| object.class_location.as_str())
-        .filter(|location| !location.is_empty())
-    {
-        let name = location.rsplit(['\\', '/']).next().unwrap_or(location);
-        let library = resolve_class_library(root, owner, location, members)
-            .ok_or_else(|| format!("Missing class library {name}."))?;
-        if libraries.contains(&library) {
-            continue;
-        }
-        if libraries.len() == MAX_LIBRARY_COUNT {
-            return Err("Form class library limit exceeded.".into());
-        }
-        let definitions = load_pair(&library, "vcx", "vct", false, Some(root))?;
-        libraries.push(library.clone());
-        form_libraries(root, &library, &definitions, libraries, members)?;
-    }
-    Ok(())
+struct LibraryDiscovery<'a> {
+    root: &'a Path,
+    members: &'a [&'a Path],
+    workspace: Option<Vec<PathBuf>>,
+    libraries: Vec<PathBuf>,
+    references: HashSet<(PathBuf, String, String, String)>,
 }
+
+impl LibraryDiscovery<'_> {
+    fn collect(
+        &mut self,
+        owner: &Path,
+        objects: &mut dyn Iterator<Item = &Object>,
+    ) -> Result<(), Box<dyn Error>> {
+        for object in objects.filter(|object| !object.class_location.is_empty()) {
+            let location = &object.class_location;
+            let key = (
+                owner.to_owned(),
+                location.to_ascii_lowercase(),
+                object.class.to_ascii_lowercase(),
+                object.base_class.to_ascii_lowercase(),
+            );
+            if !self.references.insert(key) {
+                continue;
+            }
+            let name = library_key(location);
+            let candidates = if let Some(path) = direct_library(self.root, owner, location) {
+                vec![path]
+            } else if let [path] = best_locations(
+                library_candidates(self.root, &name, self.members.iter().copied()),
+                location,
+            )
+            .as_slice()
+                && library_has_class(self.root, path, object)
+            {
+                vec![path.clone()]
+            } else {
+                let workspace = self
+                    .workspace
+                    .get_or_insert_with(|| workspace_libraries(self.root));
+                let mut candidates = library_candidates(
+                    self.root,
+                    &name,
+                    self.members
+                        .iter()
+                        .copied()
+                        .chain(workspace.iter().map(PathBuf::as_path)),
+                );
+                if candidates.len() > 1 {
+                    let mut narrowed = Vec::new();
+                    for path in &candidates {
+                        if library_has_class(self.root, path, object) {
+                            narrowed.push(path.clone());
+                        }
+                    }
+                    if !narrowed.is_empty() {
+                        candidates = narrowed;
+                    }
+                }
+                let candidates = best_locations(candidates, location);
+                if candidates.len() > 1 {
+                    return Err(format!(
+                        "Ambiguous class {} in class library {name}.",
+                        object.class
+                    )
+                    .into());
+                }
+                candidates
+            };
+            let library = candidates
+                .into_iter()
+                .next()
+                .ok_or_else(|| format!("Missing class library {name}."))?;
+            if self.libraries.contains(&library) {
+                continue;
+            }
+            if self.libraries.len() == MAX_LIBRARY_COUNT {
+                return Err("Form class library limit exceeded.".into());
+            }
+            let definitions = load_pair(&library, "vcx", "vct", false, Some(self.root))?;
+            self.libraries.push(library.clone());
+            self.collect(
+                &library,
+                &mut definitions.iter().filter(|object| {
+                    visual_class(&object.base_class)
+                        || object.base_class.eq_ignore_ascii_case("form")
+                }),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn library_has_class(root: &Path, path: &Path, object: &Object) -> bool {
+    load_pair(path, "vcx", "vct", false, Some(root)).is_ok_and(|definitions| {
+        definitions
+            .iter()
+            .any(|definition| class_matches(definition, object))
+    })
+}
+
+fn direct_library(root: &Path, owner: &Path, location: &str) -> Option<PathBuf> {
+    resolve(root, owner.parent()?, location)
+        .filter(|path| path.is_file() && has_extension(path, "vcx"))
+}
+
+fn location_suffix(path: &Path, location: &str) -> usize {
+    path.components()
+        .rev()
+        .zip(location.rsplit(['\\', '/']))
+        .take_while(|(actual, expected)| {
+            actual
+                .as_os_str()
+                .to_str()
+                .is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
+        })
+        .count()
+}
+
+fn library_candidates<'a>(
+    root: &Path,
+    name: &str,
+    paths: impl Iterator<Item = &'a Path>,
+) -> Vec<PathBuf> {
+    let mut paths: Vec<_> = paths
+        .filter(|path| {
+            path.file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(|file| file.eq_ignore_ascii_case(name))
+        })
+        .filter_map(|path| scoped_path(path, Some(root)).ok())
+        .filter(|path| path.is_file() && has_extension(path, "vcx"))
+        .collect();
+    paths.sort_unstable();
+    paths.dedup();
+    paths
+}
+
+fn best_locations(mut candidates: Vec<PathBuf>, location: &str) -> Vec<PathBuf> {
+    let score = candidates
+        .iter()
+        .map(|path| location_suffix(path, location))
+        .max();
+    candidates.retain(|path| Some(location_suffix(path, location)) == score);
+    candidates
+}
+
+fn workspace_libraries(root: &Path) -> Vec<PathBuf> {
+    let mut pending = VecDeque::from([(root.to_owned(), 0)]);
+    let mut libraries = Vec::new();
+    let mut entries_left = MAX_WORKSPACE_ENTRIES;
+    while let Some((directory, depth)) = pending.pop_front() {
+        let Ok(entries) = fs::read_dir(directory) else {
+            continue;
+        };
+        let mut directories = Vec::new();
+        for entry in entries.take(entries_left) {
+            entries_left -= 1;
+            let Ok(entry) = entry else { continue };
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_file() && has_extension(&entry.path(), "vcx") {
+                libraries.push(entry.path());
+            } else if kind.is_dir()
+                && depth < MAX_WORKSPACE_DEPTH
+                && !entry.file_name().to_string_lossy().starts_with('.')
+            {
+                directories.push(entry.path());
+            }
+        }
+        if entries_left == 0 {
+            break;
+        }
+        directories.sort_unstable();
+        pending.extend(directories.into_iter().map(|path| (path, depth + 1)));
+    }
+    libraries
+}
+
 pub(super) fn resolve_class_library(
     root: &Path,
     owner: &Path,
     location: &str,
     members: &[&Path],
 ) -> Option<PathBuf> {
-    let name = location.rsplit(['\\', '/']).next()?;
-    resolve(root, owner.parent()?, location).or_else(|| {
-        let mut matches = members.iter().copied().filter(|path| {
-            path.file_name()
-                .and_then(|file| file.to_str())
-                .is_some_and(|file| file.eq_ignore_ascii_case(name))
-        });
-        let first = matches.next()?;
-        matches.all(|path| path == first).then(|| first.to_owned())
+    let name = library_key(location);
+    direct_library(root, owner, location).or_else(|| {
+        let matches = best_locations(
+            library_candidates(root, &name, members.iter().copied()),
+            location,
+        );
+        if let [path] = matches.as_slice() {
+            return Some(path.clone());
+        }
+        let workspace = workspace_libraries(root);
+        let matches = best_locations(
+            library_candidates(
+                root,
+                &name,
+                members
+                    .iter()
+                    .copied()
+                    .chain(workspace.iter().map(PathBuf::as_path)),
+            ),
+            location,
+        );
+        match matches.as_slice() {
+            [path] => Some(path.clone()),
+            _ => None,
+        }
     })
+}
+
+fn stored_text<'a>(object: &'a Object, key: &str) -> Option<&'a str> {
+    let value = object.properties.get(key)?.trim();
+    for (open, close) in [('"', '"'), ('\'', '\''), ('[', ']')] {
+        if let Some(value) = value
+            .strip_prefix(open)
+            .and_then(|value| value.strip_suffix(close))
+        {
+            return Some(value);
+        }
+    }
+    Some(value)
 }
 
 fn form_binding(
     root: &Path,
     form: &Path,
-    objects: &[heritage_foxpro::forms::Object],
-) -> Result<Option<TableBinding>, Box<dyn Error>> {
-    let mut cursors = objects
+    objects: &[Object],
+) -> Result<Vec<TableBinding>, Box<dyn Error>> {
+    let directory = form
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(root);
+    let mut data_folders = Vec::new();
+    for ancestor in directory
+        .ancestors()
+        .take_while(|path| path.starts_with(root))
+    {
+        for name in ["data", "Data"] {
+            let path = ancestor.join(name);
+            if fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir())
+                && let Ok(path) = scoped_path(&path, Some(root))
+                && !data_folders.contains(&path)
+            {
+                data_folders.push(path);
+            }
+        }
+        if let Some(path) = resolve(root, ancestor, "data")
+            && path.is_dir()
+            && !data_folders.contains(&path)
+        {
+            data_folders.push(path);
+        }
+    }
+    let search = || {
+        [directory]
+            .into_iter()
+            .chain(data_folders.iter().map(PathBuf::as_path))
+            .chain([root])
+    };
+    let mut bindings = Vec::new();
+    for cursor in objects
         .iter()
-        .filter(|object| object.base_class.eq_ignore_ascii_case("cursor"));
-    let Some(cursor) = cursors.next() else {
-        return Ok(None);
-    };
-    if cursors.next().is_some() {
-        return Err("This runtime supports one form data cursor.".into());
+        .filter(|object| object.base_class.eq_ignore_ascii_case("cursor"))
+    {
+        let Some(source) = stored_text(cursor, "cursorsource").filter(|source| !source.is_empty())
+        else {
+            continue;
+        };
+        let filename = if has_extension(Path::new(source), "dbf") {
+            source.to_owned()
+        } else {
+            format!("{source}.dbf")
+        };
+        let database = stored_text(cursor, "database")
+            .and_then(|path| resolve_data_file(root, search(), path));
+        let directories = database
+            .as_deref()
+            .and_then(Path::parent)
+            .into_iter()
+            .chain(search());
+        let Some(path) = resolve_data_file(root, directories, &filename) else {
+            continue;
+        };
+        let Some(alias) = stored_text(cursor, "alias")
+            .filter(|alias| !alias.is_empty())
+            .or_else(|| path.file_stem().and_then(OsStr::to_str))
+            .filter(|alias| forms::method_identifier(alias) && !alias.contains('.'))
+        else {
+            continue;
+        };
+        if bindings.len() == MAX_FORM_CURSORS {
+            return Err("Form cursor limit exceeded.".into());
+        }
+        if bindings
+            .iter()
+            .any(|binding: &TableBinding| binding.alias.eq_ignore_ascii_case(alias))
+        {
+            return Err(format!("Duplicate form data cursor alias {alias}.").into());
+        }
+        bindings.push(TableBinding {
+            alias: alias.to_owned(),
+            path,
+        });
     }
-    let property = |key: &str| {
-        cursor.properties.get(key).and_then(|value| {
-            let value = value.trim();
-            value
-                .strip_prefix('"')
-                .and_then(|value| value.strip_suffix('"'))
-                .or_else(|| {
-                    value
-                        .strip_prefix('\'')
-                        .and_then(|value| value.strip_suffix('\''))
-                })
-        })
+    Ok(bindings)
+}
+
+fn resolve_data_file<'a>(
+    root: &Path,
+    directories: impl Iterator<Item = &'a Path> + Clone,
+    filename: &str,
+) -> Option<PathBuf> {
+    let find = |name| {
+        directories
+            .clone()
+            .filter_map(|directory| resolve(root, directory, name))
+            .find(|path| path.is_file())
     };
-    let alias = property("alias").ok_or("Expected a literal data cursor alias.")?;
-    let source = property("cursorsource").ok_or("Expected a literal data cursor source.")?;
-    if !identifier(alias) {
-        return Err("Unsupported alias for the form data cursor.".into());
+    find(filename).or_else(|| {
+        let basename = filename.rsplit(['\\', '/']).next()?;
+        if basename == filename || !filename.contains(':') {
+            return None;
+        }
+        find(basename)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::designer::Designer;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Workspace(PathBuf);
+
+    impl Workspace {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "heritage-foxpro-forms-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path.canonicalize().unwrap())
+        }
+
+        fn file(&self, relative: &str, bytes: &[u8]) -> PathBuf {
+            let path = self.0.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, bytes).unwrap();
+            path
+        }
+
+        fn objects(&self, relative: &str, rows: &[[&str; 7]]) -> PathBuf {
+            let fields = [
+                ("PLATFORM", b'C', 8, 0),
+                ("CLASS", b'M', 4, 0),
+                ("CLASSLOC", b'M', 4, 0),
+                ("BASECLASS", b'M', 4, 0),
+                ("OBJNAME", b'M', 4, 0),
+                ("PARENT", b'M', 4, 0),
+                ("PROPERTIES", b'M', 4, 0),
+                ("METHODS", b'M', 4, 0),
+            ];
+            let (bytes, memo) = dbf::create(&fields).unwrap();
+            let mut editor = dbf::Editor::new(bytes).unwrap();
+            let mut memo = memo.unwrap();
+            for row in rows {
+                let record = editor.append_blank().unwrap();
+                editor.set(record, "PLATFORM", b"WINDOWS", false).unwrap();
+                for ((name, ..), value) in fields[1..].iter().zip(row) {
+                    if !value.is_empty() {
+                        let pointer = dbf::append_memo(&mut memo, value.as_bytes()).unwrap();
+                        editor.set(record, name, &pointer, false).unwrap();
+                    }
+                }
+            }
+            let path = self.file(relative, &editor.finish());
+            let extension = if has_extension(&path, "vcx") {
+                "vct"
+            } else {
+                "sct"
+            };
+            fs::write(path.with_extension(extension), memo).unwrap();
+            path
+        }
     }
-    let directory = form.parent().ok_or("Missing form folder.")?;
-    let database = cursor
-        .properties
-        .get("database")
-        .map(|value| property("database").unwrap_or_else(|| value.trim()));
-    let table_directory = if let Some(database) = database.filter(|database| !database.is_empty()) {
-        let database = resolve(root, directory, database)
-            .filter(|path| path.is_file())
-            .ok_or("Missing form database.")?;
-        database
-            .parent()
-            .ok_or("Missing form database folder.")?
-            .to_owned()
-    } else {
-        directory.to_owned()
-    };
-    let filename = if has_extension(Path::new(source), "dbf") {
-        source.to_owned()
-    } else {
-        format!("{source}.dbf")
-    };
-    let table = resolve(root, &table_directory, &filename)
-        .filter(|path| path.is_file())
-        .ok_or("Missing DBF for the form data cursor.")?;
-    table.to_str().ok_or("Expected a UTF-8 DBF path.")?;
-    Ok(Some(TableBinding {
-        alias: alias.to_owned(),
-        path: table,
-    }))
+
+    impl Drop for Workspace {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn formset_opens_its_first_form_in_preview_and_designer() {
+        let workspace = Workspace::new();
+        let path = workspace.objects(
+            "group.scx",
+            &[
+                ["formset", "", "formset", "Suite", "", "DataSession = 2", ""],
+                ["form", "", "form", "Primary", "suite", "Width = 240", ""],
+                ["form", "", "form", "Secondary", "Suite", "", ""],
+                [
+                    "pageframe",
+                    "",
+                    "pageframe",
+                    "Tabs",
+                    "Suite.Primary",
+                    "Left = 10\nTop = 20",
+                    "",
+                ],
+                ["page", "", "page", "First", "Suite.Primary.Tabs", "", ""],
+                [
+                    "label",
+                    "",
+                    "label",
+                    "Name",
+                    "Suite.Primary.Tabs.First",
+                    "Left = 3\nTop = 5",
+                    "",
+                ],
+                ["label", "", "label", "Other", "Suite.Secondary", "", ""],
+            ],
+        );
+        let source = project_source(&workspace.0, &path, false, &[]).unwrap();
+        let prepared = load(source, false).unwrap();
+        assert_eq!(prepared.form.name, "Primary");
+        assert_eq!(prepared.form.properties["datasession"], "2");
+        assert_eq!(prepared.formset.unwrap().name, "Suite");
+        assert_eq!(
+            prepared
+                .controls
+                .iter()
+                .map(|control| control.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Tabs", "Tabs.First", "Tabs.First.Name"]
+        );
+        assert_eq!(prepared.controls[2].properties["left"], "13");
+        assert_eq!(prepared.controls[2].properties["top"], "25");
+
+        let mut designer = Designer::open(&workspace.0, path, 1).unwrap();
+        assert_eq!(
+            designer
+                .objects()
+                .unwrap()
+                .iter()
+                .map(|(_, object)| object.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Primary", "Tabs"]
+        );
+        let row = designer
+            .add_control(&workspace.0, "textbox", 9, 12)
+            .unwrap();
+        assert!(
+            designer
+                .object(row)
+                .unwrap()
+                .parent
+                .eq_ignore_ascii_case("Suite.Primary")
+        );
+    }
+
+    #[test]
+    fn loads_multiple_dataenvironment_cursors_and_skips_dynamic_sources() {
+        let workspace = Workspace::new();
+        let table = dbf::create(&[("NAME", b'C', 10, 0)]).unwrap().0;
+        let customer = workspace.file("Data/Customer.DBF", &table);
+        let orders = workspace.file("other/Orders.dbf", &table);
+        let category = workspace.file("Data/Category.dbf", &table);
+        workspace.file("other/sales.dbc", b"");
+        let path = workspace.objects(
+            "screens/demo.scx",
+            &[
+                ["form", "", "form", "Demo", "", "", ""],
+                [
+                    "dataenvironment",
+                    "",
+                    "dataenvironment",
+                    "DataEnvironment",
+                    "",
+                    "InitialSelectedAlias = Orders",
+                    "",
+                ],
+                [
+                    "cursor",
+                    "",
+                    "cursor",
+                    "CustomerCursor",
+                    "DataEnvironment",
+                    "CursorSource = ..\\data\\customer.dbf",
+                    "",
+                ],
+                [
+                    "cursor",
+                    "",
+                    "cursor",
+                    "OrdersCursor",
+                    "DataEnvironment",
+                    "Alias = Orders\nDatabase = ..\\OTHER\\sales.dbc\nCursorSource = \"Orders\"",
+                    "",
+                ],
+                [
+                    "cursor",
+                    "",
+                    "cursor",
+                    "CategoryCursor",
+                    "DataEnvironment",
+                    "Alias = 'Category'\nCursorSource = Category",
+                    "",
+                ],
+                [
+                    "cursor",
+                    "",
+                    "cursor",
+                    "DynamicCursor",
+                    "DataEnvironment",
+                    "CursorSource = JUSTSTEM(m.ViewName)",
+                    "",
+                ],
+            ],
+        );
+        let objects = load_pair(&path, "scx", "sct", true, Some(&workspace.0)).unwrap();
+        let found = form_binding(&workspace.0, &path, &objects).unwrap();
+        assert_eq!(
+            found
+                .iter()
+                .map(|binding| (binding.alias.as_str(), &binding.path))
+                .collect::<Vec<_>>(),
+            [
+                ("Customer", &customer),
+                ("Orders", &orders),
+                ("Category", &category)
+            ]
+        );
+        let prepared = load(
+            project_source(&workspace.0, &path, true, &[]).unwrap(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(prepared.initial_alias.as_deref(), Some("Orders"));
+        assert_eq!(prepared.bindings.len(), 3);
+    }
+
+    #[test]
+    fn finds_workspace_class_libraries_by_case_location_and_base_class() {
+        let workspace = Workspace::new();
+        let expected = workspace.objects(
+            "FfC/_Utility.VCX",
+            &[[
+                "commandbutton",
+                "",
+                "commandbutton",
+                "RunAction",
+                "",
+                "Caption = 'Run from FFC'",
+                "",
+            ]],
+        );
+        let other = workspace.objects(
+            "classes/_utility.vcx",
+            &[[
+                "textbox",
+                "",
+                "textbox",
+                "RunAction",
+                "",
+                "Value = 'other'",
+                "",
+            ]],
+        );
+        let path = workspace.objects(
+            "screens/demo.scx",
+            &[
+                ["form", "", "form", "Demo", "", "", ""],
+                [
+                    "RunAction",
+                    "C:\\previous\\_UTILITY.vcx",
+                    "commandbutton",
+                    "Run",
+                    "Demo",
+                    "",
+                    "",
+                ],
+            ],
+        );
+        assert_eq!(
+            resolve_class_library(&workspace.0, &path, "C:\\previous\\ffc\\_UTILITY.vcx", &[]),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            resolve_class_library(&workspace.0, &path, "..\\CLASSES\\_utility.VCX", &[]),
+            Some(other.clone())
+        );
+        let source = project_source(&workspace.0, &path, false, &[&other]).unwrap();
+        assert_eq!(source.libraries, [expected]);
+        let prepared = load(source, false).unwrap();
+        assert_eq!(prepared.controls[0].properties["caption"], "'Run from FFC'");
+    }
+
+    #[test]
+    fn form_controlsource_reads_and_writes_startup_memory_variables() {
+        let workspace = Workspace::new();
+        let path = workspace.file(
+            "start.prg",
+            b"quantity = 7\nlabel = 'imported'\nDO FORM demo.scx",
+        );
+        workspace.objects("demo.scx", &[
+            ["form", "", "form", "Demo", "", "", "PROCEDURE Init\n? THISFORM.Amount.Value, THISFORM.Note.Value\nTHISFORM.Amount.Value = 9\nENDPROC\nPROCEDURE Show\n? m.quantity\nENDPROC"],
+            ["spinner", "", "spinner", "Amount", "Demo", "ControlSource = m.quantity", ""],
+            ["textbox", "", "textbox", "Note", "Demo", "ControlSource = label", ""],
+        ]);
+        let mut output = Vec::new();
+        crate::application::program::run(&workspace.0, &workspace.0, path, &mut output).unwrap();
+        assert_eq!(String::from_utf8(output).unwrap(), "\r\n7 imported\r\n9");
+    }
 }

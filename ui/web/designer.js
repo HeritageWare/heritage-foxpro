@@ -8,9 +8,14 @@
   const propertiesPane = document.getElementById("designer-properties");
   const propertiesTitle = document.getElementById("properties-title");
   const propertyViews = document.querySelectorAll("[data-property-view]");
+  const propertyFilter = document.getElementById("property-filter");
+  const propertyFilterEmpty = document.getElementById("property-filter-empty");
   const fields = document.getElementById("designer-fields");
-  const rows = Array.from(fields.querySelectorAll("label[data-property]"));
-  const captionRow = fields.querySelector('[name="caption"]').closest("label");
+  const fixedRows = Array.from(fields.querySelectorAll("label[data-property]"));
+  const dataEnvironmentWindow = document.getElementById("data-environment-window");
+  const dataEnvironmentTitle = document.getElementById("data-environment-title");
+  const dataEnvironmentEmpty = document.getElementById("data-environment-empty");
+  const cursorList = document.getElementById("data-environment-cursors");
   const closeButton = document.getElementById("designer-close");
   const editValue = document.getElementById("property-value");
   const acceptEdit = document.getElementById("property-accept");
@@ -24,6 +29,7 @@
   const tabOrderStatus = document.getElementById("tab-order-status");
   const geometry = ["left", "top", "width", "height"];
   const captionClasses = new Set(["form", "label", "commandbutton", "checkbox"]);
+  const controlSourceClasses = new Set(["checkbox", "combobox", "editbox", "listbox", "textbox"]);
   const windows = () => window.workspaceWindows;
   // VFP 9 Properties window event and method slots per base class; stored code adds custom methods.
   const inputSlots = ["Click", "DblClick", "Destroy", "Error", "GotFocus", "Init", "InteractiveChange", "KeyPress",
@@ -63,7 +69,8 @@
   };
   let state;
   let opening = false;
-  let current = rows[0];
+  let rows = fixedRows;
+  let current = rows.find((row) => row.dataset.property === "caption");
   let view = "all";
 
   async function request(path, body) {
@@ -101,12 +108,22 @@
     current = row;
     for (const item of rows) item.classList.toggle("is-current", item === row);
     editValue.value = row ? inputOf(row).value : "";
-    editValue.disabled = !row || inputOf(row).disabled;
     describe(row);
+    syncEditBar();
   }
 
   function markSet() {
     for (const row of rows) row.classList.toggle("is-set", inputOf(row).value !== "");
+  }
+
+  function filterProperties() {
+    const query = propertyFilter.value.trim().toLowerCase();
+    for (const row of rows) {
+      row.hidden = row.hasAttribute("data-unavailable") ||
+        (view === "layout" && !row.hasAttribute("data-layout")) || !row.dataset.property.includes(query);
+    }
+    propertyFilterEmpty.hidden = rows.some((row) => !row.hidden);
+    setCurrent(current);
   }
 
   function showProperties(next) {
@@ -116,14 +133,15 @@
       button.setAttribute("aria-selected", String(on));
       button.tabIndex = on ? 0 : -1;
     }
-    captionRow.hidden = view === "layout";
+    propertyFilter.hidden = view === "methods";
     fields.hidden = view === "methods";
     methodList.hidden = view !== "methods";
     if (view === "methods") renderMethods();
-    else setCurrent(current);
+    else filterProperties();
     syncEditBar();
   }
 
+  propertyFilter.addEventListener("input", filterProperties);
   for (const button of propertyViews) {
     button.addEventListener("click", () => showProperties(button.dataset.propertyView));
   }
@@ -269,7 +287,7 @@
   });
 
   function syncEditBar() {
-    editValue.disabled = view === "methods" || !current || inputOf(current).disabled;
+    editValue.disabled = view === "methods" || !current || inputOf(current).disabled || inputOf(current).readOnly;
     acceptEdit.disabled = cancelEdit.disabled = editValue.disabled;
   }
 
@@ -300,6 +318,42 @@
     if (key === "caption") return literal(stored);
     const value = stored.trim();
     return /^-?\d+(\.0+)?$/.test(value) ? String(Number(value)) : "";
+  }
+
+  function showStoredProperties(object) {
+    const stored = new Map(Object.entries(object.properties ?? {}).map(([name, value]) => [name.toLowerCase(), { name, value }]));
+    if (object.tabIndex != null) stored.set("tabindex", { name: "TabIndex", value: object.tabIndex });
+    const visibleOn = {
+      anchor: object !== state.objects[0],
+      controlsource: controlSourceClasses.has(object.class.toLowerCase()),
+    };
+    const currentKey = current?.dataset.property;
+    for (const row of rows) if (!fixedRows.includes(row)) row.remove();
+    for (const row of fixedRows) {
+      const key = row.dataset.property;
+      const input = inputOf(row);
+      input.value = input.readOnly ? literal(String(stored.get(key)?.value ?? "")) : valueFor(object, key);
+      input.placeholder = input.readOnly && !stored.has(key) ? "Unavailable" : "";
+      row.toggleAttribute("data-unavailable", input.readOnly && !stored.has(key) && !visibleOn[key]);
+      stored.delete(key);
+    }
+    rows = [...fixedRows];
+    for (const [key, { name, value }] of stored) {
+      const row = document.createElement("label");
+      row.dataset.property = key;
+      row.toggleAttribute("data-layout", key === "tabindex");
+      const label = document.createElement("span");
+      label.className = "prop-name";
+      label.append(svgIcon("prop-item"), name.charAt(0).toUpperCase() + name.slice(1));
+      const input = document.createElement("input");
+      input.type = "text";
+      input.readOnly = true;
+      input.value = literal(String(value ?? ""));
+      row.append(label, input);
+      rows.push(row);
+      propertyFilterEmpty.before(row);
+    }
+    current = rows.find((row) => row.dataset.property === currentKey);
   }
 
   function nodes(object) {
@@ -367,13 +421,10 @@
   function refreshSelection() {
     const object = state.selected;
     options.value = object.row;
-    for (const input of fields.querySelectorAll("input")) {
-      input.value = valueFor(object, input.name);
-      input.placeholder = "";
-    }
+    showStoredProperties(object);
     markSet();
     if (view === "methods") renderMethods();
-    else setCurrent(current);
+    else filterProperties();
     repaint();
     announce();
   }
@@ -399,12 +450,14 @@
     }
     const chosen = new Set([...state.selection].map(identity));
     state.objects = result.objects;
+    if (result.cursors !== undefined) state.cursors = result.cursors;
     if (result.id !== undefined) state.id = result.id;
     state.changes = new Map();
     for (const object of state.objects) {
       const properties = pending.get(identity(object));
       if (properties) state.changes.set(object.row, properties);
     }
+    if (dataEnvironmentWindow.open) renderDataEnvironment();
     fillOptions();
     return state.objects.filter((object) => chosen.has(identity(object)));
   }
@@ -522,6 +575,82 @@
     if (focus) options.focus();
   }
 
+  function boundCursors() {
+    const cursors = new Map();
+    const propertyText = (object, key) => literal(String(object.properties?.[key] ?? "").trim());
+    function addCursor(alias, source = "") {
+      if (!alias) return null;
+      const key = alias.toLowerCase();
+      if (!cursors.has(key)) cursors.set(key, { alias, source, fields: new Map() });
+      const cursor = cursors.get(key);
+      cursor.source ||= source;
+      return cursor;
+    }
+    function addField(cursor, name) {
+      if (cursor && name && !cursor.fields.has(name.toLowerCase())) cursor.fields.set(name.toLowerCase(), name);
+    }
+
+    for (const cursor of state.cursors ?? []) {
+      const item = addCursor(cursor.alias, cursor.source);
+      for (const field of cursor.fields ?? []) addField(item, typeof field === "string" ? field : field.name);
+    }
+    for (const object of state.objects) {
+      const binding = /^([a-z_]\w*)\s*(?:\.|->)\s*([a-z_]\w*)$/i.exec(propertyText(object, "controlsource"));
+      if (binding) addField(addCursor(binding[1]), binding[2]);
+    }
+    return [...cursors.values()];
+  }
+
+  function renderDataEnvironment() {
+    const cursors = boundCursors();
+    cursorList.replaceChildren(...cursors.map(({ alias, source, fields }) => {
+      const item = document.createElement("li");
+      const heading = document.createElement("strong");
+      heading.append(svgIcon("table-dbf"), alias);
+      item.append(heading);
+      if (source && source.toLowerCase() !== alias.toLowerCase()) {
+        const filename = document.createElement("span");
+        filename.className = "cursor-source";
+        filename.textContent = source;
+        item.append(filename);
+      }
+      if (fields.size) {
+        const list = document.createElement("ul");
+        list.setAttribute("role", "list");
+        list.setAttribute("aria-label", `Fields in ${alias}`);
+        for (const name of fields.values()) {
+          const field = document.createElement("li");
+          field.textContent = name;
+          list.append(field);
+        }
+        item.append(list);
+      } else {
+        const empty = document.createElement("p");
+        empty.className = "pane-empty";
+        empty.textContent = "No field metadata available.";
+        item.append(empty);
+      }
+      return item;
+    }));
+    dataEnvironmentEmpty.hidden = cursors.length > 0;
+    cursorList.hidden = cursors.length === 0;
+  }
+
+  function openDataEnvironment() {
+    if (!dialog.open || !state) return;
+    dataEnvironmentTitle.textContent = `Data Environment - ${state.member.name}`;
+    renderDataEnvironment();
+    windows().open(dataEnvironmentWindow);
+  }
+
+  function closeDataEnvironment() {
+    dataEnvironmentWindow.close();
+    if (dialog.open) {
+      windows().activate(dialog);
+      title.focus({ preventScroll: true });
+    }
+  }
+
   async function show(project, member, notify, refresh) {
     if (opening || dialog.open) return;
     opening = true;
@@ -540,6 +669,7 @@
       if (!windows().propertiesHidden) openProperties(false);
       windows().open(dialog, false);
       title.focus({ preventScroll: true });
+      propertyFilter.value = "";
       showProperties("all");
       select(state.objects[0]);
       preview();
@@ -569,6 +699,8 @@
       const result = await request("/api/designer/save", lines.join("\n"));
       const row = state.selected.row;
       state.objects = result.objects;
+      if (result.cursors !== undefined) state.cursors = result.cursors;
+      if (dataEnvironmentWindow.open) renderDataEnvironment();
       fillOptions();
       state.changes.clear();
       state.busy = false;
@@ -610,6 +742,7 @@
     setTool("");
     dialog.close();
     propertiesPane.close();
+    dataEnvironmentWindow.close();
     surface.replaceChildren();
     const notify = state?.notify;
     state = null;
@@ -857,7 +990,7 @@
 
   options.addEventListener("change", () => select(state.objects.find((object) => String(object.row) === options.value)));
   fields.addEventListener("input", (event) => {
-    if (!state || state.busy || !event.target.name) return;
+    if (!state || state.busy || !event.target.name || event.target.readOnly) return;
     change(state.selected, event.target.name, event.target.value);
     const row = event.target.closest("label");
     if (row === current) editValue.value = event.target.value;
@@ -882,6 +1015,12 @@
   acceptEdit.addEventListener("click", commitEdit);
   cancelEdit.addEventListener("click", () => setCurrent(current));
   closeButton.addEventListener("click", close);
+  document.getElementById("data-environment-close").addEventListener("click", closeDataEnvironment);
+  dataEnvironmentWindow.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    event.preventDefault();
+    closeDataEnvironment();
+  });
   document.getElementById("close-properties").addEventListener("click", () => {
     propertiesPane.close();
     windows().propertiesHidden = true;
@@ -908,6 +1047,7 @@
   });
   window.formDesigner = {
     show, save, close, discard, code: codeWindow, layout, canLayout, deleteSelected, tabOrder: openTabOrder,
+    dataEnvironment: openDataEnvironment,
     // Event and method slots of a VFP base class, shared with the Class Designer.
     methodSlots(base) { return [...(methodSlots[String(base ?? "").toLowerCase()] ?? defaultSlots)]; },
     objects() {

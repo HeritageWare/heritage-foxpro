@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use heritage_foxpro::prg::ProceduralState;
+use heritage_foxpro::prg::{FormValue, ProceduralState};
 use tiny_http::{Header, Method, Request, Response, Server};
 
 use super::form_output::{Live, html_closed, html_live};
@@ -22,6 +22,35 @@ use crate::form_engine::runtime::{Action, Move, Session};
 
 const MAX_ACTION_BYTES: usize = 256;
 const BROWSER_JS: &str = include_str!("../../ui/web/form_browser.js");
+
+// Extend the shared event transport inside its closure so all widgets use
+// the same request queue, error display and DOM replacement.
+const INPUT_EVENTS_JS: &str = r#"
+  document.addEventListener("change", async (event) => {
+    const input = event.target.closest("input[data-form-input]");
+    const current = input?.closest("main");
+    if (!current || current.inert || input.disabled || !input.validity.valid) return;
+    const value = input.type === "radio" ? ".T." : input.value;
+    if (!value) return;
+    await dispatch(input, `input:${input.dataset.vfpName}:${value}`);
+    if (!input.isConnected) return;
+    if (input.type === "radio") {
+      for (const radio of current.querySelectorAll("input[type=radio]")) {
+        if (radio.name === input.name) radio.checked = radio.defaultChecked;
+      }
+    } else {
+      input.value = input.defaultValue;
+    }
+  });
+})();
+"#;
+
+fn browser_script() -> String {
+    let (transport, _) = BROWSER_JS
+        .rsplit_once("})();")
+        .expect("form event transport closure");
+    [transport, INPUT_EVENTS_JS].concat()
+}
 
 pub(crate) fn serve_form(
     source: FormSource,
@@ -213,7 +242,7 @@ impl FormGroup {
             return Ok(Reply::error(403, "Expected the local form host."));
         }
         if request.method() == &Method::Get && request.url() == "/events.js" {
-            return Ok(Reply::new(200, "text/javascript", BROWSER_JS));
+            return Ok(Reply::new(200, "text/javascript", &browser_script()));
         }
         let Some((id, path)) = form_route(request.url()) else {
             return Ok(Reply::error(404, "Unknown form route."));
@@ -291,6 +320,7 @@ fn page(session: &Session, revision: u64) -> io::Result<Reply> {
             record: session.record(),
             window_type: session.window_type(),
             revision,
+            grids: &session.grids(),
             click_targets: session.click_targets(),
             has_record_buttons: session.has_record_buttons(),
             program_output: session.output(),
@@ -356,8 +386,25 @@ fn parse_action(text: &str) -> Option<Action> {
         return crate::application::forms::control_path(control)
             .then(|| Action::Click(control.to_owned()));
     }
+    if let Some(input) = text.strip_prefix("input:") {
+        let (name, value) = input.split_once(':')?;
+        if !forms::control_path(name) {
+            return None;
+        }
+        let value = match value {
+            ".T." => FormValue::Logical(true),
+            ".F." => FormValue::Logical(false),
+            value => FormValue::Number(
+                value
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|value| value.is_finite())?,
+            ),
+        };
+        return Some(Action::Input(name.to_owned(), value));
+    }
     let (name, index) = text.strip_prefix("select:")?.split_once(':')?;
-    if !crate::application::forms::identifier(name)
+    if !forms::control_path(name)
         || index.is_empty()
         || !index.bytes().all(|byte| byte.is_ascii_digit())
     {

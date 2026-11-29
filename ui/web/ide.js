@@ -13,6 +13,8 @@
   const projectWindow = $("project-manager");
   const projectTitle = $("project-title");
   const tabs = $("project-tabs");
+  const projectFilter = $("project-filter");
+  const projectFilterCount = $("project-filter-count");
   const tree = $("member-tree");
   const projectStatus = $("project-status");
   const modifyButton = $("modify-member");
@@ -90,6 +92,7 @@
     "Other Files": "other-file",
   };
   const KIND_CATEGORY = new Map(TREE.flatMap(({ name, kinds }) => kinds.map((kind) => [kind, name])));
+  const projectNameOrder = new Intl.Collator(undefined, { sensitivity: "base" });
 
   let catalog = { projects: [], selected: null, canCreate: false };
   let canCreate = false;
@@ -105,8 +108,12 @@
   let selectedKey = null;
   let category = "All";
   const collapsed = new Set();
+  const filteredCollapsed = new Set();
   let running = false;
   let commandPending = false;
+  const commandHistory = [];
+  let historyIndex = 0;
+  let commandDraft;
   let runBlock = null;
   let browseRequest;
   let browseOwner = null;
@@ -259,6 +266,9 @@
   async function runCommand(source) {
     const text = source.replace(/\s+$/, "");
     if (!text.trim()) return;
+    commandHistory.push(text);
+    if (commandHistory.length > 100) commandHistory.shift();
+    resetCommandHistory();
     if (/^\s*CLEA(?:R)?\s*$/i.test(text)) {
       clearScreen();
       return;
@@ -280,8 +290,55 @@
     }
   }
 
+  function resetCommandHistory() {
+    historyIndex = commandHistory.length;
+    commandDraft = null;
+  }
+
+  function navigateCommandHistory(event) {
+    const up = event.key === "ArrowUp";
+    if ((!up && event.key !== "ArrowDown") || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    const { value, selectionStart: start, selectionEnd: end, selectionDirection: direction, scrollTop, scrollLeft } = commandInput;
+    const before = value.slice(0, start);
+    const after = value.slice(end);
+    const atFirstLine = !before.includes("\n");
+    const atLastLine = !after.includes("\n");
+    const atEmptyPrompt = before.endsWith("\n") && !after;
+    if (!event.altKey && (start !== end || !(up ? atFirstLine || atEmptyPrompt : atLastLine))) return;
+
+    if (!commandHistory.length || (!up && historyIndex === commandHistory.length)) return;
+    event.preventDefault();
+    const next = historyIndex + (up ? -1 : 1);
+    if (next < 0) return;
+    if (!commandDraft) commandDraft = { value, start, end, direction, scrollTop, scrollLeft };
+    historyIndex = next;
+    if (next === commandHistory.length) {
+      commandInput.value = commandDraft.value;
+      commandInput.setSelectionRange(commandDraft.start, commandDraft.end, commandDraft.direction);
+      commandInput.scrollTop = commandDraft.scrollTop;
+      commandInput.scrollLeft = commandDraft.scrollLeft;
+      resetCommandHistory();
+    } else {
+      commandInput.value = commandHistory[next];
+      const caret = commandInput.value.length;
+      commandInput.setSelectionRange(caret, caret);
+      commandInput.scrollTop = commandInput.scrollHeight;
+    }
+  }
+
+  commandInput.addEventListener("input", resetCommandHistory);
   commandInput.addEventListener("keydown", (event) => {
-    if (event.key !== "Enter" || event.shiftKey || event.altKey || event.isComposing) return;
+    if (event.isComposing) return;
+    if (event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "l") {
+      event.preventDefault();
+      clearScreen();
+      return;
+    }
+    if (event.key !== "Enter") {
+      navigateCommandHistory(event);
+      return;
+    }
+    if (event.shiftKey || event.altKey) return;
     event.preventDefault();
     if (commandPending) return;
     const value = commandInput.value;
@@ -324,6 +381,14 @@
     return `${directory}${entry.name.replaceAll("\\", "/")}`;
   }
 
+  function projectFilterText() {
+    return projectFilter.value.trim().toLowerCase();
+  }
+
+  function treeCollapsed() {
+    return projectFilterText() ? filteredCollapsed : collapsed;
+  }
+
   function treeItem(key, label, iconName, level, children) {
     const item = document.createElement("li");
     const id = `tree-node-${++treeIds}`;
@@ -343,7 +408,7 @@
     row.append(toggle, icon(iconName), text);
     item.append(row);
     if (children?.length) {
-      item.setAttribute("aria-expanded", String(!collapsed.has(key)));
+      item.setAttribute("aria-expanded", String(!treeCollapsed().has(key)));
       const group = document.createElement("ul");
       group.setAttribute("role", "group");
       group.append(...children);
@@ -366,18 +431,18 @@
     return item;
   }
 
-  function kindItem(kind, level) {
-    const files = entries.filter((entry) => kindOf(entry) === kind)
-      .sort((a, b) => baseName(a.name).localeCompare(baseName(b.name), undefined, { sensitivity: "base" }))
+  function kindItem(kind, level, matches, filtering) {
+    const files = matches.filter((entry) => kindOf(entry) === kind)
+      .sort((a, b) => projectNameOrder.compare(baseName(a.name), baseName(b.name)))
       .map((entry) => fileItem(entry, level + 1));
-    return treeItem(`kind:${kind}`, kind, KIND_ICON[kind], level, files).item;
+    return files.length || !filtering ? treeItem(`kind:${kind}`, kind, KIND_ICON[kind], level, files).item : null;
   }
 
-  function categoryItem(group) {
+  function categoryItem(group, matches, filtering) {
     const key = `cat:${group.name}`;
-    const open = !collapsed.has(key);
-    return treeItem(key, group.name, open ? "folder-open" : "folder-closed", 1,
-      group.kinds.map((kind) => kindItem(kind, 2))).item;
+    const open = !treeCollapsed().has(key);
+    const kinds = group.kinds.map((kind) => kindItem(kind, 2, matches, filtering)).filter(Boolean);
+    return kinds.length ? treeItem(key, group.name, open ? "folder-open" : "folder-closed", 1, kinds).item : null;
   }
 
   function treeItems() {
@@ -389,9 +454,16 @@
   }
 
   function renderTree() {
-    const roots = category === "All" ? TREE.map(categoryItem)
-      : TREE.find((group) => group.name === category).kinds.map((kind) => kindItem(kind, 1));
-    tree.replaceChildren(...roots);
+    const query = projectFilterText();
+    const filtering = Boolean(query);
+    const inCategory = category === "All" ? entries : entries.filter((entry) => KIND_CATEGORY.get(kindOf(entry)) === category);
+    const matches = filtering ? inCategory.filter((entry) => entry.name.toLowerCase().includes(query)) : inCategory;
+    const roots = category === "All" ? TREE.map((group) => categoryItem(group, matches, filtering))
+      : TREE.find((group) => group.name === category).kinds.map((kind) => kindItem(kind, 1, matches, filtering));
+    tree.replaceChildren(...roots.filter(Boolean));
+    const total = `${inCategory.length} ${inCategory.length === 1 ? "file" : "files"}`;
+    const count = filtering ? `${matches.length} of ${total}` : total;
+    if (projectFilterCount.textContent !== count) projectFilterCount.textContent = count;
     if (!treeItems().some((item) => item.dataset.key === selectedKey)) selectedKey = visibleItems()[0]?.dataset.key ?? null;
     applySelection(false);
   }
@@ -419,6 +491,7 @@
   }
 
   function toggleNode(key, expand) {
+    const collapsed = treeCollapsed();
     const open = !collapsed.has(key);
     const next = expand ?? !open;
     if (next === open) return;
@@ -485,7 +558,7 @@
   function activeDocument() {
     const win = mdi()?.active;
     if (win?.id === "code-editor" && window.codeEditor.active) return "code";
-    if ((win?.id === "form-designer" || win?.id === "designer-properties") && window.formDesigner.open) return "designer";
+    if (["form-designer", "designer-properties", "data-environment-window"].includes(win?.id) && window.formDesigner.open) return "designer";
     const top = mdi()?.topmost((item) => (item.id === "code-editor" && window.codeEditor.active) ||
       (item.id === "form-designer" && window.formDesigner.open));
     return top?.id === "code-editor" ? "code" : top ? "designer" : null;
@@ -569,6 +642,9 @@
     projectInfo = null;
     selectedKey = null;
     collapsed.clear();
+    filteredCollapsed.clear();
+    projectFilter.value = "";
+    projectFilterCount.textContent = "";
     selectCategory("All");
     tree.replaceChildren();
     if (id === null) {
@@ -607,6 +683,11 @@
     if (project === null) showOpen();
     else mdi().open(projectWindow);
   }
+
+  projectFilter.addEventListener("input", () => {
+    filteredCollapsed.clear();
+    renderTree();
+  });
 
   tabs.addEventListener("click", (event) => {
     const tab = event.target.closest("[role='tab'][data-category]");
@@ -3329,6 +3410,7 @@
     "command-toggle": toggleCommand,
     "data-session": showDataSession,
     "data-session-toggle": toggleDataSession,
+    "data-environment"() { window.formDesigner.dataEnvironment(); },
     "code-window"() { window.formDesigner.code(); },
     project: showProject,
     modify: () => modifyMember(),

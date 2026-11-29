@@ -117,18 +117,23 @@ impl Designer {
         }
         let objects = forms::indexed_objects(&self.scx, &self.sct, false)?;
         let form = self.object(self.rows[0])?;
+        let parent = super::forms::object_path(&form);
         let name = (1..)
             .map(|number| format!("{prefix}{number}"))
             .find(|name| {
                 !objects.iter().any(|(_, obj)| {
-                    obj.parent.eq_ignore_ascii_case(&form.name)
+                    (obj.parent.eq_ignore_ascii_case(&parent)
+                        || obj.parent.eq_ignore_ascii_case(&form.name))
                         && obj.name.eq_ignore_ascii_case(name)
                 })
             })
             .expect("the object count is bounded");
         let index = objects
             .iter()
-            .filter(|(_, obj)| obj.parent.eq_ignore_ascii_case(&form.name))
+            .filter(|(_, obj)| {
+                obj.parent.eq_ignore_ascii_case(&parent)
+                    || obj.parent.eq_ignore_ascii_case(&form.name)
+            })
             .filter_map(|(_, obj)| obj.properties.get("tabindex")?.parse::<u16>().ok())
             .max()
             .unwrap_or(0)
@@ -145,7 +150,7 @@ impl Designer {
             self.sct.clone(),
             class,
             &name,
-            &form.name,
+            &parent,
             &properties,
         )?;
         self.publish(root, scx, sct)?;
@@ -266,19 +271,12 @@ fn designer_objects(
         }
         return Ok(objects);
     }
-    let is_form = |object: &forms::Object| {
-        object.parent.is_empty() && object.base_class.eq_ignore_ascii_case("form")
-    };
-    let index = objects
-        .iter()
-        .position(|(_, object)| is_form(object))
-        .ok_or("Expected a top-level Form record.")?;
+    let (index, _) = super::forms::primary_form(objects.iter().map(|(_, object)| object))?;
     let form = objects.remove(index);
-    if objects.iter().any(|(_, object)| is_form(object)) {
-        return Err("The designer supports one top-level Form.".into());
-    }
+    let path = super::forms::object_path(&form.1);
     objects.retain(|(_, object)| {
-        object.parent.eq_ignore_ascii_case(&form.1.name)
+        (object.parent.eq_ignore_ascii_case(&path)
+            || object.parent.eq_ignore_ascii_case(&form.1.name))
             && super::forms::visual_class(&object.base_class)
     });
     if objects.len() > 512 {

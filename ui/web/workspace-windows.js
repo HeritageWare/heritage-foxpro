@@ -239,6 +239,7 @@
     "command-window": (s) => ({ x: Math.max(8, s.w - 428), y: 8, w: Math.min(420, s.w - 16), h: 170 }),
     "form-designer": (s) => ({ x: 64, y: 48, w: Math.min(660, s.w - 380), h: Math.min(480, s.h - 64) }),
     "designer-properties": (s) => ({ x: Math.max(8, s.w - 296), y: 48, w: 288, h: Math.min(420, s.h - 64) }),
+    "data-environment-window": (s) => ({ x: Math.max(8, s.w - 368), y: Math.max(8, Math.min(480, s.h - 268)), w: Math.min(360, s.w - 16), h: Math.min(260, s.h - 16) }),
     "code-editor": (s) => ({ x: 88, y: 32, w: Math.min(720, s.w - 112), h: Math.min(460, s.h - 48) }),
     "browse-window": (s) => ({ x: 120, y: 72, w: Math.min(620, s.w - 144), h: Math.min(320, s.h - 96) }),
     "data-session": (s) => ({ x: Math.max(8, s.w - 372), y: Math.max(8, Math.min(190, s.h - 268)), w: 360, h: 260 }),

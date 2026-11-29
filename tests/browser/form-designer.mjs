@@ -27,6 +27,10 @@ try {
   const caption = properties.getByLabel("Caption", { exact: true });
   const commandWindow = page.getByRole("dialog", { name: "Command", exact: true });
   const commandInput = commandWindow.getByRole("textbox", { name: "Visual FoxPro command" });
+  const projectFilter = projectManager.getByRole("textbox", { name: "Filter project members" });
+  const projectFilterCount = page.locator("#project-filter-count");
+  const propertyFilter = properties.getByRole("textbox", { name: "Filter properties" });
+  const dataEnvironmentTool = formTools.getByRole("button", { name: "Data Environment", exact: true });
   const settings = page.getByRole("dialog", { name: "Toolbars" });
   const runOutput = page.locator("#screen-output .screen-run").last();
   const formSession = page.getByRole("group", { name: "Form session" });
@@ -252,6 +256,29 @@ try {
   await expect(commandInput).toHaveValue("? 7 * 6\n? 'unused'");
   await menu("Window", "Clear");
   await expect(screen.getByText("42", { exact: true })).toHaveCount(0);
+  await commandInput.fill("? draft");
+  await commandInput.press("ArrowUp");
+  await expect(commandInput).toHaveValue("? 7 * 6");
+  await commandInput.press("ArrowUp");
+  await expect(commandInput).toHaveValue("? ERROR()");
+  await commandInput.press("ArrowDown");
+  await expect(commandInput).toHaveValue("? 7 * 6");
+  await commandInput.press("ArrowDown");
+  await expect(commandInput).toHaveValue("? draft");
+  const multilineDraft = "? first\n? draft\n? last";
+  await commandInput.fill(multilineDraft);
+  await commandInput.evaluate((input) => input.setSelectionRange(10, 10));
+  await commandInput.press("ArrowDown");
+  await expect(commandInput).toHaveValue(multilineDraft);
+  await commandInput.press("Alt+ArrowUp");
+  await expect(commandInput).toHaveValue("? 7 * 6");
+  await commandInput.press("Alt+ArrowDown");
+  await expect(commandInput).toHaveValue(multilineDraft);
+  await commandInput.press("Alt+ArrowUp");
+  await commandInput.press("Enter");
+  await expect(screen.getByText("42", { exact: true })).toBeVisible();
+  await commandInput.press("Control+l");
+  await expect(screen.getByText("42", { exact: true })).toHaveCount(0);
   await commandTool.click();
   await expect(commandWindow).toBeHidden();
   await menu("Window", /^Command Window/);
@@ -280,6 +307,18 @@ try {
   await treeItem("Data").press("ArrowRight");
   await expect(treeItem("Databases")).toBeVisible();
   await expect(projectManager.getByRole("searchbox")).toHaveCount(0);
+  await row(treeItem("Forms")).dblclick();
+  await expect(treeItem("demo.scx")).toBeHidden();
+  await projectFilter.fill("DEMO");
+  await expect(treeItem("demo.scx")).toBeVisible();
+  await expect(treeItem("Databases")).toBeHidden();
+  await expect(projectFilterCount).toHaveText(/^1 of \d+ files?$/);
+  await projectFilter.fill("__no_project_match__");
+  await expect(members.getByRole("treeitem")).toHaveCount(0);
+  await expect(projectFilterCount).toHaveText(/^0 of \d+ files?$/);
+  await projectFilter.clear();
+  await expect(treeItem("Forms")).toHaveAttribute("aria-expanded", "false");
+  await expect(treeItem("Databases")).toBeVisible();
   await projectManager.getByRole("button", { name: "Collapse Project Manager" }).click();
   await expect(members).toBeHidden();
   await projectManager.getByRole("button", { name: "Expand Project Manager" }).click();
@@ -319,6 +358,19 @@ try {
   await expect(formControls.getByRole("button", { name: "Text Box", exact: true })).toBeEnabled();
   await expect(propertyCategories.getByRole("tab", { name: "Methods" })).toBeEnabled();
   await expect(formTools.getByRole("button", { name: "Code Window" })).toBeEnabled();
+  await expect(dataEnvironmentTool).toBeEnabled();
+  await menu("View", "Data Environment");
+  const dataEnvironment = page.getByRole("dialog", { name: "Data Environment - demo.scx", exact: true });
+  await expect(dataEnvironment.getByText(/No bound cursors/)).toBeVisible();
+  await expect(page.locator("dialog[open]:modal")).toHaveCount(0);
+  await menubar.getByRole("menuitem", { name: "View", exact: true }).click();
+  await classicTheme.click();
+  await expect(dataEnvironment).toHaveCSS("font-family", /Tahoma/);
+  await menubar.getByRole("menuitem", { name: "View", exact: true }).click();
+  await modernTheme.click();
+  await expect(dataEnvironment).toHaveCSS("font-family", /-apple-system/);
+  await dataEnvironment.getByRole("button", { name: "Close Data Environment" }).click();
+  await expect(dataEnvironment).toBeHidden();
   await expect(standard.getByRole("button", { name: "Properties Window" })).toHaveAttribute("aria-pressed", "true");
   await expect(toolbarSave).toBeDisabled();
   await menu("View", /^Toolbars/);
@@ -351,6 +403,16 @@ try {
   await expect(caption).toBeHidden();
   await expect(left).toBeVisible();
   await propertyCategories.getByRole("tab", { name: "All" }).click();
+  await propertyFilter.fill("aNcHoR");
+  await expect(properties.getByLabel("Anchor", { exact: true })).toBeVisible();
+  await expect(caption).toBeHidden();
+  await propertyFilter.fill("LEFT");
+  await expect(left).toBeVisible();
+  await expect(top).toBeHidden();
+  await propertyFilter.fill("__no_property_match__");
+  await expect(properties.getByText("No matching properties.")).toBeVisible();
+  await propertyFilter.clear();
+  await expect(caption).toBeVisible();
   const propertiesPosition = await properties.boundingBox();
   await dragTo(properties.getByRole("heading", { name: "Properties - demo.scx" }), 900, 280);
   await expect.poll(async () => (await properties.boundingBox()).x).toBeLessThan(propertiesPosition.x);
@@ -674,6 +736,13 @@ try {
   await addMember("dialogs.vcx");
   await addMember("completion.scx");
   await addMember("broken.vcx");
+  await projectFilter.fill("O");
+  await expect(treeItem("completion.scx")).toBeVisible();
+  await expect(treeItem("dialogs.vcx")).toBeVisible();
+  await expect(treeItem("notes.txt")).toBeVisible();
+  await expect(treeItem("launch.prg")).toBeHidden();
+  await expect(projectFilterCount).toHaveText("4 of 5 files");
+  await projectFilter.clear();
   await treeItem("launch.prg").click();
   await expect(projectActions.getByRole("button", { name: "Run" })).toBeEnabled();
   await expect(page.locator("#member-path")).toHaveText(/launch\.prg$/);
@@ -1271,9 +1340,31 @@ try {
 
   // Selecting a Toolbox base class arms and cancels the matching Form Controls tool.
   await treeItem("completion.scx").click();
+  // Supply binding metadata to the UI while the designer endpoint exposes layout properties only.
+  const designerOpenRoute = "**/api/designer/open";
+  await page.route(designerOpenRoute, async (route) => {
+    const response = await route.fetch();
+    const snapshot = await response.json();
+    snapshot.cursors = [{ alias: "Clients", source: "customers.dbf", fields: ["ID", "Name"] }];
+    snapshot.objects.push({ row: 999, name: "ActiveCheck", class: "checkbox", properties: { controlsource: '"CLIENTS.Active"' } });
+    await route.fulfill({ response, json: snapshot });
+  });
   await memberModify.click();
   const completionForm = page.getByRole("dialog", { name: "Form Designer - completion.scx", exact: true });
   await expect(completionForm).toBeVisible();
+  await page.unroute(designerOpenRoute);
+  await dataEnvironmentTool.click();
+  const boundEnvironment = page.getByRole("dialog", { name: "Data Environment - completion.scx", exact: true });
+  await expect(boundEnvironment.getByText("customers.dbf")).toBeVisible();
+  await expect(boundEnvironment.getByRole("list", { name: "Fields in Clients", exact: true }).getByRole("listitem"))
+    .toHaveText(["ID", "Name", "Active"]);
+  const completionProperties = page.getByRole("dialog", { name: "Properties - completion.scx", exact: true });
+  await completionProperties.getByLabel("Object", { exact: true }).selectOption({ label: "ActiveCheck (checkbox)" });
+  const completionPropertyFilter = completionProperties.getByRole("textbox", { name: "Filter properties" });
+  await completionPropertyFilter.fill("CONTROLsource");
+  await expect(completionProperties.getByLabel("ControlSource", { exact: true })).toHaveValue("CLIENTS.Active");
+  await expect(completionProperties.getByLabel("Caption", { exact: true })).toBeHidden();
+  await completionPropertyFilter.clear();
   await menu("Tools", "Toolbox");
   await expect(toolbox).toBeVisible();
   await baseClasses.click();
@@ -1285,6 +1376,7 @@ try {
   await expect(controlLabel).toHaveAttribute("aria-pressed", "false");
   await toolbox.getByRole("button", { name: "Close Toolbox" }).click();
   await completionForm.getByRole("button", { name: "Close Form Designer" }).click();
+  await expect(boundEnvironment).toBeHidden();
 
   // Report Designer writes the band layout, and Preview uses the saved FRX.
   await newProjectFile("R", "summary.frx");

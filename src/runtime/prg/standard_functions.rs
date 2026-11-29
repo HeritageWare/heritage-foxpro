@@ -55,7 +55,16 @@ pub(super) fn arity(name: &str) -> Option<Library> {
         .or_else(|| array_arity(name))
         .or_else(|| {
             Some(match name {
-                "ISBLANK" | "FILETOSTR" | "FSIZE" => (1, 1),
+                "ISBLANK" | "FILETOSTR" | "FSIZE" | "SYSMETRIC" | "GETENV" | "WEXIST"
+                | "WVISIBLE" => (1, 1),
+                "ON" | "WFONT" => (1, 2),
+                "HOME" | "WCOLS" | "WROWS" | "WTITLE" | "WOUTPUT" | "WONTOP" | "WCHILD" => (0, 1),
+                "FONTMETRIC" | "MESSAGEBOX" => (1, 4),
+                "ADDPROPERTY" => (2, 3),
+                "REMOVEPROPERTY" => (2, 2),
+                "PEMSTATUS" => (3, 3),
+                "CURSORTOXML" => (2, 8),
+                "XMLTOCURSOR" => (1, 3),
                 "VARTYPE" | "FILE" | "DIRECTORY" | "FULLPATH" | "FIELD" | "SET" => (1, 2),
                 "EVL" => (2, 2),
                 "ICASE" => (2, 201),
@@ -69,7 +78,7 @@ pub(super) fn arity(name: &str) -> Option<Library> {
 }
 
 pub(super) fn read_only(name: &str) -> bool {
-    strings::arity(name).is_some()
+    (strings::arity(name).is_some() && name != "MLINE")
         || (math_arity(name).is_some() && name != "RAND")
         || matches!(
             name,
@@ -91,6 +100,11 @@ pub(super) fn read_only(name: &str) -> bool {
 #[derive(Clone, Default)]
 pub(super) struct StandardState {
     pub(super) settings: SetEnvironment,
+    pub(super) system_variables: std::collections::HashMap<String, Value>,
+    pub(super) extra_settings: std::collections::HashMap<String, String>,
+    pub(super) key_labels: std::collections::HashMap<String, String>,
+    pub(super) key_stack: Vec<std::collections::HashMap<String, String>>,
+    pub(super) menu_stack: Vec<String>,
     pub(super) last_error: Option<Error>,
     pub(super) class_libraries: Vec<(String, Arc<str>)>,
     pub(super) procedures: Vec<(String, Arc<super::ProgramFrame>)>,
@@ -99,12 +113,31 @@ pub(super) struct StandardState {
 }
 
 impl Runtime<'_, '_, '_> {
-    pub(super) fn file_workspace(&self, line: usize) -> Result<PathBuf, Error> {
-        let root = self
-            .files
+    fn workspace_root(&self) -> Option<&Path> {
+        self.files
             .as_ref()
             .map(|files| files.root())
             .or_else(|| self.host.as_deref().and_then(|host| host.file_workspace()))
+    }
+
+    fn home(&self, location: i32) -> Value {
+        let root = self.workspace_root().unwrap_or_else(|| Path::new("."));
+        let path = match location {
+            2 => root.join("samples"),
+            4 => root.join("graphics"),
+            7 => root.join("appdata"),
+            _ => root.to_path_buf(),
+        };
+        let mut path = path.to_string_lossy().into_owned();
+        if !path.ends_with(std::path::MAIN_SEPARATOR) {
+            path.push(std::path::MAIN_SEPARATOR);
+        }
+        character(path)
+    }
+
+    pub(super) fn file_workspace(&self, line: usize) -> Result<PathBuf, Error> {
+        let root = self
+            .workspace_root()
             .ok_or_else(|| Error::new(line, "file access requires a scoped directory"))?;
         let default = &self.standard.settings.default_directory;
         if default.is_empty() {
@@ -171,6 +204,11 @@ impl Runtime<'_, '_, '_> {
             )
             .expect("registered function")
             .map_err(|err| Error::new(line, err))?;
+            if name == "MLINE" {
+                let offset =
+                    memo_line_offset(&args, usize::from(self.standard.settings.memo_width));
+                self.store("_MLINE", Value::Number(offset as f64));
+            }
             let value = match result {
                 StdVal::Character(value) => {
                     self.string_work(value.len(), line)?;
@@ -198,7 +236,13 @@ impl Runtime<'_, '_, '_> {
                 .and_then(Value::try_from)
                 .map_err(fail);
         }
-        self.file_function(name, &values, line)
+        match name {
+            "ADDPROPERTY" | "REMOVEPROPERTY" | "PEMSTATUS" => {
+                self.object_function(name, &values, line)
+            }
+            "CURSORTOXML" | "XMLTOCURSOR" => self.xml_function(name, &values, line),
+            _ => self.file_function(name, &values, line),
+        }
     }
 
     fn update_calendar(&mut self) {
@@ -241,6 +285,58 @@ impl Runtime<'_, '_, '_> {
         let io = |error: std::io::Error| Error::new(line, format!("{name}: {error}"));
         let invalid = || args.invalid();
         Ok(match name {
+            "HOME" => self.home(args.optional(0)?.unwrap_or_default()),
+            "GETENV" => character(std::env::var(args.text(0)?).unwrap_or_default()),
+            "ON" => {
+                let key = values.get(1).map(|_| args.text(1)).transpose()?;
+                match args.text(0)?.trim_ascii().to_ascii_uppercase().as_str() {
+                    "ERROR" => character(
+                        self.handlers
+                            .on_error
+                            .as_ref()
+                            .map(|handler| Arc::clone(&handler.source))
+                            .unwrap_or_default(),
+                    ),
+                    "KEY" => character(
+                        key.and_then(|key| self.standard.key_labels.get(&key.to_ascii_uppercase()))
+                            .map_or("", String::as_str),
+                    ),
+                    _ => character(""),
+                }
+            }
+            "FONTMETRIC" => return self.font_metric(args),
+            "SYSMETRIC" => {
+                const METRICS: [u16; 34] = [
+                    1280, 800, 4, 4, 17, 17, 17, 17, 22, 1, 1, 4, 4, 17, 17, 1280, 778, 0, 1, 19,
+                    1280, 800, 0, 0, 0, 0, 0, 0, 22, 1, 1, 0, 0, 22,
+                ];
+                let index = args.integer::<i32>(0)?.saturating_sub(1) as usize;
+                Value::Number(f64::from(METRICS.get(index).copied().unwrap_or_default()))
+            }
+            "MESSAGEBOX" => {
+                let mode = args.optional::<u32>(1)?.unwrap_or_default();
+                if values.len() >= 3 {
+                    args.text(2)?;
+                }
+                if values.len() == 4 {
+                    args.integer::<u32>(3)?;
+                }
+                let buttons: &[u8] = match mode & 15 {
+                    1 => &[1, 2],
+                    2 => &[3, 4, 5],
+                    3 => &[6, 7, 2],
+                    4 => &[6, 7],
+                    5 => &[4, 2],
+                    6 => &[2, 10, 11],
+                    _ => &[1],
+                };
+                let index = ((mode >> 8) & 3) as usize;
+                Value::Number(f64::from(*buttons.get(index).unwrap_or(&buttons[0])))
+            }
+            "WCOLS" | "WROWS" | "WTITLE" | "WEXIST" | "WVISIBLE" | "WOUTPUT" | "WONTOP"
+            | "WCHILD" | "WFONT" => {
+                return self.window_function(name, args);
+            }
             "VARTYPE" => {
                 let kind = args.values[0].clone();
                 let null_type = args.values.get(1).map(|_| args.flag(1)).transpose()?;
@@ -376,6 +472,96 @@ impl Runtime<'_, '_, '_> {
         })
     }
 
+    fn window_function(&mut self, name: &str, args: Args<'_>) -> Result<Value, Error> {
+        let index = usize::from(name == "WFONT");
+        let window = args
+            .values
+            .get(index)
+            .map(|_| args.text(index))
+            .transpose()?;
+        let exists = window.is_some_and(|name| {
+            name.trim_ascii().eq_ignore_ascii_case("SCREEN")
+                || name.trim_ascii().eq_ignore_ascii_case("_SCREEN")
+        });
+        let is_screen = exists || window.is_none_or(|name| name.trim_ascii().is_empty());
+        if name == "WEXIST" {
+            return Ok(Value::Logical(exists));
+        }
+        let property = |this: &mut Self, property: &str| {
+            let Some(Value::Object(id)) = this.system_variable("_SCREEN", args.line)? else {
+                unreachable!("screen object");
+            };
+            this.objects.get(id, property, args.line)
+        };
+        Ok(match name {
+            "WCOLS" => Value::Number(if is_screen { 120.0 } else { 0.0 }),
+            "WROWS" => Value::Number(if is_screen { 40.0 } else { 0.0 }),
+            "WTITLE" if is_screen => property(self, "CAPTION")?,
+            "WTITLE" | "WCHILD" => character(""),
+            "WVISIBLE" => Value::Logical(
+                is_screen && matches!(property(self, "VISIBLE")?, Value::Logical(true)),
+            ),
+            "WOUTPUT" | "WONTOP" if window.is_none() => character("_SCREEN"),
+            "WOUTPUT" | "WONTOP" => Value::Logical(is_screen),
+            "WFONT" => match args.integer::<u8>(0)? {
+                1 => property(self, "FONTNAME")?,
+                2 => property(self, "FONTSIZE")?,
+                3 => character("N"),
+                _ => return Err(args.invalid()),
+            },
+            _ => unreachable!("registered window function"),
+        })
+    }
+
+    fn font_metric(&self, args: Args<'_>) -> Result<Value, Error> {
+        let attribute = args.integer::<u8>(0)?;
+        if args.values.len() >= 2 {
+            args.text(1)?;
+        }
+        let size = match args.values.get(2) {
+            Some(Value::Number(size)) if (1.0..=512.0).contains(size) => *size,
+            None => 8.0,
+            _ => return Err(args.invalid()),
+        };
+        let style = if args.values.len() == 4 {
+            args.text(3)?.to_ascii_uppercase()
+        } else {
+            String::new()
+        };
+        // Attribute ordering follows the VFP 9 SP2 Help FONTMETRIC table.
+        // The headless 96-DPI profile uses one baseline face.
+        let scale = |metric: f64| (metric * size / 8.0).round();
+        let ascent = scale(11.0);
+        let descent = scale(2.0).max(1.0);
+        Ok(Value::Number(match attribute {
+            1 => ascent + descent,
+            2 => ascent,
+            3 => descent,
+            4 => scale(2.0),
+            5 => 0.0,
+            6 => scale(6.0),
+            7 => scale(12.0),
+            8 => {
+                if style.contains('B') {
+                    700.0
+                } else {
+                    400.0
+                }
+            }
+            9 => f64::from(u8::from(style.contains('I'))),
+            10 => f64::from(u8::from(style.contains('U'))),
+            11 => f64::from(u8::from(style.contains(['-', '–']))),
+            12 => 32.0,
+            13 => 255.0,
+            14 => 63.0,
+            15 => 32.0,
+            16 => 39.0,
+            17 | 18 => 0.0,
+            19 | 20 => 96.0,
+            _ => return Err(args.invalid()),
+        }))
+    }
+
     fn set_query(&self, name: &str, mode: u8) -> Value {
         let name = name.trim().to_ascii_uppercase();
         let data = self.data.lock();
@@ -410,6 +596,18 @@ impl Runtime<'_, '_, '_> {
                 .map(|(path, _)| path.as_str())
                 .collect::<Vec<_>>()
                 .join(","),
+            ("STATUS" | "STATUS BAR" | "RESOURCE" | "NOTIFY" | "SYSMENU", 0) => {
+                let name = if name == "STATUS" {
+                    "STATUS BAR"
+                } else {
+                    &name
+                };
+                self.standard
+                    .extra_settings
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(|| "ON".to_owned())
+            }
             _ => settings.query_set(&name, mode),
         };
         character(value)
@@ -419,9 +617,21 @@ impl Runtime<'_, '_, '_> {
         let io = |error: std::io::Error| Error::new(args.line, error.to_string());
         let len = args.values.len();
         Ok(match args.integer::<u32>(0)? {
-            5 if len == 1 => {
-                path_value(filesys::sys_5(&self.file_workspace(args.line)?).map_err(io)?)
+            0 if len == 1 => {
+                let machine = std::env::var("COMPUTERNAME")
+                    .or_else(|_| std::env::var("HOSTNAME"))
+                    .unwrap_or_default();
+                let user = std::env::var("USERNAME")
+                    .or_else(|_| std::env::var("USER"))
+                    .unwrap_or_default();
+                character(format!("{machine} # {user}"))
             }
+            5 if len == 1 => match self.workspace_root() {
+                Some(root) => path_value(filesys::sys_5(root).map_err(io)?),
+                None => character("."),
+            },
+            16 if len <= 2 => self.program_info(true, args.optional(1)?),
+            2004 if len == 1 => self.home(1),
             15 if len == 3 => character(decode_windows_1252(&filesys::sys_15(
                 &args.bytes(1)?,
                 &args.bytes(2)?,
@@ -445,7 +655,11 @@ impl Runtime<'_, '_, '_> {
                 )
             }
             2003 if len == 1 => {
-                path_value(filesys::sys_2003(&self.file_workspace(args.line)?).map_err(io)?)
+                if self.workspace_root().is_some() {
+                    path_value(filesys::sys_2003(&self.file_workspace(args.line)?).map_err(io)?)
+                } else {
+                    character(".")
+                }
             }
             2007 if len >= 2 => character(filesys::sys_2007(
                 &args.bytes(1)?,
@@ -454,7 +668,11 @@ impl Runtime<'_, '_, '_> {
             )),
             2015 if len == 1 => character(filesys::sys_2015()),
             2023 if len == 1 => {
-                path_value(filesys::sys_2023(&self.file_workspace(args.line)?).map_err(io)?)
+                if self.workspace_root().is_some() {
+                    path_value(filesys::sys_2023(&self.file_workspace(args.line)?).map_err(io)?)
+                } else {
+                    path_value(std::env::temp_dir())
+                }
             }
             2029 if len == 1 => {
                 let data = self.data.lock();
@@ -555,7 +773,7 @@ impl Runtime<'_, '_, '_> {
             }
             let cols = cols.unwrap_or(0);
             let variable = match scope {
-                ArrayScope::Existing => self.variable(&target.name),
+                ArrayScope::Existing => self.variable_binding(&target.name),
                 ArrayScope::Local => self
                     .variables
                     .get(&target.name)
@@ -567,6 +785,9 @@ impl Runtime<'_, '_, '_> {
                 ArrayScope::Public => self.inherited.get(&target.name),
             };
             if let Some(variable) = variable {
+                if let Some(reservation) = &variable.reservation {
+                    reservation.set(false);
+                }
                 let mut value = variable.value.borrow_mut();
                 if let Value::Array(array) = &mut *value {
                     Arc::make_mut(array)
@@ -1004,21 +1225,62 @@ fn path_value(path: PathBuf) -> Value {
     character(path.to_string_lossy().into_owned())
 }
 
+fn memo_line_offset(arguments: &[StdVal], width: usize) -> usize {
+    let [StdVal::Character(text), number, tail @ ..] = arguments else {
+        return 0;
+    };
+    let integer = |argument: &StdVal| match argument {
+        StdVal::Number(number) => (*number as i64).max(0) as usize,
+        StdVal::Currency(amount) => (amount / 10_000).max(0) as usize,
+        _ => 0,
+    };
+    let count = integer(number);
+    let start = tail.first().map_or(0, integer);
+    let byte_offset = |text: &str, characters| {
+        text.char_indices()
+            .nth(characters)
+            .map_or(text.len(), |(offset, _)| offset)
+    };
+    let start_byte = byte_offset(text, start);
+    let mut remaining = &text[start_byte..];
+    for _ in 0..count {
+        if remaining.is_empty() {
+            break;
+        }
+        let limit = byte_offset(remaining, width);
+        let next = if let Some(cr) = remaining[..limit].find('\r') {
+            cr + 1 + usize::from(remaining[cr + 1..].starts_with('\n'))
+        } else if let Some(tail) = remaining[limit..].strip_prefix('\r') {
+            limit + 1 + usize::from(tail.starts_with('\n'))
+        } else if limit == remaining.len() {
+            limit
+        } else if remaining[limit..].starts_with(' ') {
+            limit + 1
+        } else if let Some(space) = remaining[..limit].rfind(' ').filter(|&space| space != 0) {
+            space + 1
+        } else {
+            limit
+        };
+        remaining = &remaining[next..];
+    }
+    text[..text.len() - remaining.len()].chars().count()
+}
+
 fn on_off(value: bool) -> &'static str {
     if value { "ON" } else { "OFF" }
 }
 
-struct Args<'a> {
-    values: &'a [Value],
-    line: usize,
+pub(super) struct Args<'a> {
+    pub(super) values: &'a [Value],
+    pub(super) line: usize,
 }
 
 impl Args<'_> {
-    fn invalid(&self) -> Error {
+    pub(super) fn invalid(&self) -> Error {
         Error::new(self.line, "invalid function argument")
     }
 
-    fn text(&self, index: usize) -> Result<&str, Error> {
+    pub(super) fn text(&self, index: usize) -> Result<&str, Error> {
         match self.values.get(index) {
             Some(Value::Character(text)) => Ok(text),
             _ => Err(self.invalid()),
@@ -1050,14 +1312,14 @@ impl Args<'_> {
         }
     }
 
-    fn optional<T: TryFrom<i64>>(&self, index: usize) -> Result<Option<T>, Error> {
+    pub(super) fn optional<T: TryFrom<i64>>(&self, index: usize) -> Result<Option<T>, Error> {
         self.values
             .get(index)
             .map(|_| self.integer(index))
             .transpose()
     }
 
-    fn area(&self, data: &super::State) -> Result<Option<u16>, Error> {
+    pub(super) fn area(&self, data: &super::State) -> Result<Option<u16>, Error> {
         Ok(match self.values.first() {
             None => Some(data.active),
             Some(Value::Character(alias)) => data.alias_number(alias),

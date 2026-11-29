@@ -77,7 +77,7 @@
       {"label": "Grid Lines", "status": "pending", "context": "browse"},
       null,
       {"label": "Tab Order", "status": "partial", "note": "Orders the form's controls by list with Move Up and Move Down, and saves their TabIndex. Interactive (click) ordering is pending.", "action": "tab-order", "context": "designer", "icon": "tab-order"},
-      {"label": "Data Environment", "status": "pending", "context": "designer", "icon": "data-environment"},
+      {"label": "Data Environment", "status": "partial", "note": "Opens a read-only view of cursors and fields supplied by the form's designer metadata.", "action": "data-environment", "context": "designer", "icon": "data-environment"},
       {"label": "Properties", "status": "partial", "note": "Opens and focuses the Properties window.", "action": "properties", "context": "designer", "icon": "properties"},
       {"label": "Code", "status": "partial", "note": "Opens the selected object's event or method in the Code Editor. Saving stores the procedure in the form's SCX/SCT.", "action": "code-window", "context": "designer", "icon": "code-window"},
       {"label": "Form Controls Toolbar", "status": "partial", "note": "Shows or hides the Form Controls toolbar.", "action": "toggle-form-controls", "context": "designer", "icon": "form-controls"},

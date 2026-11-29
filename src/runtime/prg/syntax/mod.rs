@@ -191,10 +191,9 @@ impl Function {
             | Self::Used
             | Self::SelectedArea
             | Self::ErrorNumber
-            | Self::ProgramName
             | Self::Table(_)
             | Self::File(File::Error) => 0..=0,
-            Self::Message | Self::LineNumber => 0..=1,
+            Self::Message | Self::LineNumber | Self::ProgramName => 0..=1,
             Self::DoDefault => 0..=26,
             Self::CreateObject => 1..=27,
             Self::NewObject => 2..=28,
@@ -356,6 +355,17 @@ pub(super) struct StandardStatement {
 }
 
 pub(super) enum StandardCommand {
+    Private(NameSelection),
+    Public(Vec<String>),
+    ReleaseVariables(NameSelection),
+    Session(SessionCommand),
+    CreateCursor,
+    SetText(String, String),
+    SetDirectory {
+        path: bool,
+        expression: Expr,
+        additive: bool,
+    },
     Set(commands::SetAction),
     SetLibrary {
         class: bool,
@@ -370,6 +380,61 @@ pub(super) enum StandardCommand {
     Assert(commands::AssertSpec),
     Wait(commands::WaitSpec),
     Zap(commands::ZapSpec),
+}
+
+pub(super) enum NameSelection {
+    Names(Vec<String>),
+    All,
+    Like(String),
+    Except(String),
+}
+
+impl NameSelection {
+    pub(super) fn matches(&self, name: &str) -> bool {
+        match self {
+            Self::Names(names) => names.iter().any(|candidate| candidate == name),
+            Self::All => true,
+            Self::Like(pattern) => wildcard_name(pattern, name),
+            Self::Except(pattern) => !wildcard_name(pattern, name),
+        }
+    }
+}
+
+fn wildcard_name(pattern: &str, name: &str) -> bool {
+    let pattern = pattern.as_bytes();
+    let name = name.as_bytes();
+    let (mut p, mut n) = (0, 0);
+    let mut star = None;
+    while n < name.len() {
+        match pattern.get(p) {
+            Some(&byte) if byte == b'?' || byte.eq_ignore_ascii_case(&name[n]) => {
+                p += 1;
+                n += 1;
+            }
+            Some(b'*') => {
+                p += 1;
+                star = Some((p, n));
+            }
+            _ => {
+                let Some((after_star, consumed)) = star else {
+                    return false;
+                };
+                p = after_star;
+                n = consumed + 1;
+                star = Some((p, n));
+            }
+        }
+    }
+    pattern[p..].iter().all(|&byte| byte == b'*')
+}
+
+pub(super) enum SessionCommand {
+    Clear(String),
+    Close(String, bool),
+    Release(String, String),
+    Key { push: bool, modifier: bool },
+    Menu { push: bool, name: String },
+    OnKey(String, String),
 }
 
 pub(super) enum Command {

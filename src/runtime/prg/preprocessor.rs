@@ -1,8 +1,9 @@
 //! Bounded conditional compilation and textual substitution before PRG lexing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use super::{Error, ProjectHost};
+use super::syntax::{self, Expr, ExprKind, Function, Value};
+use super::{CommandSession, Error, ProjectHost};
 
 const MAX_BYTES: usize = 1024 * 1024;
 const MAX_DEPTH: usize = 16;
@@ -77,23 +78,36 @@ impl Pass<'_> {
                 continue;
             }
             if let Some(rest) = text.trim_ascii_start().strip_prefix('#') {
-                let (directive, args) = head(rest.trim_ascii_start());
+                let (directive, args) = head(rest[..code_end(rest)].trim_ascii());
                 let directive = directive.to_ascii_uppercase();
-                let args = args[..code_end(args)].trim_ascii();
                 match directive.as_str() {
-                    "IFDEF" | "IFNDEF" => {
-                        let key = identifier(args)
-                            .ok_or_else(|| error("expected a preprocessor identifier"))?;
+                    "IF" | "IFDEF" | "IFNDEF" => {
                         if conditions.len() == MAX_DEPTH {
                             return Err(error("preprocessor conditional depth exceeded"));
                         }
-                        let branch = self.definitions.contains_key(&key) == (directive == "IFDEF");
+                        let branch = if directive == "IF" {
+                            active && self.test(args, line)?
+                        } else {
+                            let key = identifier(args)
+                                .ok_or_else(|| error("expected a preprocessor identifier"))?;
+                            self.definitions.contains_key(&key) == (directive == "IFDEF")
+                        };
                         conditions.push(Condition {
                             parent: active,
                             branch,
                             alternate: false,
                         });
                         active &= branch;
+                    }
+                    "ELIF" => {
+                        let condition = conditions
+                            .last_mut()
+                            .ok_or_else(|| error("unexpected #ELIF"))?;
+                        if condition.alternate {
+                            return Err(error("unexpected #ELIF after #ELSE"));
+                        }
+                        active = condition.parent && !condition.branch && self.test(args, line)?;
+                        condition.branch |= active;
                     }
                     "ELSE" => {
                         let condition = conditions
@@ -132,11 +146,8 @@ impl Pass<'_> {
                         self.definitions.remove(&key);
                     }
                     "INCLUDE" => {
-                        let path = args
-                            .strip_prefix('"')
-                            .and_then(|path| path.strip_suffix('"'))
-                            .filter(|path| !path.is_empty() && !path.contains('"'))
-                            .ok_or_else(|| error("expected a quoted include file"))?;
+                        let path = include_path(args)
+                            .ok_or_else(|| error("expected an include file name"))?;
                         let include = self
                             .host
                             .as_deref_mut()
@@ -169,6 +180,33 @@ impl Pass<'_> {
             return Err(Error::new(1, "missing #ENDIF"));
         }
         Ok(())
+    }
+
+    fn test(&self, source: &str, line: usize) -> Result<bool, Error> {
+        let error = |message: &str| Error::new(line, message);
+        let source = self.substitute(source, line, 0, 4096)?;
+        let expression = syntax::parse_expression(&source, &HashSet::new())
+            .map_err(|problem| error(problem.message()))?;
+        if !constant_expression(&expression) {
+            return Err(error("#IF requires a compile-time expression"));
+        }
+        let program = syntax::parse("")?;
+        let value = CommandSession::default()
+            .with_runtime(
+                "",
+                &program,
+                None,
+                None,
+                &mut std::io::sink(),
+                None,
+                |runtime| runtime.eval(&expression),
+            )
+            .map_err(|problem| error(problem.message()))?;
+        match value {
+            Value::Logical(value) => Ok(value),
+            Value::Number(value) => Ok(value != 0.0),
+            _ => Err(error("#IF requires a numeric or logical condition")),
+        }
     }
 
     fn substitute(
@@ -215,6 +253,56 @@ impl Pass<'_> {
         }
         Ok(out)
     }
+}
+
+fn constant_expression(expression: &Expr) -> bool {
+    match &expression.kind {
+        ExprKind::Literal(_) => true,
+        ExprKind::Grouped(inner) | ExprKind::Unary(_, inner) => constant_expression(inner),
+        ExprKind::Binary(_, left, right) => constant_expression(left) && constant_expression(right),
+        ExprKind::Call(function, arguments) => {
+            matches!(
+                function,
+                Function::Len
+                    | Function::Asc
+                    | Function::Chr
+                    | Function::Upper
+                    | Function::Lower
+                    | Function::Alltrim
+                    | Function::Ltrim
+                    | Function::Rtrim
+                    | Function::Val
+                    | Function::Empty
+                    | Function::Isnull
+                    | Function::Nvl
+                    | Function::Abs
+                    | Function::Int
+                    | Function::Iif
+            ) && arguments.iter().all(constant_expression)
+        }
+        ExprKind::Builtin(name, arguments) => {
+            matches!(name.as_str(), "VERSION" | "OS") && arguments.iter().all(constant_expression)
+        }
+        _ => false,
+    }
+}
+
+fn include_path(args: &str) -> Option<&str> {
+    let path = if quoted(args).is_some() {
+        let first = args.chars().next()?;
+        let last = if first == '[' { ']' } else { first };
+        let path = args.strip_prefix(first)?.strip_suffix(last)?;
+        if path.contains(last) {
+            return None;
+        }
+        path
+    } else {
+        if args.contains(char::is_whitespace) {
+            return None;
+        }
+        args
+    };
+    (!path.is_empty()).then_some(path)
 }
 
 fn head(text: &str) -> (&str, &str) {

@@ -128,7 +128,7 @@
       case "run-form": return state.designerRunnable;
       case "run-current": return state.canRunCurrent;
       case "browse": return state.table;
-      case "properties": case "properties-toggle": return state.designer;
+      case "properties": case "properties-toggle": case "data-environment": return state.designer;
       case "toggle-form-controls": case "layout-toolbar": return state.designer;
       case "tab-order": return state.designerControls;
       case "designer-delete": return state.designerSelection;

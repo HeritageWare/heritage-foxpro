@@ -41,9 +41,9 @@
 //! [CHR]: https://www.vfphelp.com/vfp9/_5wn12ppum.htm
 //! [CPCONVERT]: https://www.vfphelp.com/vfp9/_5wn12ppyw.htm
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -450,7 +450,7 @@ impl CommandSession {
         self.procedural.inherited = self
             .variables
             .into_iter()
-            .filter(|(_, variable)| !variable.local)
+            .filter(|(_, variable)| !variable.local && variable.is_defined())
             .map(|(name, variable)| (name, variable.value.borrow().clone()))
             .collect();
         self.procedural.startup_work_left = Some(self.string_work_left);
@@ -529,7 +529,12 @@ impl CommandSession {
             output,
             host,
             files,
+            file_handles: HashSet::new(),
             program: frame,
+            execution_stack: vec![(
+                Arc::clone(&self.program_name),
+                Arc::clone(&self.program_name),
+            )],
             objects: std::mem::take(&mut self.procedural.objects),
             object_method: None,
             procedure: Arc::clone(&self.program_name),
@@ -582,6 +587,7 @@ impl CommandSession {
 
 struct Variable {
     local: bool,
+    reservation: Option<Cell<bool>>,
     value: Rc<RefCell<Value>>,
 }
 
@@ -589,8 +595,12 @@ impl Variable {
     fn new(local: bool, value: Value) -> Self {
         Self {
             local,
+            reservation: None,
             value: Rc::new(RefCell::new(value)),
         }
+    }
+    fn is_defined(&self) -> bool {
+        !self.reservation.as_ref().is_some_and(Cell::get)
     }
 }
 
@@ -642,7 +652,9 @@ struct Runtime<'out, 'host, 'form> {
     files: Option<FileIo>,
     variables: HashMap<String, Variable>,
     inherited: HashMap<String, Variable>,
+    file_handles: HashSet<i64>,
     callers: Vec<HashMap<String, Variable>>,
+    execution_stack: Vec<(Arc<str>, Arc<str>)>,
     program: Arc<ProgramFrame>,
     objects: Objects,
     object_method: Option<MethodContext>,
@@ -825,6 +837,11 @@ impl<'form> Runtime<'_, '_, 'form> {
     }
 
     fn variable(&self, name: &str) -> Option<&Variable> {
+        self.variable_binding(name)
+            .filter(|variable| variable.is_defined())
+    }
+
+    fn variable_binding(&self, name: &str) -> Option<&Variable> {
         self.variables
             .get(name)
             .or_else(|| {
@@ -837,8 +854,22 @@ impl<'form> Runtime<'_, '_, 'form> {
     }
 
     fn store(&mut self, name: &str, value: Value) {
-        if let Some(variable) = self.variable(name) {
+        let system = matches!(name, "_TALLY" | "_PAGENO" | "_MLINE");
+        if system {
+            self.standard
+                .system_variables
+                .insert(name.to_owned(), value.clone());
+        }
+        if let Some(variable) = self.variable_binding(name) {
+            if let Some(reservation) = &variable.reservation {
+                reservation.set(false);
+            }
             *variable.value.borrow_mut() = value;
+        } else if system {
+            self.callers
+                .first_mut()
+                .unwrap_or(&mut self.variables)
+                .insert(name.to_owned(), Variable::new(false, value));
         } else {
             self.variables
                 .insert(name.to_owned(), Variable::new(false, value));
@@ -941,7 +972,7 @@ impl<'form> Runtime<'_, '_, 'form> {
                 }
             }
             Command::Dimension(scope, targets) => self.dimension(*scope, targets, line)?,
-            Command::Standard(statement) => self.standard_command(&statement.command, line)?,
+            Command::Standard(statement) => self.standard_command(statement, line)?,
             Command::Scan(scope, body) => return self.scan_block(scope, body, line),
             Command::Text(options, body) => self.text_block(options, body, line)?,
             Command::With(expression, body) => {
@@ -1039,7 +1070,7 @@ impl<'form> Runtime<'_, '_, 'form> {
             }
             Command::Raise(value, detail) => return self.raise(value, detail.as_ref(), line),
             Command::OnError(handler) => {
-                self.register_handler(handler.as_ref());
+                self.register_handler(handler.as_ref(), line);
             }
             Command::Retry => return self.retry(line),
             Command::Try {
@@ -1103,7 +1134,19 @@ impl<'form> Runtime<'_, '_, 'form> {
             Command::Pack => self.edit_table(Edit::Pack, line)?,
             Command::Sql(source) => self.select_cursor(source, line)?,
             Command::Dynamic(source) => return self.dynamic_command(source, line),
-            Command::Index(expr, source, target) => self.index_on(expr, source, target, line)?,
+            Command::Index(expr, source, target) => {
+                let data = self.data.lock();
+                let in_memory = data
+                    .areas
+                    .get(&data.active)
+                    .and_then(|area| area.disk.as_ref())
+                    .is_some_and(|disk| disk.path.as_os_str().is_empty());
+                drop(data);
+                if in_memory {
+                    return Err(Error::new(line, "INDEX ON requires a disk-backed table"));
+                }
+                self.index_on(expr, source, target, line)?;
+            }
             Command::SetOrder(name) => self.set_order(name.as_deref(), line)?,
             Command::Seek(expr) => {
                 self.flush_selected_row(line)?;
@@ -1277,7 +1320,7 @@ impl<'form> Runtime<'_, '_, 'form> {
                 self.callers
                     .iter()
                     .flat_map(|frame| frame.iter())
-                    .filter(|(_, variable)| !variable.local),
+                    .filter(|(_, variable)| !variable.local && variable.is_defined()),
             )
             .chain(&self.variables)
             .collect();
@@ -1286,7 +1329,7 @@ impl<'form> Runtime<'_, '_, 'form> {
             last_message: self.handlers.last_message.take(),
             inherited: visible
                 .iter()
-                .filter(|(_, variable)| !variable.local)
+                .filter(|(_, variable)| !variable.local && variable.is_defined())
                 .map(|(name, variable)| ((*name).clone(), variable.value.borrow().clone()))
                 .collect(),
             startup_work_left: Some(self.string_work_left),
@@ -1326,6 +1369,7 @@ impl<'form> Runtime<'_, '_, 'form> {
                 Argument::Reference(name, line) => self
                     .variable(name)
                     .map(|var| Variable {
+                        reservation: None,
                         local: true,
                         value: Rc::clone(&var.value),
                     })
@@ -1573,6 +1617,8 @@ impl<'form> Runtime<'_, '_, 'form> {
             .collect();
         self.callers
             .push(std::mem::replace(&mut self.variables, frame));
+        self.execution_stack
+            .push((Arc::from(name), Arc::clone(&self.program.name)));
         let previous_name = std::mem::replace(&mut self.procedure, Arc::from(name));
         let previous_line = std::mem::replace(&mut self.procedure_line, declaration_line);
         if let Some(debug) = &mut self.debug {
@@ -1585,6 +1631,7 @@ impl<'form> Runtime<'_, '_, 'form> {
         self.procedure = previous_name;
         self.procedure_line = previous_line;
         self.variables = self.callers.pop().expect("routine has a caller");
+        self.execution_stack.pop();
         match result? {
             Flow::Return(value) => Ok(value),
             Flow::Next => Ok(Value::Logical(true)),
@@ -1780,15 +1827,16 @@ impl<'form> Runtime<'_, '_, 'form> {
                 {
                     return Ok(value);
                 }
-                self.variable(name)
-                    .map(|var| var.value.borrow().clone())
-                    .ok_or_else(|| {
-                        Error::vfp(
-                            line,
-                            VARIABLE_NOT_FOUND,
-                            format!("undefined memory variable {name}"),
-                        )
-                    })
+                if let Some(variable) = self.variable(name) {
+                    return Ok(variable.value.borrow().clone());
+                }
+                self.system_variable(name, line)?.ok_or_else(|| {
+                    Error::vfp(
+                        line,
+                        VARIABLE_NOT_FOUND,
+                        format!("undefined memory variable {name}"),
+                    )
+                })
             }
             ExprKind::Unary(op, arg) => match (op, self.eval(arg)?) {
                 (_, Value::Null) => Ok(Value::Null),
@@ -1883,6 +1931,7 @@ impl<'form> Runtime<'_, '_, 'form> {
                     };
                     let argument = if let Some(variable) = reference {
                         Variable {
+                            reservation: None,
                             local: true,
                             value: Rc::clone(&variable.value),
                         }
@@ -2029,7 +2078,22 @@ impl<'form> Runtime<'_, '_, 'form> {
                     .map(|arg| self.eval(arg))
                     .collect::<Result<Vec<_>, _>>()?;
                 let files = self.files.as_mut().expect("checked above");
-                return files.call(function, &values, line);
+                let result = files.call(function, &values, line)?;
+                match (function, &result) {
+                    (
+                        syntax::FileFunction::Open | syntax::FileFunction::Create,
+                        Value::Number(handle),
+                    ) if *handle >= 0.0 => {
+                        self.file_handles.insert(*handle as i64);
+                    }
+                    (syntax::FileFunction::Close, Value::Logical(true)) => {
+                        if let Value::Number(handle) = values[0] {
+                            self.file_handles.remove(&(handle as i64));
+                        }
+                    }
+                    _ => {}
+                }
+                return Ok(result);
             }
             Function::Alias => {
                 let data = self.data.lock();
@@ -2124,10 +2188,15 @@ impl<'form> Runtime<'_, '_, 'form> {
                         Value::Null => "X",
                         Value::Object(_) | Value::FormObject(..) | Value::Exception(_) => "O",
                     }
-                } else if self.form_method.as_ref().is_some_and(|form| {
-                    name == "_VFP.ACTIVEFORM" && !form.host.released()
-                        || name == "THISFORM.PARENT" && form.host.parent(FormObject::ROOT).is_some()
-                }) {
+                } else if matches!(name.as_str(), "_TALLY" | "_PAGENO" | "_MLINE") {
+                    "N"
+                } else if matches!(name.as_str(), "_SCREEN" | "_VFP")
+                    || self.form_method.as_ref().is_some_and(|form| {
+                        name == "_VFP.ACTIVEFORM" && !form.host.released()
+                            || name == "THISFORM.PARENT"
+                                && form.host.parent(FormObject::ROOT).is_some()
+                    })
+                {
                     "O"
                 } else {
                     "U"
@@ -2576,9 +2645,11 @@ USE
             output: &mut Vec::new(),
             host: Some(&mut InvalidTable),
             files: None,
+            file_handles: HashSet::new(),
             variables: HashMap::new(),
             inherited: HashMap::new(),
             callers: Vec::new(),
+            execution_stack: Vec::new(),
             program: Arc::new(ProgramFrame::new("", Arc::from(""), HashMap::new())),
             objects: Objects::default(),
             object_method: None,

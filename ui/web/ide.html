@@ -169,7 +169,13 @@
           </div>
           <div id="project-panel" class="pm-panel">
             <div class="pm-main">
-              <ul id="member-tree" class="tree" role="tree" aria-label="Project members"></ul>
+              <div class="pm-members">
+                <div class="pm-filter-row">
+                  <input id="project-filter" class="win-input quick-filter" type="text" aria-label="Filter project members" aria-controls="member-tree" placeholder="Filter files…" autocomplete="off" spellcheck="false">
+                  <output id="project-filter-count" for="project-filter" role="status" aria-atomic="true"></output>
+                </div>
+                <ul id="member-tree" class="tree" role="tree" aria-label="Project members"></ul>
+              </div>
               <div id="project-actions" class="pm-buttons" role="group" aria-label="Project actions">
                 <button type="button" class="win-button" id="project-new" data-toolbar-action="project-new">New…</button>
                 <button type="button" class="win-button" data-toolbar-action="project-add">Add…</button>
@@ -196,7 +202,7 @@
           </div>
         </header>
         <div class="mdi-body command-body">
-          <textarea id="command-input" aria-label="Visual FoxPro command" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off"></textarea>
+          <textarea id="command-input" aria-label="Visual FoxPro command" aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown Control+L" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off"></textarea>
         </div>
       </dialog>
 
@@ -234,6 +240,7 @@
             <button type="button" role="tab" disabled title="Favorites are pending">Favorites</button>
           </div>
           <div class="props-panel">
+            <input id="property-filter" class="win-input quick-filter" type="text" aria-label="Filter properties" aria-controls="designer-fields" placeholder="Filter properties…" autocomplete="off" spellcheck="false">
             <div class="props-editbar" role="group" aria-label="Property value editor">
               <button type="button" id="property-cancel" class="editbar-button" aria-label="Discard property edit" title="Discard"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-cancel-x"/></svg></button>
               <button type="button" id="property-accept" class="editbar-button" aria-label="Accept property value" title="Accept"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-accept-check"/></svg></button>
@@ -241,15 +248,32 @@
               <input id="property-value" class="editbar-input" aria-label="Property value" autocomplete="off" spellcheck="false" maxlength="1024">
             </div>
             <div id="designer-fields" class="props-grid">
+              <label data-property="anchor" data-layout data-help="Specifies how a control moves or resizes with its container."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>Anchor</span><input name="anchor" type="text" readonly></label>
               <label data-property="caption" data-help="Specifies the text displayed in an object's caption."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>Caption</span><input name="caption" type="text" maxlength="1024" autocomplete="off"></label>
-              <label data-property="height" data-help="Specifies the height of an object on the screen."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>Height</span><input name="height" type="number" min="1" step="1"></label>
-              <label data-property="left" data-help="Specifies the distance between the left edge of an object and the left edge of its container."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>Left</span><input name="left" type="number" step="1"></label>
-              <label data-property="top" data-help="Specifies the distance between the top edge of an object and the top edge of its container."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>Top</span><input name="top" type="number" step="1"></label>
-              <label data-property="width" data-help="Specifies the width of an object on the screen."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>Width</span><input name="width" type="number" min="1" step="1"></label>
+              <label data-property="controlsource" data-help="Specifies the data source for a control's value."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>ControlSource</span><input name="controlsource" type="text" readonly></label>
+              <label data-property="height" data-layout data-help="Specifies the height of an object on the screen."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>Height</span><input name="height" type="number" min="1" step="1"></label>
+              <label data-property="left" data-layout data-help="Specifies the distance between the left edge of an object and the left edge of its container."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>Left</span><input name="left" type="number" step="1"></label>
+              <label data-property="top" data-layout data-help="Specifies the distance between the top edge of an object and the top edge of its container."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>Top</span><input name="top" type="number" step="1"></label>
+              <label data-property="width" data-layout data-help="Specifies the width of an object on the screen."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>Width</span><input name="width" type="number" min="1" step="1"></label>
+              <p id="property-filter-empty" class="pane-empty" role="status" hidden>No matching properties.</p>
             </div>
             <div id="designer-methods" class="props-grid props-methods" role="listbox" aria-label="Methods and events" tabindex="0" hidden></div>
           </div>
           <div id="property-description" class="props-description" aria-live="polite"><strong></strong><span></span></div>
+        </div>
+      </dialog>
+
+      <dialog id="data-environment-window" class="mdi-window" aria-labelledby="data-environment-title">
+        <header class="mdi-titlebar">
+          <svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-data-environment"/></svg>
+          <h2 id="data-environment-title" class="mdi-title" data-window-handle>Data Environment</h2>
+          <div class="mdi-controls">
+            <button id="data-environment-close" type="button" class="caption-button" aria-label="Close Data Environment"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-close-x"/></svg></button>
+          </div>
+        </header>
+        <div class="mdi-body data-environment-body">
+          <p id="data-environment-empty" class="pane-empty" hidden>No bound cursors in the available form metadata.</p>
+          <ul id="data-environment-cursors" role="list" aria-label="Bound cursors" hidden></ul>
         </div>
       </dialog>
 

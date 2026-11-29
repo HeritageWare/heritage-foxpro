@@ -220,14 +220,27 @@ pub struct StoredMethod<'a> {
     range: Range<usize>,
 }
 
-/// Whether a name is a supported ASCII method identifier.
+/// Whether a name is a bounded ASCII method path.
 pub fn method_identifier(name: &str) -> bool {
-    let mut bytes = name.bytes();
     name.len() <= 128
-        && bytes
-            .next()
-            .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
-        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        && name.split('.').all(|segment| {
+            let mut bytes = segment.bytes();
+            bytes
+                .next()
+                .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+                && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        })
+}
+
+/// Read a character memo referenced by a form data cursor's DBF record.
+pub fn cursor_memo(bytes: &[u8], pointer: &[u8], display_bytes: usize) -> Option<String> {
+    let block = u32::from_le_bytes(pointer.try_into().ok()?);
+    if block == 0 {
+        return Some(String::new());
+    }
+    let blocks = Blocks::new(bytes).ok()?;
+    let text = blocks.text(block, MAX_MEMO_TEXT_BYTES).ok()?;
+    Some(decode_windows_1252(&text[..text.len().min(display_bytes)]))
 }
 
 /// Read declarations and body spans without changing the surrounding memo text.
@@ -705,6 +718,38 @@ fn property_map(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_dotted_stored_method_names_in_physical_order() {
+        let names = [
+            "Grid1.Column1.Text1.Valid",
+            "oleRTF.SelChange",
+            "pgf1.Page1.cmdOk.Click",
+            "_Private._1",
+        ];
+        let source: String = names
+            .iter()
+            .map(|name| format!("PROCEDURE {name}\r\nRETURN .T.\r\nENDPROC\r\n"))
+            .collect();
+        let methods = stored_methods(&source).unwrap();
+        assert_eq!(
+            methods.iter().map(|method| method.name).collect::<Vec<_>>(),
+            names
+        );
+        for name in [
+            "",
+            ".Init",
+            "Init.",
+            "Grid..Valid",
+            "Grid.1Valid",
+            "Grid.é",
+            "Grid.Valid extra",
+            "Grid.Valid!",
+            &"a".repeat(129),
+        ] {
+            assert!(!method_identifier(name), "{name}");
+        }
+    }
 
     // Original synthetic tables and memo blocks. No vendor assets are used.
     const BLOCK_SIZE: usize = 64;

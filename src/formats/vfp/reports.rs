@@ -1,7 +1,16 @@
 //! Bounded readers and starter records for Visual FoxPro report definitions.
+//!
+//! The [FRX Cursor Foundation Class] describes the 1/10,000-inch report unit.
+//! [Understanding and Extending Report Structure] describes the native record types.
+//! The layout tests use independently authored FRX/FRT pairs.
+//!
+//! [FRX Cursor Foundation Class]: https://www.vfphelp.com/vfp9/_5wn12phe1.htm
+//! [Understanding and Extending Report Structure]: https://www.vfphelp.com/vfp9/_5wn12p5pt.htm
+
+use std::path::{Path, PathBuf};
 
 use super::artifact::{number, text};
-use crate::dbf::{self, Editor, Table};
+use crate::dbf::{self, Editor, Record, Table};
 use crate::text::encode_windows_1252;
 
 const MAX_OBJECTS: usize = 4096;
@@ -11,7 +20,11 @@ const MAX_TEXT_BYTES: usize = 4 * 1024 * 1024;
 pub enum BandKind {
     Title,
     PageHeader,
+    ColumnHeader,
+    GroupHeader,
     Detail,
+    GroupFooter,
+    ColumnFooter,
     PageFooter,
     Summary,
 }
@@ -21,7 +34,11 @@ impl BandKind {
         match self {
             Self::Title => "title",
             Self::PageHeader => "pageHeader",
+            Self::ColumnHeader => "columnHeader",
+            Self::GroupHeader => "groupHeader",
             Self::Detail => "detail",
+            Self::GroupFooter => "groupFooter",
+            Self::ColumnFooter => "columnFooter",
             Self::PageFooter => "pageFooter",
             Self::Summary => "summary",
         }
@@ -30,12 +47,24 @@ impl BandKind {
     pub fn named(name: &str) -> Option<Self> {
         BANDS.into_iter().find(|band| band.name() == name)
     }
+
+    fn from_code(code: f64) -> Option<Self> {
+        if code.fract() == 0.0 && (0.0..BANDS.len() as f64).contains(&code) {
+            BANDS.get(code as usize).copied()
+        } else {
+            None
+        }
+    }
 }
 
-const BANDS: [BandKind; 5] = [
+const BANDS: [BandKind; 9] = [
     BandKind::Title,
     BandKind::PageHeader,
+    BandKind::ColumnHeader,
+    BandKind::GroupHeader,
     BandKind::Detail,
+    BandKind::GroupFooter,
+    BandKind::ColumnFooter,
     BandKind::PageFooter,
     BandKind::Summary,
 ];
@@ -43,6 +72,55 @@ const BANDS: [BandKind; 5] = [
 #[derive(Clone, Debug)]
 pub struct Report {
     pub bands: Vec<Band>,
+    pub inch_units: bool,
+    pub cursors: Vec<ReportCursor>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReportCursor {
+    pub alias: String,
+    pub source: String,
+}
+
+impl ReportCursor {
+    /// A portable DBF name derived from the stored cursor source.
+    pub fn table_name(&self) -> Option<String> {
+        let source = self.source.replace('\\', "/");
+        let file = source.rsplit('/').next()?;
+        if file.is_empty() || matches!(file, "." | "..") || source.contains(['\0', '!']) {
+            return None;
+        }
+        // An absolute path from the authoring computer can only supply a file name.
+        let relative = if source.starts_with('/') || source.contains(':') {
+            file
+        } else {
+            &source
+        };
+        match Path::new(file).extension() {
+            None => Some(format!("{relative}.dbf")),
+            Some(extension) if extension.eq_ignore_ascii_case("dbf") => Some(relative.to_owned()),
+            _ => None,
+        }
+    }
+}
+
+/// Try the cursor path relative to the report, then conventional data folders.
+/// Paths are relative to the workspace and must be resolved within it.
+pub fn table_candidates(directory: &Path, source: &str) -> impl Iterator<Item = PathBuf> {
+    let file = source.rsplit('/').next().unwrap_or(source);
+    let sibling = directory.parent().unwrap_or(directory);
+    [
+        directory.join(source),
+        directory.join(file),
+        directory.join("data").join(file),
+        directory.join("Data").join(file),
+        sibling.join("data").join(file),
+        sibling.join("Data").join(file),
+        PathBuf::from(source),
+        Path::new("data").join(file),
+        Path::new("Data").join(file),
+    ]
+    .into_iter()
 }
 
 #[derive(Clone, Debug)]
@@ -50,6 +128,7 @@ pub struct Band {
     pub kind: BandKind,
     pub height: f64,
     pub objects: Vec<ReportObject>,
+    pub group_expression: String,
 }
 
 #[derive(Clone, Debug)]
@@ -71,8 +150,11 @@ pub fn parse(bytes: &[u8], memo: &[u8]) -> Result<Report, String> {
     }
     let mut bands = Vec::<(f64, Band)>::new();
     let mut objects = Vec::new();
+    let mut cursors = Vec::new();
     let mut remaining_text = MAX_TEXT_BYTES;
     let mut next_band_top: f64 = 0.0;
+    let mut total_band_height = 0.0;
+    let mut page_width: f64 = 0.0;
     for (index, row) in table.records().enumerate().filter(|(_, row)| !row.deleted) {
         let platform = text(&table, &row, memo, "PLATFORM")?;
         if !platform.is_empty()
@@ -82,6 +164,22 @@ pub fn parse(bytes: &[u8], memo: &[u8]) -> Result<Report, String> {
             continue;
         }
         let kind = number(&table, &row, "OBJTYPE")?;
+        if kind == 1.0 {
+            if table
+                .fields
+                .iter()
+                .any(|field| field.name.eq_ignore_ascii_case("WIDTH"))
+            {
+                page_width = page_width.max(number(&table, &row, "WIDTH")?);
+            }
+            continue;
+        }
+        if kind == 26.0 {
+            if let Some(cursor) = report_cursor(&table, &row, memo, &mut remaining_text)? {
+                cursors.push(cursor);
+            }
+            continue;
+        }
         if !matches!(kind, 5.0 | 6.0 | 8.0 | 9.0) {
             continue;
         }
@@ -91,13 +189,14 @@ pub fn parse(bytes: &[u8], memo: &[u8]) -> Result<Report, String> {
             let code = number(&table, &row, "OBJCODE")?;
             let top = vertical.max(next_band_top);
             next_band_top = top + height;
-            let kind = match code {
-                0.0 => BandKind::Title,
-                1.0 => BandKind::PageHeader,
-                4.0 => BandKind::Detail,
-                7.0 => BandKind::PageFooter,
-                8.0 => BandKind::Summary,
-                _ => continue,
+            let Some(kind) = BandKind::from_code(code) else {
+                continue;
+            };
+            total_band_height += height;
+            let group_expression = if kind == BandKind::GroupHeader {
+                report_text(&table, &row, memo, "EXPR", &mut remaining_text)?
+            } else {
+                String::new()
             };
             bands.push((
                 top,
@@ -105,19 +204,14 @@ pub fn parse(bytes: &[u8], memo: &[u8]) -> Result<Report, String> {
                     kind,
                     height,
                     objects: Vec::new(),
+                    group_expression,
                 },
             ));
         } else {
-            let mut expression = text(&table, &row, memo, "EXPR")?;
+            let mut expression = report_text(&table, &row, memo, "EXPR", &mut remaining_text)?;
             if kind == 5.0 && expression.is_empty() {
-                expression = text(&table, &row, memo, "NAME")?;
+                expression = report_text(&table, &row, memo, "NAME", &mut remaining_text)?;
             }
-            if expression.len() > 64 * 1024 {
-                return Err("Report expression size limit exceeded.".into());
-            }
-            remaining_text = remaining_text
-                .checked_sub(expression.len())
-                .ok_or("Report text limit exceeded.")?;
             objects.push(ReportObject {
                 expression,
                 label: kind == 5.0,
@@ -145,7 +239,85 @@ pub fn parse(bytes: &[u8], memo: &[u8]) -> Result<Report, String> {
     }
     Ok(Report {
         bands: bands.into_iter().map(|(_, band)| band).collect(),
+        inch_units: total_band_height > 8_000.0 || next_band_top > 8_000.0 || page_width > 10_000.0,
+        cursors,
     })
+}
+
+fn report_text(
+    table: &Table<'_>,
+    row: &Record<'_>,
+    memo: &[u8],
+    field: &str,
+    remaining: &mut usize,
+) -> Result<String, String> {
+    let value = text(table, row, memo, field)?;
+    if value.len() > 64 * 1024 {
+        return Err("Report expression size limit exceeded.".into());
+    }
+    *remaining = remaining
+        .checked_sub(value.len())
+        .ok_or("Report text limit exceeded.")?;
+    Ok(value)
+}
+
+fn report_cursor(
+    table: &Table<'_>,
+    row: &Record<'_>,
+    memo: &[u8],
+    remaining: &mut usize,
+) -> Result<Option<ReportCursor>, String> {
+    let mut alias = None;
+    let mut source = None;
+    let mut name = None;
+    for field in ["EXPR", "TAG", "NAME"] {
+        let properties = report_text(table, row, memo, field, remaining)?;
+        for line in properties.lines() {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let value = cursor_literal(value);
+            match key.trim().to_ascii_lowercase().as_str() {
+                "alias" => alias = Some(value.to_owned()),
+                "cursorsource" => source = Some(value.to_owned()),
+                "name" => name = Some(value.to_owned()),
+                _ => {}
+            }
+        }
+        let value = cursor_literal(&properties);
+        if !value.contains(['=', '\r', '\n']) {
+            if field == "NAME" && !value.is_empty() {
+                let class = value.to_ascii_lowercase();
+                if matches!(class.as_str(), "relation" | "cursoradapter") {
+                    return Ok(None);
+                }
+                if class != "cursor" {
+                    name.get_or_insert_with(|| value.to_owned());
+                }
+            }
+            if value.to_ascii_lowercase().ends_with(".dbf") {
+                source.get_or_insert_with(|| value.to_owned());
+            }
+        }
+    }
+    let Some(source) = source.filter(|source| !source.is_empty()) else {
+        return Ok(None);
+    };
+    let file = source.rsplit(['/', '\\']).next().unwrap_or_default();
+    let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+    let alias = alias
+        .or(name)
+        .filter(|alias| super::forms::method_identifier(alias))
+        .or_else(|| super::forms::method_identifier(stem).then(|| stem.to_owned()));
+    Ok(alias.map(|alias| ReportCursor { alias, source }))
+}
+
+fn cursor_literal(value: &str) -> &str {
+    let value = value.trim();
+    [('"', '"'), ('\'', '\''), ('[', ']')]
+        .into_iter()
+        .find_map(|(start, end)| value.strip_prefix(start)?.strip_suffix(end))
+        .unwrap_or(value)
 }
 
 /// Search stored expressions without interpreting the report layout.
@@ -181,6 +353,13 @@ pub fn update(
         return Err("Report object limit exceeded.".into());
     }
     let original = parse(bytes, memo)?;
+    let mut found = [false; BANDS.len()];
+    for band in &original.bands {
+        let slot = &mut found[band.kind as usize];
+        if std::mem::replace(slot, true) {
+            return Err("The report designer cannot edit repeated bands.".into());
+        }
+    }
     let table = Table::parse(bytes).map_err(|err| err.to_string())?;
     let mut editor = Editor::new(bytes.to_vec())?;
     for (index, row) in table.records().enumerate().filter(|(_, row)| !row.deleted) {
@@ -193,11 +372,7 @@ pub fn update(
         }
         let kind = number(&table, &row, "OBJTYPE")?;
         if matches!(kind, 5.0 | 6.0 | 8.0)
-            || kind == 9.0
-                && matches!(
-                    number(&table, &row, "OBJCODE")?,
-                    0.0 | 1.0 | 4.0 | 7.0 | 8.0
-                )
+            || kind == 9.0 && BandKind::from_code(number(&table, &row, "OBJCODE")?).is_some()
         {
             editor.mark(index, true)?;
         }
@@ -205,14 +380,10 @@ pub fn update(
     editor.pack();
     let mut memo = memo.to_vec();
     let mut top = 0.0;
-    for (band, code) in BANDS.into_iter().zip([0.0, 1.0, 4.0, 7.0, 8.0]) {
-        let saved_height = original
-            .bands
-            .iter()
-            .find(|item| item.kind == band)
-            .map(|item| item.height);
+    for (code, band) in BANDS.into_iter().enumerate() {
+        let saved_band = original.bands.iter().find(|item| item.kind == band);
         let band_items = items.iter().filter(|(kind, _)| *kind == band);
-        let mut height = saved_height;
+        let mut height = saved_band.map(|item| item.height);
         for (_, item) in band_items.clone() {
             for coordinate in [item.horizontal, item.vertical, item.width, item.height] {
                 if !coordinate.is_finite() || coordinate < 0.0 {
@@ -227,11 +398,17 @@ pub fn update(
         editor.set(row, "PLATFORM", b"WINDOWS", false)?;
         for (field, value) in [
             ("OBJTYPE", 9.0),
-            ("OBJCODE", code),
+            ("OBJCODE", code as f64),
             ("VPOS", top),
             ("HEIGHT", height),
         ] {
             set_number(&mut editor, row, field, value)?;
+        }
+        if let Some(band) = saved_band.filter(|band| !band.group_expression.is_empty()) {
+            let expression = encode_windows_1252(&band.group_expression)
+                .ok_or("Report expressions require Windows-1252.")?;
+            let pointer = dbf::append_memo(&mut memo, &expression)?;
+            editor.set(row, "EXPR", &pointer, false)?;
         }
         for (_, item) in band_items {
             let row = editor.append_blank()?;
@@ -314,4 +491,169 @@ pub fn starter() -> Result<(Vec<u8>, Vec<u8>), String> {
         }
     }
     Ok((editor.finish(), memo))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Independently authored FRX/FRT rows for the VFP 9.0 SP2 layout profile.
+    fn fixture() -> (Editor, Vec<u8>) {
+        let (table, memo) = dbf::create(&[
+            ("PLATFORM", b'C', 8, 0),
+            ("OBJTYPE", b'N', 2, 0),
+            ("OBJCODE", b'N', 3, 0),
+            ("EXPR", b'M', 4, 0),
+            ("TAG", b'M', 4, 0),
+            ("NAME", b'M', 4, 0),
+            ("VPOS", b'N', 12, 3),
+            ("HPOS", b'N', 12, 3),
+            ("HEIGHT", b'N', 12, 3),
+            ("WIDTH", b'N', 12, 3),
+        ])
+        .unwrap();
+        (Editor::new(table).unwrap(), memo.unwrap())
+    }
+
+    fn record(editor: &mut Editor, kind: f64, code: f64, top: f64, height: f64) -> usize {
+        let row = editor.append_blank().unwrap();
+        editor.set(row, "PLATFORM", b"WINDOWS", false).unwrap();
+        for (field, value) in [
+            ("OBJTYPE", kind),
+            ("OBJCODE", code),
+            ("VPOS", top),
+            ("HEIGHT", height),
+        ] {
+            set_number(editor, row, field, value).unwrap();
+        }
+        row
+    }
+
+    fn write_text(editor: &mut Editor, memo: &mut Vec<u8>, row: usize, field: &str, value: &[u8]) {
+        let pointer = dbf::append_memo(memo, value).unwrap();
+        editor.set(row, field, &pointer, false).unwrap();
+    }
+
+    #[test]
+    fn parses_inch_scaled_column_groups_and_repeated_detail_bands() {
+        use BandKind::*;
+        let (mut editor, mut memo) = fixture();
+        let header = record(&mut editor, 1.0, 53.0, 0.0, 0.0);
+        set_number(&mut editor, header, "WIDTH", 85_000.0).unwrap();
+        for (code, height) in [
+            (1.0, 15_000.0),
+            (2.0, 2_500.0),
+            (3.0, 2_500.0),
+            (3.0, 2_500.0),
+            (4.0, 20_000.0),
+            (4.0, 2_500.0),
+            (5.0, 2_500.0),
+            (5.0, 2_500.0),
+            (6.0, 2_500.0),
+            (7.0, 10_000.0),
+        ] {
+            let row = record(&mut editor, 9.0, code, 0.0, height);
+            if code == 3.0 {
+                write_text(&mut editor, &mut memo, row, "EXPR", b"ALLTRIM(region)");
+            }
+        }
+        let row = record(&mut editor, 8.0, 0.0, 25_000.0, 2_500.0);
+        write_text(&mut editor, &mut memo, row, "EXPR", b"company");
+        let report = parse(&editor.finish(), &memo).unwrap();
+        assert!(report.inch_units);
+        assert_eq!(
+            report
+                .bands
+                .iter()
+                .map(|band| band.kind)
+                .collect::<Vec<_>>(),
+            [
+                PageHeader,
+                ColumnHeader,
+                GroupHeader,
+                GroupHeader,
+                Detail,
+                Detail,
+                GroupFooter,
+                GroupFooter,
+                ColumnFooter,
+                PageFooter,
+            ]
+        );
+        assert_eq!(report.bands[2].group_expression, "ALLTRIM(region)");
+        assert_eq!(report.bands[4].height, 20_000.0);
+        let object = &report.bands[4].objects[0];
+        assert_eq!(object.row, row);
+        assert_eq!(object.vertical, 2_500.0);
+        assert_eq!(object.expression, "company");
+    }
+
+    #[test]
+    fn detects_page_width_without_changing_starter_units() {
+        let (table, memo) = starter().unwrap();
+        assert!(!parse(&table, &memo).unwrap().inch_units);
+        let mut editor = Editor::new(table).unwrap();
+        set_number(&mut editor, 0, "WIDTH", 85_000.0).unwrap();
+        assert!(parse(&editor.finish(), &memo).unwrap().inch_units);
+    }
+
+    #[test]
+    fn reads_cursor_properties_across_memos_and_ignores_relation_records() {
+        let (mut editor, mut memo) = fixture();
+        record(&mut editor, 9.0, 4.0, 0.0, 200.0);
+        record(&mut editor, 25.0, 0.0, 0.0, 0.0);
+        let row = record(&mut editor, 26.0, 0.0, 0.0, 0.0);
+        write_text(
+            &mut editor,
+            &mut memo,
+            row,
+            "EXPR",
+            b"  ALIAS = 'Customers'\r\n",
+        );
+        write_text(
+            &mut editor,
+            &mut memo,
+            row,
+            "TAG",
+            b"CursorSource = [..\\Data\\companies.dbf]",
+        );
+        write_text(&mut editor, &mut memo, row, "NAME", b"Cursor");
+        let row = record(&mut editor, 26.0, 0.0, 0.0, 0.0);
+        write_text(
+            &mut editor,
+            &mut memo,
+            row,
+            "EXPR",
+            b"CursorSource = 'stock'",
+        );
+        write_text(&mut editor, &mut memo, row, "NAME", b"Cursor");
+        let relation = record(&mut editor, 26.0, 0.0, 0.0, 0.0);
+        write_text(&mut editor, &mut memo, relation, "NAME", b"Relation");
+        write_text(
+            &mut editor,
+            &mut memo,
+            relation,
+            "EXPR",
+            b"CursorSource = 'ignored'",
+        );
+        let deleted = record(&mut editor, 26.0, 0.0, 0.0, 0.0);
+        write_text(
+            &mut editor,
+            &mut memo,
+            deleted,
+            "EXPR",
+            b"CursorSource = 'deleted'",
+        );
+        editor.mark(deleted, true).unwrap();
+
+        let report = parse(&editor.finish(), &memo).unwrap();
+        assert_eq!(report.cursors.len(), 2);
+        assert_eq!(report.cursors[0].alias, "Customers");
+        assert_eq!(
+            report.cursors[0].table_name().as_deref(),
+            Some("../Data/companies.dbf")
+        );
+        assert_eq!(report.cursors[1].alias, "stock");
+        assert_eq!(report.cursors[1].table_name().as_deref(), Some("stock.dbf"));
+    }
 }

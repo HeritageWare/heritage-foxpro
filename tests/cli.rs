@@ -3592,3 +3592,83 @@ fn stage_four_ide_designer_routes_round_trip_and_search_project_assets() {
     assert!(classes.contains(r#""name":"Widget","base":"custom","parentClass":"custom","parentLibrary":"","methods":["Init"]"#), "{classes}");
     assert!(classes.contains(r#"["Caption","'Needle'"]"#), "{classes}");
 }
+
+#[test]
+fn stage_5a_unquoted_includes_and_macro_handlers_run_from_a_prg() {
+    let fixture = Fixture::new(
+        "entry.prg",
+        br#"#INCLUDE settings.h && include workspace settings
+#INCLUDE 'other.h' && quoted form
+#INCLUDE [inc\nested.h] && bracketed form
+#IF ENABLED && conditional comment
+handler = 'DO logError WITH ERROR(), MESSAGE(), LINENO(), PROGRAM()'
+ON ERROR &handler && register the expanded command
+? ON("ERROR") == handler, PROGRAM(1), SYS(16, 1), PROGRAM(-1)
+DO fail
+ON ERROR
+? EMPTY(ON("ERROR")), ERROR(), MESSAGE(1), LEN(HOME()) > 2
+#ELSE&& skipped branch
+invalid syntax here
+#ENDIF&& end conditional
+RETURN
+PROCEDURE fail
+    ERROR MESSAGE_TEXT + SUFFIX
+ENDPROC
+PROCEDURE logError
+    LPARAMETERS code, description, sourceLine, sourceRoutine
+    ? code, description, sourceLine, sourceRoutine, PROGRAM(2)
+ENDPROC
+"#,
+    );
+    let root = fixture.0.parent().unwrap();
+    fs::write(root.join("settings.h"), b"#DEFINE ENABLED 1 && enabled\n").unwrap();
+    fs::write(
+        root.join("other.h"),
+        b"#DEFINE MESSAGE_TEXT 'synthetic && text' && retain quoted characters\n",
+    )
+    .unwrap();
+    fs::create_dir(root.join("inc")).unwrap();
+    fs::write(root.join("inc/nested.h"), b"#INCLUDE ..\\suffix.h\n").unwrap();
+    fs::write(root.join("suffix.h"), b"#DEFINE SUFFIX '!'\n").unwrap();
+    let result = fixture.invoke(&["run"], &["--data-dir", root.to_str().unwrap()]);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        result.stdout,
+        b"\r\n.T. entry.prg entry.prg 1\r\n1098 synthetic && text! 20 FAIL FAIL\r\n.T. 0  .T."
+    );
+}
+
+#[test]
+fn stage_5a_file_xml_and_session_close_commands_use_the_live_data_session() {
+    let fixture = Fixture::new(
+        "entry.prg",
+        br#"CREATE CURSOR products (product C(12), amount I)
+APPEND BLANK
+REPLACE product WITH "coffee", amount WITH 3
+? CURSORTOXML("products", "exchange.xml", 2, 512, 0, "1") > 0
+CLOSE DATA ALL
+? USED()
+CLOS ALL
+? USED()
+? XMLTOCURSOR("exchange.xml", "reloaded", 512)
+? ALIAS(), ALLTRIM(product), amount
+CREATE CURSOR item (code I)
+CLOSE INDE
+CLOSE ALTE
+CLOSE FORM
+CLOSE PROC
+CLEAR ALL
+? USED()
+"#,
+    );
+    let root = fixture.0.parent().unwrap();
+    let result = fixture.invoke(&["run"], &["--data-dir", root.to_str().unwrap()]);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        result.stdout,
+        b"\r\n.T.\r\n.F.\r\n.F.\r\n1\r\nRELOADED coffee 3\r\n.F."
+    );
+    let xml = fs::read_to_string(root.join("exchange.xml")).unwrap();
+    assert!(xml.contains("PRODUCT=\"coffee\""));
+    assert!(!root.join("products.dbf").exists());
+}

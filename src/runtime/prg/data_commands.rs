@@ -12,6 +12,11 @@ use crate::data_session::{
 };
 use crate::{dbf, sql};
 
+use super::standard_functions::{Args, character, from_array_value};
+use super::stdlib::filesys;
+use super::stdlib::xml_cursor::{
+    self, CursorCell, CursorColumn, CursorData, CursorType, VfpDate, XmlOptions,
+};
 use super::syntax::{Expr, ExprKind, FieldDefinition, Mutation, Value};
 use super::{Error, Runtime, Table, decode_windows_1252, encode_windows_1252, finite, truth};
 
@@ -81,6 +86,327 @@ impl Runtime<'_, '_, '_> {
             database: None,
             file,
         })
+    }
+
+    pub(super) fn create_cursor(&mut self, source: &str, line: usize) -> Result<(), Error> {
+        let fail = |error: xml_cursor::CursorError| Error::new(line, error.to_string());
+        let spec = xml_cursor::parse_create_cursor_with_nulls(source, self.standard.settings.null)
+            .map_err(fail)?;
+        let cursor = if let Some(name) = spec.from_array.as_deref() {
+            let array = self.array(&name.to_ascii_uppercase(), line)?;
+            let length = |attribute| {
+                super::stdlib::arrays::alen(&array, Some(attribute))
+                    .map_err(|error| super::standard_functions::array_error(line, error))
+            };
+            let rows = length(1)?;
+            let columns = length(2)?.max(1);
+            if rows > 255 || columns > 18 {
+                return Err(Error::new(line, "cursor field array exceeds schema limits"));
+            }
+            let mut fields = Vec::with_capacity(rows);
+            for row in 1..=rows {
+                let mut field = Vec::with_capacity(columns);
+                for column in 1..=columns {
+                    let value = array
+                        .get_1d((row - 1) * columns + column)
+                        .map_err(|error| Error::new(line, error.to_string()))?;
+                    field.push(
+                        value_to_cell(from_array_value(value), CursorType::Character)
+                            .map_err(|message| Error::new(line, message))?,
+                    );
+                }
+                fields.push(field);
+            }
+            spec.build_from_array(&fields).map_err(fail)?
+        } else {
+            spec.build(None).map_err(fail)?
+        };
+        self.install_cursor(cursor.alias(), cursor.columns(), &[], line)
+    }
+
+    fn install_cursor(
+        &mut self,
+        alias: &str,
+        columns: &[CursorColumn],
+        rows: &[Vec<CursorCell>],
+        line: usize,
+    ) -> Result<(), Error> {
+        self.require_cursor_command(line)?;
+        let fail = |error: String| Error::new(line, error);
+        let fields = columns
+            .iter()
+            .map(|column| {
+                let kind = match column.data_type {
+                    CursorType::Character | CursorType::Varchar | CursorType::Null => b'C',
+                    CursorType::Numeric => b'N',
+                    CursorType::Integer => b'I',
+                    CursorType::Float => b'F',
+                    CursorType::Double => b'B',
+                    CursorType::Currency => b'Y',
+                    CursorType::Logical => b'L',
+                    CursorType::Date => b'D',
+                    CursorType::DateTime => b'T',
+                    CursorType::Memo => b'M',
+                };
+                Ok((
+                    column.name.as_str(),
+                    kind,
+                    u8::try_from(column.width.max(1))
+                        .map_err(|_| Error::new(line, "cursor field width exceeded"))?,
+                    column.scale,
+                ))
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        let nulls = columns
+            .iter()
+            .map(|column| column.nullable)
+            .collect::<Vec<_>>();
+        let (bytes, memo) = dbf::create_with_nullable(&fields, &nulls).map_err(fail)?;
+        // A writable snapshot with no path stays in the data session.
+        let mut snapshot = DiskTable {
+            path: PathBuf::new(),
+            bytes: bytes.into(),
+            memo: memo.map(Arc::from),
+            memo_path: PathBuf::new(),
+            writable: true,
+        };
+        if !rows.is_empty() {
+            let mut editor = dbf::Editor::new(snapshot.bytes.to_vec()).map_err(fail)?;
+            let mut memo = None;
+            for values in rows {
+                self.step(line)?;
+                let row = editor.append_blank().map_err(fail)?;
+                for (column, cell) in columns.iter().zip(values) {
+                    let value = cell_to_value(cell.clone()).map_err(fail)?;
+                    write_value(&mut editor, row, &column.name, value, &snapshot, &mut memo)
+                        .map_err(fail)?;
+                }
+            }
+            snapshot.bytes = editor.finish().into();
+            if let Some(memo) = memo {
+                snapshot.memo = Some(memo.into());
+            }
+        }
+        let table = Table::parse(&snapshot.bytes)
+            .map_err(|error| Error::new(line, error.to_string()))?
+            .into_owned();
+        let mut data = self.data.lock();
+        let number = data.free_number();
+        data.insert(number, Some(alias.to_ascii_uppercase()), table, None)
+            .map_err(fail)?;
+        data.areas
+            .get_mut(&number)
+            .expect("new cursor is open")
+            .disk = Some(snapshot);
+        data.active = number;
+        Ok(())
+    }
+
+    fn require_cursor_command(&self, line: usize) -> Result<(), Error> {
+        if self.scan.is_some() {
+            return Err(Error::new(
+                line,
+                "a record expression cannot create or write to a cursor",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn xml_function(
+        &mut self,
+        name: &str,
+        values: &[Value],
+        line: usize,
+    ) -> Result<Value, Error> {
+        let args = Args { values, line };
+        if name == "CURSORTOXML" {
+            self.export_xml(args)
+        } else {
+            self.import_xml(args)
+        }
+    }
+
+    fn export_xml(&mut self, args: Args<'_>) -> Result<Value, Error> {
+        let line = args.line;
+        let (area, deleted) = {
+            let data = self.data.lock();
+            let number = if matches!(args.values.first(), Some(Value::Number(0.0))) {
+                Some(data.active)
+            } else {
+                args.area(&data)?
+            };
+            let area = number
+                .and_then(|number| data.areas.get(&number))
+                .ok_or_else(|| {
+                    Error::vfp(
+                        line,
+                        super::ALIAS_NOT_FOUND,
+                        "XML source work area is not open",
+                    )
+                })?;
+            (area.clone(), data.deleted)
+        };
+        let destination = args.text(1)?;
+        let format = args.optional(2)?.unwrap_or(1);
+        let flags = args.optional::<u32>(3)?.unwrap_or_default();
+        let count = args
+            .optional::<usize>(4)?
+            .filter(|&count| count > 0)
+            .unwrap_or(usize::MAX);
+        let schema = args.values.get(5).map(|_| args.text(5)).transpose()?;
+        let location = args.values.get(6).map(|_| args.text(6)).transpose()?;
+        let namespace = args.values.get(7).map(|_| args.text(7)).transpose()?;
+        if namespace.is_some_and(|name| !name.is_empty()) {
+            return Err(Error::new(line, "XML target namespaces are unsupported"));
+        }
+        let columns = xml_columns(&area, line)?;
+        let mut rows = Vec::new();
+        for (position, record) in area.table.records().enumerate() {
+            if rows.len() == count {
+                break;
+            }
+            self.step(line)?;
+            if deleted && record.deleted {
+                continue;
+            }
+            if (rows.len() + 1) * columns.len() > 1_000_000 {
+                return Err(Error::new(line, "XML cursor cell limit exceeded"));
+            }
+            let row = area
+                .table
+                .fields
+                .iter()
+                .zip(&columns)
+                .map(|(field, column)| {
+                    if column.data_type == CursorType::Currency
+                        && let dbf::Value::Currency(value) = record
+                            .value(field)
+                            .map_err(|error| Error::new(line, error.to_string()))?
+                    {
+                        return Ok(CursorCell::Currency(value));
+                    }
+                    let value = field_value(&area, position, field, line)?;
+                    value_to_cell(value, column.data_type).map_err(|error| Error::new(line, error))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            rows.push(row);
+        }
+        // Invert flag 1 to match the VFP option for compact XML.
+        let (row_name, output_format, output_flags) = if format == 3 {
+            ("row", 2, flags & !xml_cursor::XML_INDENT)
+        } else {
+            (
+                area.alias.as_deref().unwrap_or("cursor"),
+                format,
+                flags ^ xml_cursor::XML_INDENT,
+            )
+        };
+        let xml = xml_cursor::cursor_to_xml(
+            row_name,
+            &columns,
+            &rows,
+            XmlOptions {
+                output_format,
+                flags: output_flags,
+                schema_location: if schema == Some("1") {
+                    schema
+                } else {
+                    location.or(schema)
+                },
+            },
+        )
+        .map_err(|error| Error::new(line, error.to_string()))?;
+        self.string_work(xml.len(), line)?;
+        let bytes = if flags & 32 != 0 {
+            xml.as_bytes().to_vec()
+        } else {
+            encode_windows_1252(&xml)
+                .ok_or_else(|| Error::new(line, "XML text requires Windows-1252 or UTF-8 output"))?
+        };
+        if flags & 512 != 0 {
+            let root = self.file_workspace(line)?;
+            filesys::strtofile(&root, &bytes, destination, filesys::WriteMode::Overwrite)
+                .map_err(|error| Error::new(line, error.to_string()))?;
+        } else {
+            let target = super::syntax::parse_target(destination, &routine_names(self))
+                .map_err(|error| Error::new(line, error.message()))?;
+            self.store_target(&target, character(xml), line)?;
+        }
+        Ok(Value::Number(bytes.len() as f64))
+    }
+
+    fn import_xml(&mut self, args: Args<'_>) -> Result<Value, Error> {
+        let line = args.line;
+        self.require_cursor_command(line)?;
+        let flags = args.optional::<u32>(2)?.unwrap_or_default();
+        let input = args.text(0)?;
+        let xml = if flags & 512 != 0 {
+            let root = self.file_workspace(line)?;
+            let bytes = filesys::filetostr(&root, input)
+                .map_err(|error| Error::new(line, error.to_string()))?;
+            if bytes.len() > xml_cursor::MAX_XML_BYTES {
+                return Err(Error::new(line, "XML input size limit exceeded"));
+            }
+            let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
+            std::str::from_utf8(bytes).map_or_else(|_| decode_windows_1252(bytes), str::to_owned)
+        } else {
+            if input.len() > xml_cursor::MAX_XML_BYTES {
+                return Err(Error::new(line, "XML input size limit exceeded"));
+            }
+            input.to_owned()
+        };
+        let alias = args
+            .values
+            .get(1)
+            .map(|_| args.text(1))
+            .transpose()?
+            .unwrap_or_default();
+        let append = if flags & 8192 != 0 {
+            let data = self.data.lock();
+            let number = if alias.is_empty() {
+                Some(data.active)
+            } else {
+                data.alias_number(alias)
+            };
+            let (number, area) = number
+                .and_then(|number| data.areas.get(&number).map(|area| (number, area)))
+                .ok_or_else(|| {
+                    Error::vfp(
+                        line,
+                        super::ALIAS_NOT_FOUND,
+                        "XML destination work area is not open",
+                    )
+                })?;
+            Some((number, xml_columns(area, line)?))
+        } else {
+            None
+        };
+        let CursorData { columns, rows } =
+            xml_cursor::xml_to_cursor(&xml, append.as_ref().map(|(_, columns)| columns.as_slice()))
+                .map_err(|error| Error::new(line, error.to_string()))?;
+        let count = rows.len();
+        if let Some((number, _)) = append {
+            let rows = rows
+                .into_iter()
+                .map(|row| {
+                    row.into_iter()
+                        .enumerate()
+                        .map(|(index, cell)| cell_to_value(cell).map(|value| (index, value)))
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| Error::new(line, error))?;
+            self.edit_area(number, Edit::AppendRows(rows), line)?;
+        } else {
+            self.install_cursor(
+                if alias.is_empty() { "XMLRESULT" } else { alias },
+                &columns,
+                &rows,
+                line,
+            )?;
+        }
+        self.store("_TALLY", Value::Number(count as f64));
+        Ok(Value::Number(count as f64))
     }
 
     pub(super) fn create_table(
@@ -413,6 +739,32 @@ impl Runtime<'_, '_, '_> {
         {
             return Err(Error::new(line, "indexes changed during editing"));
         }
+        if snapshot.path.as_os_str().is_empty() {
+            let table = Table::parse(&bytes)
+                .map_err(|error| Error::new(line, error.to_string()))?
+                .into_owned();
+            let alias = image.alias.as_deref();
+            data.validate_insert(number, alias, &table).map_err(fail)?;
+            let area = data.areas.get_mut(&number).expect("cursor remained open");
+            if !area
+                .disk
+                .as_ref()
+                .is_some_and(|disk| Arc::ptr_eq(&disk.bytes, &snapshot.bytes))
+            {
+                return Err(Error::new(line, "cursor changed during editing"));
+            }
+            area.replace_image(
+                DiskTable {
+                    bytes: bytes.into(),
+                    memo,
+                    ..snapshot
+                },
+                Arc::new(table),
+                indexes,
+                next,
+            );
+            return Ok(affected);
+        }
         drop(image);
         data.update_disk(
             number,
@@ -561,6 +913,83 @@ impl Runtime<'_, '_, '_> {
     }
 }
 
+fn xml_columns(area: &super::WorkArea, line: usize) -> Result<Vec<CursorColumn>, Error> {
+    area.table
+        .fields
+        .iter()
+        .map(|field| {
+            let kind = match field.kind {
+                b'C' => CursorType::Character,
+                b'N' | b'F' if field.width > 20 => CursorType::Double,
+                b'N' => CursorType::Numeric,
+                b'F' => CursorType::Float,
+                b'I' => CursorType::Integer,
+                b'B' => CursorType::Double,
+                b'Y' => CursorType::Currency,
+                b'L' => CursorType::Logical,
+                b'D' => CursorType::Date,
+                b'T' => CursorType::DateTime,
+                b'M' if field.flags() & 4 == 0 => CursorType::Memo,
+                _ => {
+                    return Err(Error::new(
+                        line,
+                        format!("unsupported XML field type for {}", field.name),
+                    ));
+                }
+            };
+            let mut column = CursorColumn::new(&field.name, kind);
+            if kind != CursorType::Double || field.kind == b'B' {
+                column.width = field.width;
+                column.scale = field.decimals;
+            }
+            column.nullable = field.nullable();
+            column.no_cp_trans = matches!(field.kind, b'C' | b'M') && field.flags() & 4 != 0;
+            Ok(column)
+        })
+        .collect()
+}
+
+fn value_to_cell(value: Value, kind: CursorType) -> Result<CursorCell, String> {
+    Ok(match value {
+        Value::Null => CursorCell::Null,
+        Value::Logical(value) => CursorCell::Logical(value),
+        Value::Number(value) => match kind {
+            CursorType::Integer => CursorCell::Integer(value as i32),
+            CursorType::Float => CursorCell::Float(value),
+            CursorType::Double => CursorCell::Double(value),
+            _ => CursorCell::Numeric(value),
+        },
+        Value::Currency(value) => CursorCell::Currency(value),
+        Value::Character(value) => match kind {
+            CursorType::Memo => CursorCell::Memo(value.to_string()),
+            CursorType::Varchar => CursorCell::Varchar(value.to_string()),
+            _ => CursorCell::Character(value.to_string()),
+        },
+        Value::Date(value) => {
+            CursorCell::Date(VfpDate::from_prg_bytes(value).ok_or("invalid cursor date")?)
+        }
+        Value::DateTime(value) => CursorCell::DateTime(value),
+        _ => return Err("unsupported cursor value".into()),
+    })
+}
+
+fn cell_to_value(cell: CursorCell) -> Result<Value, String> {
+    Ok(match cell {
+        CursorCell::Null => Value::Null,
+        CursorCell::Logical(value) => Value::Logical(value),
+        CursorCell::Numeric(value) | CursorCell::Float(value) | CursorCell::Double(value) => {
+            Value::Number(value)
+        }
+        CursorCell::Integer(value) => Value::Number(f64::from(value)),
+        CursorCell::Currency(value) => Value::Currency(value),
+        CursorCell::Character(value) | CursorCell::Varchar(value) | CursorCell::Memo(value) => {
+            character(value)
+        }
+        CursorCell::Date(value) => Value::Date(value.to_prg_bytes().ok_or("invalid cursor date")?),
+        CursorCell::DateTime(value) => Value::DateTime(value),
+    })
+}
+
 fn write_value(
     editor: &mut dbf::Editor,
     row: usize,
@@ -591,6 +1020,7 @@ fn write_value(
             let value = format!("{number:.precision$}", precision = field.decimals as usize);
             editor.set(row, name, value.as_bytes(), true)
         }
+        (b'B', Value::Number(value)) => editor.set(row, name, &value.to_le_bytes(), false),
         (b'I', Value::Number(value))
             if (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&value.round()) =>
         {
@@ -754,6 +1184,10 @@ pub(super) fn field_value(
                     .ok_or_else(|| fail("invalid DateTime value"))?,
             )
         }
+        dbf::Value::Bytes(raw) if field.kind == b'B' && raw.len() == 8 => finite(
+            f64::from_le_bytes(raw.try_into().expect("double field width")),
+            line,
+        )?,
         dbf::Value::Bytes(raw) if field.kind == b'D' => {
             Value::Date(raw.try_into().map_err(|_| fail("invalid Date width"))?)
         }
