@@ -761,15 +761,15 @@
     return { index, scope: { thisform: records[0], this: records[at] } };
   }
 
-  function sameMethod(key) {
+  function sameMethod(key, endpoint = "/api/designer/method") {
     const method = state?.method;
-    return Boolean(method && key && method.designer === key.designer && method.row === key.row &&
-      method.name.toUpperCase() === key.name.toUpperCase());
+    return Boolean(method && key && method.endpoint === endpoint && method.designer === key.designer &&
+      method.row === key.row && method.name.toUpperCase() === key.name.toUpperCase());
   }
 
   async function openMethod(load, context) {
     if (opening) return false;
-    if (sameMethod(context.key)) {
+    if (sameMethod(context.key, context.endpoint)) {
       window.workspaceWindows?.activate(dialog);
       input.focus();
       return true;
@@ -785,7 +785,9 @@
       const { index, scope } = methodIndex({ ...context, row: result.row });
       titleIcon?.setAttribute("href", "#icon-method-box");
       state = {
-        method: { designer: result.designer, row: result.row, name: result.method, object: result.object },
+        // Class Designer methods save through their own endpoint; Form Designer methods use the default one.
+        method: { designer: result.designer, row: result.row, name: result.method, object: result.object,
+          endpoint: context.endpoint ?? "/api/designer/method" },
         objectIndex: index, scope, workAreas, baseline: result.body, lastText: result.body, bookmarks: new Set(),
         notify: context.notify, refresh: context.refresh ?? (() => {}), saved: false, onSaved: context.onSaved,
         project: context.project, member: context.member, code: true, focus: document.activeElement,
@@ -821,8 +823,8 @@
     sync();
     try {
       if (owner.method) {
-        const { designer, row, name } = owner.method;
-        const result = await request("save", `${designer}\n${row}\n${name}\n${draft}`, "/api/designer/method");
+        const { designer, row, name, endpoint } = owner.method;
+        const result = await request("save", `${designer}\n${row}\n${name}\n${draft}`, endpoint);
         owner.baseline = draft;
         owner.saved = true;
         owner.onSaved?.(result);

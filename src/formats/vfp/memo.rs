@@ -23,6 +23,14 @@ impl<'a> Blocks<'a> {
     }
 
     pub(super) fn text(&self, block: u32, limit: usize) -> Result<&'a [u8], BlockError> {
+        self.read(block, limit, true)
+    }
+
+    pub(super) fn payload(&self, block: u32, limit: usize) -> Result<&'a [u8], BlockError> {
+        self.read(block, limit, false)
+    }
+
+    fn read(&self, block: u32, limit: usize, text: bool) -> Result<&'a [u8], BlockError> {
         let offset = usize::try_from(block)
             .ok()
             .and_then(|block| block.checked_mul(self.block_size))
@@ -35,7 +43,7 @@ impl<'a> Blocks<'a> {
         let [kind, length, ..] = tail.as_chunks::<4>().0 else {
             return Err(BlockError::Invalid("truncated block header"));
         };
-        if u32::from_be_bytes(*kind) != 1 {
+        if text && u32::from_be_bytes(*kind) != 1 {
             return Err(BlockError::Invalid("expected a text block"));
         }
         let length =

@@ -425,7 +425,11 @@ impl Session {
                     .map(|program| (index, Rc::new(program)))
             })
             .collect();
-        let data = execution.borrow().data_session();
+        let data = if loaded_private_session(&form) {
+            DataSession::default()
+        } else {
+            execution.borrow().data_session()
+        };
         let (alias, binding) = if let Some((binding, table)) = binding.as_ref().zip(table) {
             let bound = data.bind_for_form(&binding.alias, table, binding.path.clone())?;
             (Some(binding.alias.clone()), Some(bound))
@@ -712,7 +716,17 @@ impl Session {
     }
 }
 
+fn loaded_private_session(form: &Object) -> bool {
+    form.properties
+        .get("datasession")
+        .is_some_and(|value| value.trim().parse::<f64>() == Ok(2.0))
+}
+
 impl FormHost for Session {
+    fn data_session(&self) -> Option<DataSession> {
+        Some(self.data.clone())
+    }
+
     fn identity(&self) -> &Arc<()> {
         &self.identity
     }

@@ -450,7 +450,9 @@
   }
 
   function canModify(entry) {
-    if (!entry?.available || !["form", "source"].includes(entry.view)) return false;
+    if (!entry?.available) return false;
+    if (designerKind(entry)) return true;
+    if (!["form", "source"].includes(entry.view)) return false;
     const { editor, busy } = editorFor(entry);
     return !busy || (editor.member?.id === entry.id && editor.project === project);
   }
@@ -461,8 +463,11 @@
     switch (kindOf(entry)) {
       case "Free Tables":
         return { label: "Browse", enabled: entry.available && entry.view === "table", run: () => openBrowse(entry) };
-      case "Reports": case "Labels":
-        return { label: "Preview", enabled: false, title: "Report and label preview is pending." };
+      case "Reports":
+        return { label: "Preview", enabled: canPreview(entry), run: () => openReportPreview(entry),
+          title: canPreview(entry) ? undefined : "Only available .frx reports can be previewed." };
+      case "Labels":
+        return { label: "Preview", enabled: false, title: "Label preview is pending." };
       case "Databases":
         return { label: "Open", enabled: false, title: "Opening databases is pending." };
       case "Queries": case "Forms": case "Menus": case "Programs":
@@ -518,11 +523,17 @@
     memberPathField.title = memberPathField.textContent;
     workspaceLocation.textContent = project === null ? "" : projectInfo?.path ?? "";
     const doc = activeDocument();
+    const tool = toolMode();
     workspaceMode.textContent = running ? "Running…"
+      : tool ? tool
       : doc === "code" ? (window.codeEditor.dirty ? "Code Editor · Unsaved" : "Code Editor")
       : doc === "designer" ? (window.formDesigner.dirty ? "Form Designer · Unsaved" : "Form Designer")
       : "Ready";
     if (dataSession.open) updateSessionDetails();
+    if (debuggerWindow.open) {
+      fillDebugPrograms();
+      updateDebugControls();
+    }
     window.refreshWorkspaceMenus?.();
     projectState?.postMessage({
       open: project !== null,
@@ -659,8 +670,9 @@
   function defaultAction() {
     const entry = selectedEntry();
     if (!entry) return;
-    if (canModify(entry)) modifyMember(entry);
-    else if (entry.available && entry.view === "table") openBrowse(entry);
+    // Tables keep Browse as the double-click action; Modify opens the Table Designer.
+    if (entry.available && entry.view === "table") openBrowse(entry);
+    else if (canModify(entry)) modifyMember(entry);
   }
 
   function setProjectCollapsed(folded) {
@@ -683,6 +695,10 @@
 
   function modifyMember(entry = selectedEntry()) {
     if (!canModify(entry)) return;
+    const kind = designerKind(entry);
+    if (kind === "table") return void openTableDesigner(entry);
+    if (kind === "menu") return void openMenuDesigner(entry);
+    if (kind === "class") return void openClassDesigner(entry);
     const { editor, busy, win } = editorFor(entry);
     if (busy) {
       mdi().activate(win);
@@ -834,8 +850,9 @@
   });
 
   // Project → New File / Project Manager New…: creates a starter member and selects it in the tree.
-  const NEW_KIND = { Programs: "P", Forms: "K", "Free Tables": "D", Queries: "Q", "Text Files": "T" };
-  const NEW_STEM = { P: "program", K: "form", D: "table", Q: "query", T: "text" };
+  const NEW_KIND = { Programs: "P", Forms: "K", "Free Tables": "D", Queries: "Q", "Text Files": "T",
+    Menus: "M", Reports: "R", "Class Libraries": "V" };
+  const NEW_STEM = { P: "program", K: "form", D: "table", Q: "query", T: "text", M: "menu", R: "report", V: "classlib" };
 
   function inferNewKind() {
     if (selectedKey?.startsWith("kind:")) return NEW_KIND[selectedKey.slice(5)] ?? null;
@@ -1454,6 +1471,1061 @@
   document.addEventListener("heritage-document-change", scheduleDocumentView);
   document.addEventListener("mdi-activate", scheduleDocumentView);
 
+  // Designers shared helpers ---------------------------------------------------------------
+  // MODIFY STRUCTURE, MODIFY MENU and MODIFY CLASS open non-modal MDI designers inside _SCREEN.
+  const DESIGNER_KIND = { dbf: "table", mnx: "menu", vcx: "class" };
+  const DESIGNER_TITLES = {
+    "table-designer": "Table Designer", "menu-designer": "Menu Designer", "class-designer": "Class Designer",
+    "debugger-window": "Debugger", "report-preview": "Report Preview",
+  };
+
+  function extensionOf(entry) {
+    return /\.([^.\\/]+)$/.exec(entry?.name ?? "")?.[1]?.toLowerCase() ?? "";
+  }
+
+  function stemOf(name) {
+    return baseName(name).replace(/\.[^.]*$/, "");
+  }
+
+  function designerKind(entry) {
+    return entry?.available ? DESIGNER_KIND[extensionOf(entry)] ?? null : null;
+  }
+
+  function canPreview(entry) {
+    return Boolean(entry?.available && extensionOf(entry) === "frx");
+  }
+
+  function toolMode() {
+    const id = mdi()?.active?.id;
+    if (!DESIGNER_TITLES[id]) return null;
+    if (id === "debugger-window") return debugPaused() ? "Debugger · Paused" : "Debugger";
+    return designerDirty() ? `${DESIGNER_TITLES[id]} · Unsaved` : DESIGNER_TITLES[id];
+  }
+
+  // Returns null when the active window is not a Table or Menu Designer.
+  function designerDirty() {
+    const id = mdi()?.active?.id;
+    if (id === "table-designer") return Boolean(tableState?.dirty);
+    if (id === "menu-designer") return Boolean(menuState?.dirty);
+    return null;
+  }
+
+  function setBusy(win, busy) {
+    win.toggleAttribute("aria-busy", busy);
+    for (const control of win.querySelectorAll(".dsg-actions button, .dsg-grid :is(input, select)")) {
+      if (busy) {
+        control.dataset.wasDisabled = String(control.disabled);
+        control.disabled = true;
+      } else if (control.dataset.wasDisabled !== undefined) {
+        control.disabled = control.dataset.wasDisabled === "true";
+        delete control.dataset.wasDisabled;
+      }
+    }
+  }
+
+  // Editable designer grid: one row per field or menu item, a row pointer, and per-cell controls.
+  function gridEditor(table, columns, { blank, onEdit, onChange }) {
+    const body = table.tBodies[0];
+    const grid = { rows: [], current: -1 };
+
+    function controlFor(column, row, index) {
+      let input;
+      if (column.type === "select") {
+        input = document.createElement("select");
+        input.className = "win-combo";
+        for (const [value, text] of column.options) input.append(new Option(text, value));
+        input.value = row[column.key];
+      } else {
+        input = document.createElement("input");
+        if (column.type === "check") {
+          input.type = "checkbox";
+          input.checked = Boolean(row[column.key]);
+        } else {
+          input.className = "win-input";
+          input.type = column.type === "number" ? "number" : "text";
+          if (column.type === "number") {
+            input.min = String(column.min ?? 0);
+            input.max = String(column.max ?? 254);
+            input.step = "1";
+            input.inputMode = "numeric";
+          }
+          if (column.maxLength) input.maxLength = column.maxLength;
+          if (column.placeholder) input.placeholder = column.placeholder;
+          input.autocomplete = "off";
+          input.spellcheck = false;
+          input.value = row[column.key] ?? "";
+        }
+      }
+      input.setAttribute("aria-label", `${column.label}, row ${index + 1}`);
+      input.dataset.key = column.key;
+      input.disabled = Boolean(column.disabled?.(row));
+      return input;
+    }
+
+    function render(focusKey) {
+      body.replaceChildren(...grid.rows.map((row, index) => {
+        const tr = document.createElement("tr");
+        tr.dataset.index = String(index);
+        tr.classList.toggle("is-current", index === grid.current);
+        const head = element("th", String(index + 1), "dsg-pointer");
+        head.scope = "row";
+        tr.append(head);
+        for (const column of columns) {
+          const cell = element("td", "", `dsg-cell dsg-${column.key}`);
+          cell.append(controlFor(column, row, index));
+          tr.append(cell);
+        }
+        return tr;
+      }));
+      if (focusKey) focusCell(grid.current, focusKey);
+    }
+
+    function setCurrent(index) {
+      grid.current = index;
+      for (const tr of body.rows) tr.classList.toggle("is-current", Number(tr.dataset.index) === index);
+    }
+
+    function focusCell(index, key) {
+      const target = body.rows[index]?.querySelector(`[data-key="${key}"]`);
+      if (!target) return;
+      target.focus();
+      target.select?.();
+    }
+
+    function edit(event) {
+      const input = event.target;
+      const tr = input.closest("tr");
+      const column = columns.find((item) => item.key === input.dataset.key);
+      if (!tr || !column) return;
+      const row = grid.rows[Number(tr.dataset.index)];
+      const value = column.type === "check" ? input.checked : input.value;
+      if (row[column.key] === value) return;
+      row[column.key] = value;
+      if (onEdit?.(row, column.key)) render(column.key);
+      onChange();
+    }
+
+    body.addEventListener("input", edit);
+    body.addEventListener("change", edit);
+    body.addEventListener("focusin", (event) => {
+      const tr = event.target.closest("tr");
+      if (tr) setCurrent(Number(tr.dataset.index));
+    });
+    body.addEventListener("pointerdown", (event) => {
+      const head = event.target.closest(".dsg-pointer");
+      if (!head) return;
+      event.preventDefault();
+      focusCell(Number(head.parentElement.dataset.index), columns[0].key);
+    });
+    // Up/Down move between rows in the same column, like the VFP 9 designer grids.
+    body.addEventListener("keydown", (event) => {
+      if (!["ArrowUp", "ArrowDown"].includes(event.key) || event.altKey || event.ctrlKey || event.metaKey) return;
+      const input = event.target;
+      if (!(input.type === "text" || input.type === "checkbox")) return;
+      const index = Number(input.closest("tr")?.dataset.index);
+      const next = index + (event.key === "ArrowDown" ? 1 : -1);
+      if (next < 0 || next >= grid.rows.length) return;
+      event.preventDefault();
+      focusCell(next, input.dataset.key);
+    });
+
+    return {
+      get rows() { return grid.rows; },
+      get current() { return grid.current; },
+      load(rows) {
+        grid.rows = rows;
+        grid.current = -1;
+        render();
+      },
+      insert() {
+        const at = grid.current < 0 ? grid.rows.length : grid.current;
+        grid.rows.splice(at, 0, blank(grid.rows));
+        grid.current = at;
+        render(columns[0].key);
+        onChange();
+      },
+      remove() {
+        if (grid.current < 0 || grid.current >= grid.rows.length) return false;
+        grid.rows.splice(grid.current, 1);
+        grid.current = Math.min(grid.current, grid.rows.length - 1);
+        render(grid.current >= 0 ? columns[0].key : null);
+        onChange();
+        return true;
+      },
+      focusCell,
+      focus() { focusCell(Math.max(0, grid.current), columns[0].key); },
+    };
+  }
+
+  function confirmDiscard(owner, message) {
+    return !owner?.dirty || window.confirm(message);
+  }
+
+  // Table Designer (MODIFY STRUCTURE) ---------------------------------------------------------
+  const tableWindow = $("table-designer");
+  const tableStatus = $("table-designer-status");
+  const FIELD_TYPES = [["C", "Character"], ["N", "Numeric"], ["L", "Logical"], ["D", "Date"], ["M", "Memo"],
+    ["I", "Integer"], ["Y", "Currency"]];
+  const FIXED_WIDTH = { L: 1, D: 8, M: 4, I: 4, Y: 8 };
+  const FIELD_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,9}$/;
+  let tableState = null;
+
+  function fieldKind(kind) {
+    const text = String(kind ?? "").trim();
+    const match = FIELD_TYPES.find(([value, label]) => value === text.toUpperCase() || label.toLowerCase() === text.toLowerCase());
+    return match?.[0] ?? (text.charAt(0).toUpperCase() || "C");
+  }
+
+  const tableGrid = gridEditor($("table-designer-grid"), [
+    { key: "name", label: "Name", type: "text", maxLength: 10 },
+    { key: "kind", label: "Type", type: "select", options: FIELD_TYPES },
+    { key: "width", label: "Width", type: "number", min: 1, max: 254, disabled: (row) => row.kind in FIXED_WIDTH },
+    { key: "decimals", label: "Decimal", type: "number", min: 0, max: 18, disabled: (row) => row.kind !== "N" },
+    { key: "nullable", label: "NULL", type: "check" },
+  ], {
+    blank: () => ({ name: "", kind: "C", width: "10", decimals: "0", nullable: false }),
+    onEdit(row, key) {
+      if (key !== "kind") return false;
+      if (row.kind in FIXED_WIDTH) {
+        row.width = String(FIXED_WIDTH[row.kind]);
+        row.decimals = row.kind === "Y" ? "4" : "0";
+      } else {
+        const limit = row.kind === "N" ? 20 : 254;
+        if (!(Number(row.width) >= 1 && Number(row.width) <= limit)) row.width = "10";
+        if (row.kind !== "N") row.decimals = "0";
+      }
+      return true;
+    },
+    onChange() {
+      if (!tableState) return;
+      tableState.dirty = true;
+      describeTable();
+      updateUI();
+    },
+  });
+
+  function describeTable() {
+    const rows = tableGrid.rows;
+    const nullable = rows.filter((row) => row.nullable).length;
+    const length = 1 + rows.reduce((sum, row) => sum + (Number(row.width) || 0), 0) + Math.ceil(nullable / 8);
+    status(tableStatus, `Fields: ${rows.length} · Record length: ${length}${tableState?.dirty ? " · Unsaved changes" : ""}`);
+  }
+
+  async function openTableDesigner(entry, id = project) {
+    if (tableState?.busy) return;
+    if (tableState && tableWindow.open) {
+      if (tableState.entry.id === entry.id && tableState.project === id) {
+        mdi().activate(tableWindow);
+        return;
+      }
+      if (!closeTableDesigner()) return;
+    }
+    const owner = tableState = { project: id, entry, path: "", dirty: false, busy: true };
+    $("table-designer-title").textContent = `Table Designer - ${baseName(entry.name)}`;
+    tableGrid.load([]);
+    mdi().open(tableWindow, false);
+    setBusy(tableWindow, true);
+    status(tableStatus, "Reading the table structure…");
+    try {
+      const data = await post("/api/table-designer/open", `${id}\n${entry.id}`);
+      if (tableState !== owner) return;
+      owner.path = data.path;
+      tableGrid.load((data.fields ?? []).map((field) => ({
+        name: String(field.name ?? ""), kind: fieldKind(field.kind), width: String(field.width ?? ""),
+        decimals: String(field.decimals ?? 0), nullable: Boolean(field.nullable),
+      })));
+      describeTable();
+    } catch (error) {
+      if (tableState === owner) status(tableStatus, error.message, true);
+    } finally {
+      if (tableState === owner) {
+        owner.busy = false;
+        setBusy(tableWindow, false);
+        if (owner.path) tableGrid.focus();
+      }
+      updateUI();
+    }
+  }
+
+  function tableProblem(rows) {
+    if (!rows.length) return { index: -1, message: "A table needs at least one field." };
+    const seen = new Set();
+    for (const [index, row] of rows.entries()) {
+      const name = row.name.trim();
+      const where = `Field ${index + 1}`;
+      if (!FIELD_NAME.test(name)) return { index, key: "name", message: `${where}: enter a name of up to 10 letters, digits or underscores.` };
+      if (seen.has(name.toUpperCase())) return { index, key: "name", message: `${where}: the field name ${name} is already used.` };
+      seen.add(name.toUpperCase());
+      const width = Number(row.width);
+      const limit = row.kind === "N" ? 20 : 254;
+      if (!(row.kind in FIXED_WIDTH) && !(Number.isInteger(width) && width >= 1 && width <= limit)) {
+        return { index, key: "width", message: `${where}: the width must be from 1 to ${limit}.` };
+      }
+      const decimals = Number(row.decimals);
+      if (row.kind === "N" && !(Number.isInteger(decimals) && decimals >= 0 && (decimals === 0 || decimals <= width - 2))) {
+        return { index, key: "decimals", message: `${where}: decimals must be smaller than the width minus one.` };
+      }
+    }
+    return null;
+  }
+
+  function fieldLine(row) {
+    const width = FIXED_WIDTH[row.kind] ?? Number(row.width);
+    const decimals = row.kind === "N" || row.kind === "Y" ? Number(row.decimals) || 0 : 0;
+    return [row.name.trim(), row.kind, width, decimals, row.nullable ? "true" : "false"].join("|");
+  }
+
+  async function saveTableDesigner() {
+    const owner = tableState;
+    if (!owner || owner.busy || !owner.path) return;
+    const problem = tableProblem(tableGrid.rows);
+    if (problem) {
+      status(tableStatus, problem.message, true);
+      if (problem.key) tableGrid.focusCell(problem.index, problem.key);
+      return;
+    }
+    owner.busy = true;
+    setBusy(tableWindow, true);
+    status(tableStatus, "Saving the table structure…");
+    try {
+      const data = await post("/api/table-designer/save", [owner.path, ...tableGrid.rows.map(fieldLine)].join("\n"));
+      if (tableState !== owner) return;
+      owner.dirty = false;
+      owner.busy = false;
+      setBusy(tableWindow, false);
+      closeTableDesigner();
+      setStatus(`${baseName(data.path ?? owner.path)} structure saved.`);
+    } catch (error) {
+      if (tableState === owner) status(tableStatus, error.message, true);
+    } finally {
+      if (tableState === owner && owner.busy) {
+        owner.busy = false;
+        setBusy(tableWindow, false);
+      }
+      updateUI();
+    }
+  }
+
+  function closeTableDesigner() {
+    if (!tableState) {
+      tableWindow.close();
+      return true;
+    }
+    if (tableState.busy || !confirmDiscard(tableState, `Discard changes to the structure of ${baseName(tableState.entry.name)}?`)) return false;
+    tableState = null;
+    tableWindow.close();
+    updateUI();
+    return true;
+  }
+
+  $("table-designer-ok").addEventListener("click", saveTableDesigner);
+  $("table-designer-cancel").addEventListener("click", closeTableDesigner);
+  $("table-designer-insert").addEventListener("click", () => tableState && !tableState.busy && tableGrid.insert());
+  $("table-designer-delete").addEventListener("click", () => tableState && !tableState.busy && tableGrid.remove());
+  tableWindow.addEventListener("mdi-close", (event) => {
+    event.preventDefault();
+    closeTableDesigner();
+  });
+
+  // Menu Designer (MODIFY MENU) --------------------------------------------------------------
+  const menuWindow = $("menu-designer");
+  const menuStatus = $("menu-designer-status");
+  const MENU_RESULTS = [["Command", "Command"], ["Submenu", "Submenu"], ["Procedure", "Procedure"]];
+  let menuState = null;
+
+  function menuResult(kind) {
+    const text = String(kind ?? "").trim().toLowerCase();
+    return MENU_RESULTS.find(([value]) => value.toLowerCase() === text || (text.startsWith("sub") && value === "Submenu") ||
+      (text.startsWith("proc") && value === "Procedure"))?.[0] ?? "Command";
+  }
+
+  const menuGrid = gridEditor($("menu-designer-grid"), [
+    { key: "prompt", label: "Prompt", type: "text", maxLength: 254, placeholder: "\\<Prompt" },
+    { key: "resultKind", label: "Result", type: "select", options: MENU_RESULTS },
+    { key: "command", label: "Command", type: "text", maxLength: 254 },
+    { key: "shortcut", label: "Shortcut", type: "text", maxLength: 40, placeholder: "CTRL+K" },
+  ], {
+    blank: () => ({ prompt: "", resultKind: "Command", command: "", shortcut: "" }),
+    onChange() {
+      if (!menuState) return;
+      menuState.dirty = true;
+      status(menuStatus, `${menuGrid.rows.length} menu items · Unsaved changes`);
+      updateUI();
+    },
+  });
+
+  function loadMenuItems(items) {
+    menuGrid.load((items ?? []).map((item) => ({
+      prompt: String(item.prompt ?? ""), resultKind: menuResult(item.resultKind),
+      command: String(item.command ?? ""), shortcut: String(item.shortcut ?? ""),
+    })));
+  }
+
+  function showMenuOutput(mprPath, text) {
+    $("menu-designer-mpr").textContent = mprPath ? baseName(mprPath) : "";
+    $("menu-designer-code").textContent = limited(text ?? "");
+    $("menu-designer-output").hidden = !text;
+  }
+
+  async function openMenuDesigner(entry, id = project) {
+    if (menuState?.busy) return;
+    if (menuState && menuWindow.open) {
+      if (menuState.entry.id === entry.id && menuState.project === id) {
+        mdi().activate(menuWindow);
+        return;
+      }
+      if (!closeMenuDesigner()) return;
+    }
+    const owner = menuState = { project: id, entry, path: "", dirty: false, busy: true, loaded: false };
+    $("menu-designer-title").textContent = `Menu Designer - ${baseName(entry.name)}`;
+    menuGrid.load([]);
+    showMenuOutput("", "");
+    mdi().open(menuWindow, false);
+    setBusy(menuWindow, true);
+    status(menuStatus, "Reading the menu…");
+    try {
+      const data = await post("/api/menu-designer/open", `${id}\n${entry.id}`);
+      if (menuState !== owner) return;
+      owner.path = data.path;
+      owner.loaded = true;
+      loadMenuItems(data.items);
+      status(menuStatus, menuGrid.rows.length ? `${menuGrid.rows.length} menu items · Generates ${baseName(data.mprPath ?? "")}`
+        : "Insert a menu item, then choose Generate….");
+    } catch (error) {
+      if (menuState === owner) status(menuStatus, error.message, true);
+    } finally {
+      if (menuState === owner) {
+        owner.busy = false;
+        setBusy(menuWindow, false);
+        if (owner.loaded) (menuGrid.rows.length ? menuGrid.focus() : $("menu-designer-insert").focus());
+      }
+      updateUI();
+    }
+  }
+
+  async function generateMenu() {
+    const owner = menuState;
+    if (!owner || owner.busy || !owner.loaded) return;
+    for (const [index, row] of menuGrid.rows.entries()) {
+      const bad = ["prompt", "command", "shortcut"].find((key) => /[|\r\n]/.test(row[key]));
+      if (bad) {
+        status(menuStatus, `Item ${index + 1}: the ${bad} cannot contain a vertical bar.`, true);
+        menuGrid.focusCell(index, bad);
+        return;
+      }
+      if (!row.prompt.trim()) {
+        status(menuStatus, `Item ${index + 1}: enter a prompt.`, true);
+        menuGrid.focusCell(index, "prompt");
+        return;
+      }
+    }
+    owner.busy = true;
+    setBusy(menuWindow, true);
+    status(menuStatus, "Generating the menu program…");
+    const lines = menuGrid.rows.map((row) => [row.prompt, row.resultKind, row.command, row.shortcut].join("|"));
+    try {
+      const data = await post("/api/menu-designer/save", [owner.project, owner.entry.id, ...lines].join("\n"));
+      if (menuState !== owner) return;
+      owner.dirty = false;
+      const current = menuGrid.current;
+      loadMenuItems(data.items);
+      showMenuOutput(data.mprPath, data.mprText);
+      const message = `Generated ${baseName(data.mprPath ?? "menu.mpr")}.`;
+      status(menuStatus, message);
+      setStatus(message);
+      if (current >= 0) menuGrid.focusCell(Math.min(current, menuGrid.rows.length - 1), "prompt");
+    } catch (error) {
+      if (menuState === owner) status(menuStatus, error.message, true);
+    } finally {
+      if (menuState === owner) {
+        owner.busy = false;
+        setBusy(menuWindow, false);
+      }
+      updateUI();
+    }
+  }
+
+  function closeMenuDesigner() {
+    if (!menuState) {
+      menuWindow.close();
+      return true;
+    }
+    if (menuState.busy || !confirmDiscard(menuState, `Discard unsaved changes to ${baseName(menuState.entry.name)}?`)) return false;
+    menuState = null;
+    menuWindow.close();
+    updateUI();
+    return true;
+  }
+
+  $("menu-designer-insert").addEventListener("click", () => menuState?.loaded && !menuState.busy && menuGrid.insert());
+  $("menu-designer-delete").addEventListener("click", () => menuState?.loaded && !menuState.busy && menuGrid.remove());
+  $("menu-designer-generate").addEventListener("click", generateMenu);
+  $("menu-designer-close").addEventListener("click", closeMenuDesigner);
+  menuWindow.addEventListener("mdi-close", (event) => {
+    event.preventDefault();
+    closeMenuDesigner();
+  });
+
+  // Class Designer (MODIFY CLASS) ------------------------------------------------------------
+  const classWindow = $("class-designer");
+  const classList = $("class-designer-classes");
+  const classInfo = $("class-designer-info");
+  const classProperties = $("class-designer-properties");
+  const classMethods = $("class-designer-methods");
+  const classStatus = $("class-designer-status");
+  const CLASS_ENDPOINT = "/api/class-designer/method";
+  let classState = null;
+
+  function listboxOption(id, label, selected, ...children) {
+    const option = element("div", "", "cd-option");
+    option.id = id;
+    option.setAttribute("role", "option");
+    option.setAttribute("aria-selected", String(selected));
+    option.setAttribute("aria-label", label);
+    option.append(...children);
+    return option;
+  }
+
+  function currentClass() {
+    return classState?.classes[classState.selected] ?? null;
+  }
+
+  function renderClasses() {
+    const classes = classState?.classes ?? [];
+    classList.replaceChildren(...classes.map((item, index) => {
+      const parent = item.parentClass || item.base || "";
+      return listboxOption(`class-designer-class-${index}`, [item.name, item.base, parent !== item.base ? parent : ""].filter(Boolean).join(" "),
+        index === classState.selected, icon("classlib-vcx"), element("span", String(item.name ?? ""), "cd-name"),
+        element("span", item.base ?? "", "cd-detail"), element("span", parent !== item.base ? parent : "", "cd-detail cd-parent"));
+    }));
+    const selected = classList.querySelector("[aria-selected='true']");
+    if (selected) classList.setAttribute("aria-activedescendant", selected.id);
+    else classList.removeAttribute("aria-activedescendant");
+    renderClassDetail();
+  }
+
+  function renderClassDetail() {
+    const item = currentClass();
+    const facts = item ? [["Class", item.name], ["Based on", item.base], ["Parent class", item.parentClass],
+      ["Library", item.library || baseName(classState.path || classState.entry.name)]].filter(([, value]) => value) : [];
+    classInfo.replaceChildren(...facts.flatMap(([term, value]) => [element("dt", term), element("dd", value)]));
+    classProperties.tBodies[0].replaceChildren(...(item?.properties ?? []).map(([name, value]) => {
+      const row = document.createElement("tr");
+      row.append(element("td", String(name), "pane-key"), element("td", String(value ?? ""), "pane-value"));
+      return row;
+    }));
+    // Stored procedures plus the base class's VFP events and methods, like the Properties window's Methods tab.
+    const stored = new Set((item?.methods ?? []).map((name) => String(name).toUpperCase()));
+    const names = new Map((item ? window.formDesigner.methodSlots(item.base || item.parentClass) : []).map((name) => [name.toUpperCase(), name]));
+    for (const name of item?.methods ?? []) {
+      if (!names.has(String(name).toUpperCase())) names.set(String(name).toUpperCase(), String(name));
+    }
+    const methods = [...names.values()].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
+    if (classState && !methods.includes(classState.method)) {
+      classState.method = methods.find((name) => stored.has(name.toUpperCase())) ?? methods.find((name) => name === "Init") ?? methods[0] ?? null;
+    }
+    classMethods.replaceChildren(...methods.map((name, index) => {
+      const user = stored.has(name.toUpperCase());
+      const option = listboxOption(`class-designer-method-${index}`, name, name === classState.method,
+        icon(user ? "method-box" : "event-bolt"), element("span", name, "cd-name"),
+        element("span", user ? "[User Procedure]" : "[Default]", "cd-detail"));
+      option.classList.toggle("is-user", user);
+      return option;
+    }));
+    const active = classMethods.querySelector("[aria-selected='true']");
+    if (active) classMethods.setAttribute("aria-activedescendant", active.id);
+    else classMethods.removeAttribute("aria-activedescendant");
+    $("class-designer-code").disabled = !classState?.method || classState.busy;
+  }
+
+  async function openClassDesigner(entry, id = project) {
+    if (classState?.busy) return;
+    if (classState && classWindow.open) {
+      if (classState.entry.id === entry.id && classState.project === id) {
+        mdi().activate(classWindow);
+        return;
+      }
+      if (!closeClassDesigner()) return;
+    }
+    const owner = classState = { project: id, entry, id: null, path: "", classes: [], selected: -1, method: null, busy: true };
+    $("class-designer-title").textContent = `Class Designer - ${baseName(entry.name)}`;
+    renderClasses();
+    mdi().open(classWindow, false);
+    status(classStatus, "Reading the class library…");
+    try {
+      const data = await post("/api/class-designer/open", `${id}\n${entry.id}`);
+      if (classState !== owner) return;
+      owner.id = data.id;
+      owner.path = data.path ?? "";
+      owner.classes = data.classes ?? [];
+      owner.selected = owner.classes.length ? 0 : -1;
+      status(classStatus, owner.classes.length ? `${owner.classes.length} classes` : "This class library has no classes.");
+    } catch (error) {
+      if (classState === owner) status(classStatus, error.message, true);
+    } finally {
+      if (classState === owner) {
+        owner.busy = false;
+        renderClasses();
+        classList.focus({ preventScroll: true });
+      }
+      updateUI();
+    }
+  }
+
+  function selectClass(index) {
+    if (!classState || index < 0 || index >= classState.classes.length) return;
+    classState.selected = index;
+    classState.method = null;
+    renderClasses();
+    classList.querySelector("[aria-selected='true']")?.scrollIntoView({ block: "nearest" });
+  }
+
+  // Selection updates the existing options in place so a double-click keeps its target.
+  function selectMethod(name) {
+    if (!classState) return;
+    classState.method = name;
+    let active = null;
+    for (const option of classMethods.children) {
+      const on = option.getAttribute("aria-label") === name;
+      option.setAttribute("aria-selected", String(on));
+      if (on) active = option;
+    }
+    if (active) classMethods.setAttribute("aria-activedescendant", active.id);
+    else classMethods.removeAttribute("aria-activedescendant");
+    active?.scrollIntoView({ block: "nearest" });
+    $("class-designer-code").disabled = !name || classState.busy;
+  }
+
+  async function openClassMethod(name = classState?.method) {
+    const owner = classState;
+    const item = currentClass();
+    if (!owner || owner.id == null || !item || !name) return;
+    const objects = [item, ...owner.classes.filter((other) => other !== item)].map((other) => ({
+      name: other.name, class: other.base || other.parentClass || "Custom", methods: other.methods ?? [], row: other.row,
+    }));
+    await window.codeEditor.openMethod(async () => {
+      const result = await post(`${CLASS_ENDPOINT}/open`, `${owner.id}\n${item.row}\n${name}`);
+      return { designer: result.id, row: result.row, method: result.method, object: result.className, body: result.body };
+    }, {
+      key: { designer: owner.id, row: item.row, name }, endpoint: CLASS_ENDPOINT,
+      formName: stemOf(owner.entry.name), project: owner.project, member: owner.entry, objects, notify: updateUI,
+      onSaved(result) {
+        const target = owner.classes.find((other) => other.row === result.row);
+        if (target && Array.isArray(result.methods)) target.methods = result.methods;
+        if (classState !== owner) return;
+        renderClassDetail();
+        status(classStatus, `${result.className}.${result.method} saved.`);
+      },
+    });
+    updateUI();
+  }
+
+  function ownsClassMethod(owner = classState) {
+    const method = window.codeEditor.method;
+    return Boolean(owner && method?.endpoint === CLASS_ENDPOINT && method.designer === owner.id);
+  }
+
+  function closeClassDesigner() {
+    if (!classState) {
+      classWindow.close();
+      return true;
+    }
+    if (classState.busy) return false;
+    if (ownsClassMethod()) {
+      window.codeEditor.close();
+      if (window.codeEditor.active) return false;
+    }
+    classState = null;
+    classWindow.close();
+    updateUI();
+    return true;
+  }
+
+  function listboxKeys(list, count, current, move, run) {
+    list.addEventListener("keydown", (event) => {
+      if (event.altKey || event.ctrlKey || event.metaKey) return;
+      const total = count();
+      const index = current();
+      const step = { ArrowDown: 1, ArrowUp: -1, PageDown: 8, PageUp: -8 }[event.key];
+      if (step) move(Math.max(0, Math.min(total - 1, index + step)));
+      else if (event.key === "Home") move(0);
+      else if (event.key === "End") move(total - 1);
+      else if (event.key === "Enter" && run) run();
+      else return;
+      event.preventDefault();
+    });
+  }
+
+  classList.addEventListener("click", (event) => {
+    const option = event.target.closest("[role='option']");
+    if (option) selectClass(Array.from(classList.children).indexOf(option));
+  });
+  listboxKeys(classList, () => classState?.classes.length ?? 0, () => classState?.selected ?? -1, selectClass, null);
+  classMethods.addEventListener("click", (event) => {
+    const option = event.target.closest("[role='option']");
+    if (option) selectMethod(option.getAttribute("aria-label"));
+  });
+  classMethods.addEventListener("dblclick", (event) => {
+    const option = event.target.closest("[role='option']");
+    if (option) openClassMethod(option.getAttribute("aria-label"));
+  });
+  listboxKeys(classMethods, () => classMethods.childElementCount,
+    () => Array.from(classMethods.children).findIndex((option) => option.getAttribute("aria-selected") === "true"),
+    (index) => selectMethod(classMethods.children[index]?.getAttribute("aria-label") ?? null), () => openClassMethod());
+  $("class-designer-code").addEventListener("click", () => openClassMethod());
+  classWindow.addEventListener("mdi-close", (event) => {
+    event.preventDefault();
+    closeClassDesigner();
+  });
+
+  // Debugger (Tools → Debugger): Trace, Locals, Watch, Call Stack and Debug Output panes --------
+  const debuggerWindow = $("debugger-window");
+  const debuggerProgram = $("debugger-program");
+  const debuggerStart = $("debugger-start");
+  const traceList = $("debugger-trace");
+  const debugStatus = $("debugger-status");
+  const watchInput = $("debugger-watch-input");
+  const debugButtons = Array.from(debuggerWindow.querySelectorAll("[data-debug-action]"));
+  const pendingBreakpoints = new Map();
+  let debug = null;
+  let debugBusy = false;
+  let programSignature = "";
+
+  function debugPaused() {
+    return debug?.snapshot?.status === "paused";
+  }
+
+  function debugKey(projectId, memberId) {
+    return `${projectId}:${memberId}`;
+  }
+
+  function breakpointSet() {
+    if (!debug) return new Set();
+    const key = debugKey(debug.project, debug.entry.id);
+    if (!pendingBreakpoints.has(key)) pendingBreakpoints.set(key, new Set());
+    return pendingBreakpoints.get(key);
+  }
+
+  function fillDebugPrograms(prefer = null) {
+    const programs = entries.filter((entry) => entry.available && /\.prg$/i.test(entry.name));
+    const signature = `${project}|${programs.map((entry) => `${entry.id}:${entry.name}`).join("|")}`;
+    if (signature !== programSignature) {
+      programSignature = signature;
+      const previous = debuggerProgram.value;
+      debuggerProgram.replaceChildren(...programs.map((entry) => {
+        const option = new Option(baseName(entry.name), entry.id);
+        option.title = memberPath(entry);
+        return option;
+      }));
+      if (programs.some((entry) => String(entry.id) === previous)) debuggerProgram.value = previous;
+      else if (programs.length) debuggerProgram.value = String((programs.find((entry) => entry.main) ?? programs[0]).id);
+    }
+    if (prefer && programs.includes(prefer)) debuggerProgram.value = String(prefer.id);
+  }
+
+  function updateDebugControls() {
+    const paused = debugPaused();
+    // Requests in flight are ignored rather than disabling controls, so keyboard focus stays put while stepping.
+    debuggerStart.disabled = project === null || !debuggerProgram.options.length;
+    debuggerProgram.disabled = debugBusy || !debuggerProgram.options.length;
+    for (const button of debugButtons) button.disabled = !paused;
+    watchInput.disabled = $("debugger-watch-add").disabled = !paused;
+    debuggerWindow.toggleAttribute("aria-busy", debugBusy);
+    debuggerWindow.classList.toggle("is-paused", paused);
+  }
+
+  function rowOf(...cells) {
+    const row = document.createElement("tr");
+    for (const cell of cells) row.append(cell instanceof Node ? cell : element("td", String(cell ?? ""), ""));
+    return row;
+  }
+
+  function emptyRow(table, message) {
+    const cell = element("td", message, "pane-empty");
+    cell.colSpan = table.tHead.rows[0].cells.length;
+    return rowOf(cell);
+  }
+
+  function renderTrace(snapshot) {
+    const lines = snapshot?.sourceLines ?? [];
+    const breakpoints = breakpointSet();
+    const active = snapshot?.status === "paused" ? Number(snapshot.line) : null;
+    $("debugger-trace-file").textContent = snapshot?.file ? baseName(snapshot.file) : debug ? baseName(debug.entry.name) : "";
+    traceList.dataset.empty = debug ? (debugBusy ? "Loading…" : "No source is available.") : "Choose a program and click Start.";
+    traceList.replaceChildren(...lines.map((text, index) => {
+      const number = index + 1;
+      const line = element("li", "", "dbg-line");
+      line.dataset.line = String(number);
+      const gutter = element("button", "", "dbg-gutter");
+      gutter.type = "button";
+      gutter.tabIndex = -1;
+      gutter.setAttribute("aria-label", `Breakpoint at line ${number}`);
+      gutter.setAttribute("aria-pressed", String(breakpoints.has(number)));
+      gutter.append(icon("breakpoint", "dbg-bp"), icon("trace-arrow", "dbg-arrow"));
+      line.classList.toggle("has-breakpoint", breakpoints.has(number));
+      if (number === active) {
+        line.classList.add("is-current");
+        line.setAttribute("aria-current", "step");
+      }
+      line.append(gutter, element("span", String(number), "dbg-lineno"), element("code", String(text ?? "").replaceAll("\t", "    "), "dbg-src"));
+      return line;
+    }));
+    traceList.querySelector(".is-current")?.scrollIntoView({ block: "nearest" });
+  }
+
+  function renderDebugger() {
+    const snapshot = debug?.snapshot ?? null;
+    renderTrace(snapshot);
+    const locals = $("debugger-locals");
+    const watch = $("debugger-watch");
+    const stack = $("debugger-stack");
+    const localRows = snapshot?.locals ?? [];
+    locals.tBodies[0].replaceChildren(...(localRows.length ? localRows.map((item) =>
+      rowOf(element("td", String(item.name ?? ""), "pane-key"), element("td", String(item.value ?? ""), "pane-value"),
+        element("td", String(item.kind ?? ""), "pane-kind")))
+      : [emptyRow(locals, snapshot ? "No variables in scope." : "")]));
+    const watchRows = snapshot?.watches ?? [];
+    watch.tBodies[0].replaceChildren(...(watchRows.length ? watchRows.map((item) => {
+      const remove = element("button", "", "caption-button dbg-remove");
+      remove.type = "button";
+      remove.dataset.expr = item.expr;
+      remove.setAttribute("aria-label", `Remove watch ${item.expr}`);
+      remove.append(icon("close-x"));
+      const cell = element("td", "", "pane-action");
+      cell.append(remove);
+      return rowOf(element("td", String(item.expr ?? ""), "pane-key"), element("td", String(item.value ?? ""), "pane-value"), cell);
+    }) : [emptyRow(watch, debugPaused() ? "Type an expression and choose Add." : "")]));
+    const frames = snapshot?.stack ?? [];
+    const current = frames.findIndex((frame) => Number(frame.line) === Number(snapshot?.line) &&
+      baseName(frame.file ?? "").toLowerCase() === baseName(snapshot?.file ?? "").toLowerCase());
+    stack.tBodies[0].replaceChildren(...(frames.length ? frames.map((frame, index) => {
+      const marker = element("td", "", "pane-marker");
+      if (index === (current < 0 ? 0 : current) && debugPaused()) marker.append(icon("trace-arrow"));
+      return rowOf(marker, element("td", String(frame.routine ?? ""), "pane-key"), element("td", baseName(frame.file ?? ""), ""),
+        element("td", String(frame.line ?? ""), "pane-number"));
+    }) : [emptyRow(stack, "")]));
+    $("debugger-output").textContent = limited(snapshot?.output ?? "");
+    if (debug?.cancelled) status(debugStatus, "Cancelled");
+    else if (!snapshot) status(debugStatus, debug ? "Starting…" : project === null ? "Open a project to debug its programs."
+      : "Choose a program and click Start.");
+    else if (snapshot.status === "paused") status(debugStatus, `Paused at line ${snapshot.line}`);
+    else if (snapshot.status === "finished") status(debugStatus, "Finished");
+    else status(debugStatus, snapshot.error || "The program stopped with an error.", true);
+    updateDebugControls();
+  }
+
+  async function debugRequest(url, body, owner) {
+    debugBusy = true;
+    updateDebugControls();
+    try {
+      const snapshot = await post(url, body);
+      if (debug !== owner) return null;
+      // A finished or cancelled session may omit its source; the Trace keeps the last listing for breakpoints.
+      if (!snapshot.sourceLines?.length && owner.snapshot?.sourceLines?.length) snapshot.sourceLines = owner.snapshot.sourceLines;
+      owner.snapshot = snapshot;
+      if (Array.isArray(snapshot.breakpoints)) {
+        pendingBreakpoints.set(debugKey(owner.project, owner.entry.id), new Set(snapshot.breakpoints.map(Number)));
+      }
+      return snapshot;
+    } catch (error) {
+      if (debug === owner) owner.failure = error.message;
+      return null;
+    } finally {
+      debugBusy = false;
+      if (debug === owner) {
+        renderDebugger();
+        if (owner.failure) status(debugStatus, owner.failure, true);
+        owner.failure = null;
+      }
+      updateUI();
+    }
+  }
+
+  function cancelSession(owner) {
+    if (owner?.snapshot?.status === "paused" && owner.snapshot.sessionId != null) {
+      post("/api/debugger/step", `${owner.snapshot.sessionId}\ncancel`).catch(() => {});
+    }
+  }
+
+  async function debugStart() {
+    const entry = entries.find((item) => String(item.id) === debuggerProgram.value);
+    if (!entry || debugBusy || project === null) return;
+    cancelSession(debug);
+    const previous = debug;
+    const owner = debug = { project, entry, snapshot: null, cancelled: false };
+    if (previous && debugKey(previous.project, previous.entry.id) !== debugKey(project, entry.id)) watchInput.value = "";
+    const breakpoints = [...breakpointSet()].sort((a, b) => a - b).join(",");
+    renderDebugger();
+    status(debugStatus, `Starting ${baseName(entry.name)}…`);
+    await debugRequest("/api/debugger/start", `${project}\n${entry.id}\n${breakpoints}`, owner);
+  }
+
+  async function debugStep(action) {
+    const owner = debug;
+    if (!owner || debugBusy || owner.snapshot?.sessionId == null || !debugPaused()) return;
+    const snapshot = await debugRequest("/api/debugger/step", `${owner.snapshot.sessionId}\n${action}`, owner);
+    if (action === "cancel" && snapshot && debug === owner && snapshot.status !== "error") {
+      owner.cancelled = true;
+      renderDebugger();
+    }
+    if (snapshot && action.startsWith("watch-add:")) watchInput.value = "";
+  }
+
+  async function toggleBreakpoint(line) {
+    if (!debug || !Number.isInteger(line) || line < 1) return;
+    if (debugPaused()) {
+      await debugStep(`toggle-bp:${line}`);
+      return;
+    }
+    const breakpoints = breakpointSet();
+    if (breakpoints.has(line)) breakpoints.delete(line);
+    else breakpoints.add(line);
+    renderTrace(debug.snapshot);
+  }
+
+  function showDebugger() {
+    const entry = selectedEntry();
+    fillDebugPrograms(entry && /\.prg$/i.test(entry.name) ? entry : null);
+    mdi().open(debuggerWindow, false);
+    renderDebugger();
+    (debugPaused() ? $("debugger-over") : debuggerStart.disabled ? debuggerProgram : debuggerStart).focus({ preventScroll: true });
+    updateUI();
+  }
+
+  function closeDebugger() {
+    cancelSession(debug);
+    if (debug?.snapshot?.status === "paused") debug.cancelled = true;
+    debuggerWindow.close();
+    updateUI();
+    return true;
+  }
+
+  debuggerStart.addEventListener("click", debugStart);
+  for (const button of debugButtons) button.addEventListener("click", () => debugStep(button.dataset.debugAction));
+  debuggerProgram.addEventListener("change", () => {
+    if (!debugPaused() && debug?.entry.id !== Number(debuggerProgram.value)) {
+      debug = null;
+      renderDebugger();
+    }
+  });
+  traceList.addEventListener("click", (event) => {
+    const gutter = event.target.closest(".dbg-gutter");
+    if (gutter) toggleBreakpoint(Number(gutter.closest("[data-line]").dataset.line));
+  });
+  traceList.addEventListener("dblclick", (event) => {
+    const line = event.target.closest("[data-line]");
+    if (line && !event.target.closest(".dbg-gutter")) toggleBreakpoint(Number(line.dataset.line));
+  });
+  $("debugger-watch-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const expression = watchInput.value.trim();
+    if (expression) debugStep(`watch-add:${expression}`);
+  });
+  $("debugger-watch").addEventListener("click", (event) => {
+    const button = event.target.closest(".dbg-remove");
+    if (button) debugStep(`watch-remove:${button.dataset.expr}`);
+  });
+  debuggerWindow.addEventListener("keydown", (event) => {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.isComposing) return;
+    if (event.key === "F9") {
+      event.preventDefault();
+      toggleBreakpoint(Number(debug?.snapshot?.line));
+      return;
+    }
+    const action = { F5: "resume", F6: "over", F8: "into" }[event.key];
+    if (!action) return;
+    event.preventDefault();
+    if (action === "resume" && !debugPaused()) debugStart();
+    else debugStep(action);
+  });
+  debuggerWindow.addEventListener("mdi-close", (event) => {
+    event.preventDefault();
+    closeDebugger();
+  });
+
+  // Report Preview (REPORT FORM … PREVIEW) ----------------------------------------------------
+  const reportWindow = $("report-preview");
+  const reportDesk = $("report-preview-desk");
+  const reportText = $("report-preview-text");
+  const reportPage = $("report-preview-page");
+  const reportPrevious = $("report-preview-previous");
+  const reportNext = $("report-preview-next");
+  let report = null;
+
+  function reportPages(data) {
+    if (Array.isArray(data.pages) && data.pages.length) return data.pages.map(String);
+    if (!data.html) return [];
+    // Fallback: the HTML rendition is shown as plain text; report markup never executes in the IDE.
+    const text = new DOMParser().parseFromString(String(data.html), "text/html").body.textContent ?? "";
+    return text.trim() ? [text] : [];
+  }
+
+  function showReportPage(index) {
+    if (!report) return;
+    const total = report.pages.length;
+    report.index = Math.max(0, Math.min(total - 1, index));
+    reportText.textContent = total ? limited(report.pages[report.index]) : "";
+    $("report-preview-folio").textContent = total ? `${report.index + 1}` : "";
+    status(reportPage, total ? `Page ${report.index + 1} of ${total}` : "The report has no pages.");
+    reportPrevious.disabled = report.index <= 0;
+    reportNext.disabled = report.index >= total - 1;
+    reportDesk.scrollTop = 0;
+    const paper = reportText.parentElement;
+    paper.classList.remove("is-turning");
+    void paper.offsetWidth;
+    paper.classList.add("is-turning");
+  }
+
+  async function openReportPreview(entry = selectedEntry(), id = project) {
+    if (!canPreview(entry) || id === null) return;
+    const owner = report = { project: id, entry, pages: [], index: 0 };
+    $("report-preview-title").textContent = `Report Preview - ${baseName(entry.name)}`;
+    $("report-preview-heading").textContent = "";
+    reportText.textContent = "";
+    $("report-preview-folio").textContent = "";
+    reportPrevious.disabled = reportNext.disabled = true;
+    reportWindow.classList.add("is-loading");
+    mdi().open(reportWindow, false);
+    status(reportPage, "Rendering…");
+    try {
+      const data = await post("/api/report/preview", `${id}\n${entry.id}`);
+      if (report !== owner) return;
+      owner.pages = reportPages(data);
+      $("report-preview-heading").textContent = data.title ?? "";
+      $("report-preview-heading").title = data.title ?? "";
+      showReportPage(0);
+      reportDesk.focus({ preventScroll: true });
+    } catch (error) {
+      if (report === owner) status(reportPage, error.message, true);
+    } finally {
+      if (report === owner) reportWindow.classList.remove("is-loading");
+      updateUI();
+    }
+  }
+
+  function closeReportPreview() {
+    report = null;
+    reportWindow.close();
+    updateUI();
+    return true;
+  }
+
+  reportPrevious.addEventListener("click", () => showReportPage((report?.index ?? 0) - 1));
+  reportNext.addEventListener("click", () => showReportPage((report?.index ?? 0) + 1));
+  $("report-preview-close").addEventListener("click", closeReportPreview);
+  $("report-preview-zoom").addEventListener("change", (event) => reportDesk.style.setProperty("--rp-zoom", event.target.value));
+  reportDesk.addEventListener("keydown", (event) => {
+    if (!report || event.altKey || event.ctrlKey || event.metaKey) return;
+    const target = { PageDown: report.index + 1, PageUp: report.index - 1, Home: 0, End: report.pages.length - 1 }[event.key];
+    if (target === undefined) return;
+    event.preventDefault();
+    showReportPage(target);
+  });
+  reportWindow.addEventListener("mdi-close", (event) => {
+    event.preventDefault();
+    closeReportPreview();
+  });
+
   // Window and document commands -------------------------------------------------------
   function closeWindow(win) {
     switch (win?.id) {
@@ -1463,6 +2535,11 @@
       case "command-window": hideCommand(); break;
       case "data-session": hideDataSession(); break;
       case "document-view": hideDocumentView(); break;
+      case "table-designer": closeTableDesigner(); break;
+      case "menu-designer": closeMenuDesigner(); break;
+      case "class-designer": closeClassDesigner(); break;
+      case "debugger-window": closeDebugger(); break;
+      case "report-preview": closeReportPreview(); break;
       case "project-manager": closeProject(); break;
       default: win?.close();
     }
@@ -1483,6 +2560,9 @@
       window.formDesigner.close();
       if (window.formDesigner.open) return;
     }
+    if (!closeClassDesigner() || !closeTableDesigner() || !closeMenuDesigner()) return;
+    closeDebugger();
+    closeReportPreview();
     browseWindow.close();
     hideCommand();
     hideDataSession();
@@ -1498,6 +2578,9 @@
   }
 
   function saveDocument() {
+    const tool = mdi()?.active?.id;
+    if (tool === "table-designer") return void saveTableDesigner();
+    if (tool === "menu-designer") return void generateMenu();
     const doc = activeDocument();
     if (doc === "code") window.codeEditor.save();
     else if (doc === "designer") window.formDesigner.save();
@@ -1523,6 +2606,12 @@
     "project-plan": showBuildPlan,
     "project-new": showNewMember,
     "document-view": showDocumentView,
+    debugger: showDebugger,
+    "report-preview": () => openReportPreview(),
+    "debug-resume"() { debugStep("resume"); },
+    "debug-over"() { debugStep("over"); },
+    "debug-into"() { debugStep("into"); },
+    "debug-cancel"() { debugStep("cancel"); },
     "layout-toolbar"() { mdi().toggleToolbar("layout-tools"); },
     "tab-order"() { window.formDesigner.tabOrder(); },
     "designer-delete"() { window.formDesigner.deleteSelected(); },
@@ -1580,7 +2669,7 @@
         designer: window.formDesigner.open,
         codeEditor: window.codeEditor.active,
         format: window.formDesigner.open || window.codeEditor.active,
-        dirty: documentDirty(doc),
+        dirty: designerDirty() ?? documentDirty(doc),
         table: entry?.available === true && entry.view === "table",
         browse: browseWindow.open,
         runnableProject: canRun(mainMember()) && !running,
@@ -1602,6 +2691,9 @@
         formControls: Boolean(mdi()?.toolbarVisible("form-controls")),
         layoutToolbar: Boolean(mdi()?.toolbarVisible("layout-tools")),
         documentViewOpen: documentView.open,
+        report: canPreview(entry),
+        debuggerOpen: debuggerWindow.open,
+        debugPaused: debugPaused() && !debugBusy,
         designerIdle: window.formDesigner.open && !window.formDesigner.busy,
         designerControls: window.formDesigner.open && !window.formDesigner.busy && window.formDesigner.controlCount > 0,
         designerSelection: window.formDesigner.open && !window.formDesigner.busy && window.formDesigner.selectionCount > 0,

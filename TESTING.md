@@ -85,3 +85,8 @@ cargo test --locked --test cli ide_creates_starter_files_and_edits_control_recor
 ```
 
 The bundle tests remove the source directories after building, invoke `run-bundle` from a clean directory, and compare source and compiled output. The data tests reopen generated DBF/FPT and index files. The workspace test sends loopback HTTP requests and verifies the saved SCX/SCT and PJX/PJT records. All use independently authored synthetic inputs and supply implemented-unverified evidence for the Visual FoxPro 9.0 SP2 profiles.
+
+
+## Database, report and designer checks
+
+The Rust suite builds independently authored DBF/FPT, DBC/DCT, FRX/FRT, MNX/MNT and VCX/VCT inputs. Cases exercise the buffering lifecycle, transaction checkpoints, stored routines, SQL mutation, private form sessions, report pagination, target bundle layouts, and the new IDE action routes. The candidate FXP checks use synthetic headers and code spans. This evidence for Visual FoxPro 9.0 SP2 is **implemented-unverified**. [Coverage cases](coverage/cases.json)

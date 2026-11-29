@@ -430,13 +430,22 @@ opcodes!(Function {
     14 => Int, 15 => Empty, 16 => Type, 17 => EvalLiteral, 18 => Evaluate, 19 => Alias,
     20 => Used, 21 => SelectedArea, 22 => ErrorNumber, 23 => Message, 24 => LineNumber,
     25 => ProgramName, 26 => CreateObject, 27 => NewObject, 28 => DoDefault, 29 => File(function),
-    30 => Table(function),
+    30 => Table(function), 31 => Session(function),
 });
 opcodes!(FileFunction {
     0 => Open, 1 => Create, 2 => Read, 3 => Write, 4 => Seek, 5 => Close, 6 => Error,
 });
 opcodes!(TableFunction {
     0 => Reccount, 1 => Fcount, 2 => Cpdbf, 3 => Recno, 4 => Deleted, 5 => Eof, 6 => Bof, 7 => Found,
+});
+opcodes!(SessionFunction {
+    0 => Dbc, 1 => TxnLevel, 2 => CursorSetProp, 3 => CursorGetProp,
+    4 => GetFldState, 5 => OldVal, 6 => TableUpdate, 7 => TableRevert,
+});
+opcodes!(Transaction { 0 => Begin, 1 => End, 2 => Rollback });
+opcodes!(Mutation {
+    0 => Insert(columns, values), 1 => Update(fields, condition),
+    2 => Delete(condition), 3 => AddColumn(field),
 });
 opcodes!(Command {
     0 => Local(names), 1 => Store(names, expr), 2 => SetProperty(object, name, expr),
@@ -450,7 +459,9 @@ opcodes!(Command {
     30 => Dynamic(source), 31 => Count(name), 32 => GoTop, 33 => GoBottom, 34 => GoRecord(expr),
     35 => Skip(expr), 36 => Use { path, area, alias, noupdate }, 37 => SelectArea(area),
     38 => SelectAlias(expr), 39 => CallRoutine(name, args), 40 => Launch { form, path, arguments },
-    41 => ReadEvents, 42 => ClearEvents,
+    41 => ReadEvents, 42 => ClearEvents, 43 => MultiLocks(on),
+    44 => Transaction(action), 45 => OpenDatabase(path), 46 => SetDatabase(name),
+    47 => CloseDatabases, 48 => Mutation(table, mutation), 49 => Report(name, output, preview),
 });
 
 #[cfg(test)]

@@ -23,7 +23,7 @@
     {
       "status": "partial",
       "evidence": "Synthetic",
-      "note": "The shared data session supports named work areas, physical and indexed navigation, SET DELETED and SQL engine behavior. Optional work-area function arguments and private data sessions remain open.",
+      "note": "The shared data session supports named work areas, physical and indexed navigation, SET DELETED and SQL engine behavior. Forms can isolate work areas and SET DELETED through DataSession = 2. Additional work-area function arguments remain open.",
       "topics": [
         "_5wn12pdp7",
         "_5wn12pfrb",
@@ -223,6 +223,122 @@
       "topics": [
         "_5wn12per7"
       ]
+    },
+    {
+      "status": "partial",
+      "evidence": "Synthetic",
+      "note": "Open a DBC and resolve its tables and stored procedures. Implemented-unverified. Synthetic DBC/DCT and DBF integration test with bounded property and memo parsing.",
+      "topics": [
+        "_5wn12pe7g",
+        "_5wn12pezy",
+        "_5wn12pq4s"
+      ]
+    },
+    {
+      "status": "partial",
+      "evidence": "Synthetic",
+      "note": "Commit and roll back DBF and FPT changes. Implemented-unverified. Synthetic PRG and on-disk file comparisons.",
+      "topics": [
+        "_5wn12pcsu",
+        "_5wn12pdlg",
+        "_5wn12peky",
+        "_5wn12ptka"
+      ]
+    },
+    {
+      "status": "partial",
+      "evidence": "Synthetic",
+      "note": "Exercise buffering modes and conflict handling. Implemented-unverified. Synthetic PRGs and loopback Command Window actions.",
+      "topics": [
+        "_5wn12pfbi",
+        "_5wn12pq29",
+        "_5wn12pq2k",
+        "_5wn12pqv6",
+        "_5wn12prqr",
+        "_5wn12ptgb",
+        "_5wn12ptgn"
+      ]
+    },
+    {
+      "status": "partial",
+      "evidence": "Synthetic",
+      "note": "Isolate a form with DataSession = 2. Implemented-unverified. Synthetic SCX/SCT, DBF and loopback form test.",
+      "topics": [
+        "_5wn12pjhw"
+      ]
+    },
+    {
+      "status": "partial",
+      "evidence": "Synthetic",
+      "note": "Execute single-table SQL DML and add columns. Implemented-unverified. Synthetic PRG, SQL API and DBF/FPT checks.",
+      "topics": [
+        "_5wn12pdr9",
+        "_5wn12pfub",
+        "_5wn12pdbu",
+        "_5wn12pcnq"
+      ]
+    },
+    {
+      "status": "partial",
+      "evidence": "Synthetic",
+      "note": "Edit a DBF structure through the workspace. Implemented-unverified. Loopback HTTP tests with synthetic PJX/PJT and DBF inputs.",
+      "topics": [
+        "_5wn12py7r",
+        "_5wn12py82"
+      ]
+    },
+    {
+      "status": "partial",
+      "evidence": "Synthetic",
+      "note": "Save an MNX/MNT and generate MPR source. Implemented-unverified. Loopback HTTP tests with independently authored menu records.",
+      "topics": [
+        "_5wn12p4kn",
+        "_5wn12pdze",
+        "_5wn12pdan"
+      ]
+    },
+    {
+      "status": "partial",
+      "evidence": "Synthetic",
+      "note": "Open a class library and save stored methods. Implemented-unverified. Loopback HTTP tests with synthetic VCX/VCT.",
+      "topics": [
+        "_5wn12py2i",
+        "_5wn12pd8k"
+      ]
+    },
+    {
+      "status": "partial",
+      "evidence": "Synthetic",
+      "note": "Inspect live PRG frames and execution state. Implemented-unverified. Loopback HTTP tests over independently authored PRG statements and routines.",
+      "topics": [
+        "_5wn12p8di",
+        "_5wn12p8fd"
+      ]
+    },
+    {
+      "status": "partial",
+      "evidence": "Synthetic",
+      "note": "Render FRX reports as text and HTML. Implemented-unverified. Synthetic FRX/FRT, DBF, CLI and HTTP tests.",
+      "topics": [
+        "_5wn12peim",
+        "_5wn12p5pt"
+      ]
+    },
+    {
+      "status": "partial",
+      "evidence": "Synthetic",
+      "note": "Package Heritage IR for explicit target layouts. Implemented-unverified. Synthetic CLI package inspection and portable startup.",
+      "topics": [
+        "_5wn12pcuc"
+      ]
+    },
+    {
+      "status": "partial",
+      "evidence": "Synthetic",
+      "note": "Validate a candidate FXP header and procedure directory. Implemented-unverified. Independently authored byte arrays for the candidate layout.",
+      "topics": [
+        "_5wn12pcx6"
+      ]
     }
   ],
   "work": [
@@ -383,16 +499,21 @@
       "id": "DATA-04",
       "area": "Data engine",
       "title": "DBC metadata, locks and transactions",
-      "status": "pending",
+      "status": "partial",
       "topics": [
         "_5wn12pe7g",
         "_5wn12pdlg",
-        "_5wn12peky"
+        "_5wn12peky",
+        "_5wn12pezy",
+        "_5wn12pq4s",
+        "_5wn12pcsu",
+        "_5wn12ptka"
       ],
       "depends": [
         "DATA-02"
       ],
-      "acceptance": "Verify database metadata, shared versus exclusive access, commit/rollback and visible results from a second connection."
+      "acceptance": "Verify database metadata, shared versus exclusive access, commit/rollback and visible results from a second connection.",
+      "baseline": "A scoped DBC/DCT reader resolves logical table names, reads rule metadata and loads stored procedure source. Nested transactions stage DBF, FPT and index images with cursor checkpoints."
     },
     {
       "id": "SQL-01",
@@ -427,7 +548,7 @@
         "SQL-01"
       ],
       "acceptance": "Create a named cursor, select into it, update/delete data, and verify row counts, nullability and transaction behavior.",
-      "baseline": "PRG SELECT materializes a read-only result cursor in the shared data session. Synthetic tests cover physical navigation, nulls and query chaining. SQL DML remains pending."
+      "baseline": "PRG SELECT materializes read-only cursors. Scoped SQL mutation statements edit DBFs through the shared data session and honor buffering and transactions."
     },
     {
       "id": "OBJ-01",
@@ -468,7 +589,7 @@
       "id": "IDE-02",
       "area": "Designers and IDE",
       "title": "Class designer and inherited method editor",
-      "status": "pending",
+      "status": "partial",
       "topics": [
         "_5wn12py2i",
         "_5wn12pd8k"
@@ -477,7 +598,8 @@
         "OBJ-01",
         "IDE-01"
       ],
-      "acceptance": "Create VCX/VCT, implement an event, inherit and override it in SCX, then verify both behavior and round-trip persistence."
+      "acceptance": "Create VCX/VCT, implement an event, inherit and override it in SCX, then verify both behavior and round-trip persistence.",
+      "baseline": "Scoped VCX/VCT sessions list classes and store edited methods by appending memo blocks. Original designer interoperability and inherited method authoring remain open."
     },
     {
       "id": "IDE-03",
@@ -499,21 +621,23 @@
       "id": "IDE-04",
       "area": "Designers and IDE",
       "title": "Report designer, print preview and output",
-      "status": "pending",
+      "status": "partial",
       "topics": [
         "_5wn12py7g",
-        "_5wn12peim"
+        "_5wn12peim",
+        "_5wn12p5pt"
       ],
       "depends": [
         "DATA-01"
       ],
-      "acceptance": "Open FRX/FRT, render grouped records, compare page breaks and totals, then add editable report layout and output."
+      "acceptance": "Open FRX/FRT, render grouped records, compare page breaks and totals, then add editable report layout and output.",
+      "baseline": "The FRX/FRT profile renders report bands, labels and field expressions as paginated text and escaped HTML. Native rendering, grouping and layout editing remain open."
     },
     {
       "id": "IDE-05",
       "area": "Designers and IDE",
       "title": "Debugger and trace lifecycle",
-      "status": "pending",
+      "status": "partial",
       "topics": [
         "_5wn12p8di",
         "_5wn12p8fd"
@@ -522,7 +646,8 @@
         "PRG-02",
         "PRG-03"
       ],
-      "acceptance": "Set breakpoints, step into and over calls, inspect locals and resume after a handled error."
+      "acceptance": "Set breakpoints, step into and over calls, inspect locals and resume after a handled error.",
+      "baseline": "The loopback debugger pauses the AST executor at statement boundaries. It exposes breakpoints, live locals, read-only watches, frames, and step, resume and cancel actions."
     },
     {
       "id": "API-01",
@@ -617,13 +742,13 @@
       ],
       "depends": [],
       "acceptance": "Document and verify FXP and APP headers, versions, resource lookup, module loading and error handling against reference artifacts. Inventory EXE host/runtime requirements.",
-      "baseline": "The documented compile/build/load behavior and candidate header checks are recorded. Compiled formats and versions remain unverified, and no loader is enabled."
+      "baseline": "An FXP structural validator checks a candidate 0xFE 0xF2 header and bounded procedure spans. Original format offsets and versions remain unverified."
     },
     {
       "id": "BUILD-05",
       "area": "Projects and build",
       "title": "Distribute and launch Heritage applications",
-      "status": "pending",
+      "status": "partial",
       "topics": [
         "_5wn12pcuc",
         "_5wn12p8jz",
@@ -634,7 +759,8 @@
       "depends": [
         "BUILD-03"
       ],
-      "acceptance": "Verify install, launch, external assets, runtime requirements and failure behavior on supported hosts. Publish an explicit artifact profile."
+      "acceptance": "Verify install, launch, external assets, runtime requirements and failure behavior on supported hosts. Publish an explicit artifact profile.",
+      "baseline": "Heritage Native Build writes host, macOS app, Linux and Windows layouts with target and architecture metadata. Cross-target layouts use an external runtime."
     },
     {
       "id": "BUILD-06",
@@ -704,24 +830,26 @@
       "id": "IDE-07",
       "area": "Designers and IDE",
       "title": "Table and Database Designers",
-      "status": "pending",
+      "status": "partial",
       "topics": [
         "_5wn12py7r",
         "_5wn12py8f",
-        "_5wn12py3f"
+        "_5wn12py3f",
+        "_5wn12py82"
       ],
       "depends": [
         "DATA-02",
         "DATA-03",
         "DATA-04"
       ],
-      "acceptance": "Create fields, indices and persistent relationships. Reopen the files in both environments and verify metadata and layout."
+      "acceptance": "Create fields, indices and persistent relationships. Reopen the files in both environments and verify metadata and layout.",
+      "baseline": "The table designer migrates matching DBF fields and publishes a validated structure. Index and relationship design remain open."
     },
     {
       "id": "IDE-08",
       "area": "Designers and IDE",
       "title": "User-authored menus",
-      "status": "pending",
+      "status": "partial",
       "topics": [
         "_5wn12p4kn",
         "_5wn12p4qq",
@@ -732,7 +860,8 @@
       "depends": [
         "OBJ-01"
       ],
-      "acceptance": "Create and generate a menu from MNX/MNT, dispatch an authored action, and restore the system menu."
+      "acceptance": "Create and generate a menu from MNX/MNT, dispatch an authored action, and restore the system menu.",
+      "baseline": "The menu backend opens and edits a flat MNX/MNT profile and generates an MPR for menu pads, commands and procedures."
     },
     {
       "id": "IDE-09",
@@ -886,7 +1015,7 @@
       "id": "DATA-05",
       "area": "Data engine",
       "title": "Buffering, Rushmore and CursorAdapter",
-      "status": "pending",
+      "status": "partial",
       "topics": [
         "_5wn12p7l9",
         "_5wn12p7ll",
@@ -895,7 +1024,12 @@
         "_5wn12p8br",
         "_5wn12ptco",
         "_5wn12pg3o",
-        "_5wn12pg3y"
+        "_5wn12pg3y",
+        "_5wn12pfbi",
+        "_5wn12pq29",
+        "_5wn12pq2k",
+        "_5wn12pqv6",
+        "_5wn12prqr"
       ],
       "depends": [
         "DATA-02",
@@ -903,7 +1037,8 @@
         "DATA-04",
         "OBJ-01"
       ],
-      "acceptance": "Verify buffering modes 1 through 5, optimistic and pessimistic conflict handling, TABLEUPDATE and TABLEREVERT. Match Rushmore plans and SYS(3054) output for representative filters and joins. Validate CursorAdapter fill, refresh and update contracts."
+      "acceptance": "Verify buffering modes 1 through 5, optimistic and pessimistic conflict handling, TABLEUPDATE and TABLEREVERT. Match Rushmore plans and SYS(3054) output for representative filters and joins. Validate CursorAdapter fill, refresh and update contracts.",
+      "baseline": "Modes 1 through 5 support row and table buffering, old values, touched-field state, update, revert and coarse pessimistic reservations. Rushmore plans and CursorAdapter remain open."
     },
     {
       "id": "OBJ-02",
@@ -925,7 +1060,7 @@
         "PRG-03"
       ],
       "acceptance": "Verify the Load, Init, Show, Activate and GotFocus sequence (LISA-G) and shutdown ordering. Compare DataEnvironment and FormSet creation, data session selection, ShowWindow 0/1/2, modal WindowType and _SCREEN behavior.",
-      "baseline": "Synthetic tests cover LISA-G, Load and Init cancellation, interactive and programmatic teardown, and modal WindowType during IDE project execution."
+      "baseline": "Synthetic tests cover LISA-G, Load and Init cancellation, interactive and programmatic teardown, modal WindowType, and isolation of a form with DataSession = 2."
     },
     {
       "id": "SQL-03",
@@ -947,7 +1082,7 @@
         "DATA-04"
       ],
       "acceptance": "Compare modes 70, 80 and 90 for grouping, TOP, NULL and errors. Verify correlated and uncorrelated subqueries, INSERT from SELECT, UPDATE and DELETE with FROM, and ALTER TABLE schema and data effects.",
-      "baseline": "Synthetic tests cover session engine modes for grouping rules, TOP ties and empty ungrouped aggregates. Subqueries and broader SQL DML and DDL remain pending."
+      "baseline": "Synthetic tests cover engine modes, INSERT VALUES, single-table UPDATE and DELETE, and ALTER TABLE ADD COLUMN. Subqueries and broader mutation syntax remain open."
     },
     {
       "id": "IDE-12",

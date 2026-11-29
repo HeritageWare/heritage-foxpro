@@ -102,6 +102,9 @@ pub(crate) fn new_file(
         b'D' => "dbf",
         b'Q' => "qpr",
         b'T' => "txt",
+        b'M' => "mnx",
+        b'R' => "frx",
+        b'V' => "vcx",
         _ => return Err("Unsupported starter file type.".into()),
     };
     if !has_extension(path, extension) {
@@ -134,11 +137,26 @@ pub(crate) fn new_file(
             (table, Some(memo))
         }
         b'D' => heritage_foxpro::dbf::create(&[("ID", b'N', 10, 0)])?,
+        b'M' | b'R' | b'V' => {
+            let (table, memo) = match kind {
+                b'M' => heritage_foxpro::menus::starter()?,
+                b'R' => heritage_foxpro::reports::starter()?,
+                _ => heritage_foxpro::forms::starter_class()?,
+            };
+            (table, Some(memo))
+        }
         _ => unreachable!("validated starter kind"),
     };
     let mut files = Vec::new();
     if let Some(memo) = memo {
-        files.push((target.with_extension("sct"), memo));
+        let extension = match kind {
+            b'K' => "sct",
+            b'M' => "mnt",
+            b'R' => "frt",
+            b'V' => "vct",
+            _ => unreachable!("starter without a memo"),
+        };
+        files.push((target.with_extension(extension), memo));
     }
     files.push((target, content));
     publish_edit(

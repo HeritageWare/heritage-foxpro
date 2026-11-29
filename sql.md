@@ -1,4 +1,4 @@
-# Read-only SQL profile
+# SQL profile
 
 The SQL command executes its own query plan over the named DBFs. Pass a directory containing the input tables. For a query using `database!table`, pass the corresponding name through `--database`. Database qualification scopes name lookup. The command opens the DBFs directly and leaves the database container, indexes and memo sidecars unopened.
 
@@ -33,11 +33,15 @@ GO TOP
 
 New sessions default to 90. Mode 70 permits non-aggregate projections outside `GROUP BY`, using one representative row per group in this profile. Modes 80 and 90 enforce grouping. Modes 70 and 80 keep ties at the `TOP` cutoff and return zero rows for an empty ungrouped aggregate. Mode 90 caps `TOP` at the requested count and returns one row for an empty ungrouped aggregate. [SET ENGINEBEHAVIOR](https://www.vfphelp.com/vfp9/_5wn12pf3i.htm)
 
+## SQL mutations
+
+`INSERT INTO table [(column, …)] VALUES (value, …)`, `UPDATE table SET column = expression [WHERE condition]`, and `DELETE FROM table [WHERE condition]` mutate a scoped writable DBF. `ALTER TABLE table ADD COLUMN name type(width[, decimals])` preserves existing records and adds a blank field. Fixed-width types also accept their implicit width. An unqualified target first resolves to an open alias. Otherwise the interpreter opens the table for the statement. Mutations use the same DBF/FPT publication, buffering and transactions as PRG data commands. `_TALLY` gives the affected row count for DML. Library callers can parse and run one statement through `sql::Mutation` with a `CommandSession`. [INSERT](https://www.vfphelp.com/vfp9/_5wn12pdr9.htm) · [UPDATE](https://www.vfphelp.com/vfp9/_5wn12pfub.htm) · [DELETE](https://www.vfphelp.com/vfp9/_5wn12pdbu.htm) · [ALTER TABLE](https://www.vfphelp.com/vfp9/_5wn12pcnq.htm)
+
 ## Output and evidence
 
 TSV carries column name, type, width, scale and nullability. Rows use `N` for NULL and a `V` prefix for non-null values. Text escapes backslashes and bytes outside printable ASCII. Currency uses four fractional digits. HTML is a standalone read-only result table with a row count and up to 250 rows. TSV emits all rows within execution limits.
 
-The checked-in tests use independently authored fixed-width tables to exercise joins, null extension, duplicate names, arithmetic and grouping. The compatibility target is Visual FoxPro 9.0 SP2. Non-currency aggregate metadata is provisional. Broader predicate operands, UNION, mutation, database metadata resolution, sidecar evaluation and broader expression syntax remain outside this SQL profile. The visual result table is an export view. The IDE runs this SELECT profile against the shared workspace data session.
+The checked-in tests use independently authored fixed-width tables to exercise joins, null extension, duplicate names, arithmetic and grouping. The compatibility target is Visual FoxPro 9.0 SP2. Non-currency aggregate metadata is provisional. Broader predicate operands, UNION, INSERT from SELECT, UPDATE and DELETE with joins, and broader schema operations remain open. The visual result table is an export view. The IDE runs this SELECT profile against the shared workspace data session.
 
 ## HAVING
 

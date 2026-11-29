@@ -53,8 +53,14 @@ impl FormValue {
     }
 }
 
+use crate::data_session::DataSession;
+
 /// Object lookup, live properties and native controls provided by a form session.
 pub trait FormHost {
+    fn data_session(&self) -> Option<DataSession> {
+        None
+    }
+
     /// Stable identity for one live form instance.
     fn identity(&self) -> &Arc<()>;
     fn parent(&self, object: FormObject) -> Option<FormObject>;
@@ -143,7 +149,10 @@ impl FormMethod {
     ) -> Result<bool, Error> {
         let mut session = CommandSession {
             program_name: method.into(),
-            data: execution.procedural.data_session(),
+            data: execution
+                .objects
+                .data_session()
+                .unwrap_or_else(|| execution.procedural.data_session()),
             string_work_left: execution
                 .procedural
                 .startup_work_left

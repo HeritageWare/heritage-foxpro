@@ -20,6 +20,8 @@ use std::time::Duration;
 use heritage_foxpro::{dbf, forms, prg, project};
 use tiny_http::{Header, Method, Request, Response, Server};
 
+mod designer;
+
 use super::{dbf_output, form_output, form_web};
 use crate::application::{
     build_plan::{self, BuildIssue, MemberState},
@@ -105,6 +107,9 @@ struct Workspace {
     session: Option<FormSession>,
     designer: Option<Designer>,
     next_designer: u64,
+    class_designer: Option<Designer>,
+    debugger: Option<designer::DebugSession>,
+    next_debugger: u64,
     source_editor: Option<SourceEditor>,
     next_source_editor: u64,
     command: prg::CommandSession,
@@ -167,6 +172,9 @@ impl Workspace {
             session: None,
             designer: None,
             next_designer: 0,
+            class_designer: None,
+            debugger: None,
+            next_debugger: 0,
             source_editor: None,
             next_source_editor: 0,
             command: prg::CommandSession::default(),
@@ -318,6 +326,30 @@ impl Workspace {
                 let save = route.ends_with("/save");
                 match action_body(request, origin, if save { 1024 * 1024 + 256 } else { 256 }) {
                     Ok(body) => self.designer_method(&body, save),
+                    Err(reply) => return reply,
+                }
+            }
+            (
+                &Method::Post,
+                route @ ("/api/table-designer/open"
+                | "/api/table-designer/save"
+                | "/api/menu-designer/open"
+                | "/api/menu-designer/save"
+                | "/api/class-designer/open"
+                | "/api/class-designer/method/open"
+                | "/api/class-designer/method/save"
+                | "/api/debugger/start"
+                | "/api/debugger/step"
+                | "/api/report/preview"),
+            ) => {
+                let route = route.to_owned();
+                let limit = match route.as_str() {
+                    "/api/class-designer/method/save" => 1024 * 1024,
+                    "/api/table-designer/save" | "/api/menu-designer/save" => 256 * 1024,
+                    _ => 4096,
+                };
+                match action_body(request, origin, limit) {
+                    Ok(body) => self.designer_action(&route, &body),
                     Err(reply) => return reply,
                 }
             }

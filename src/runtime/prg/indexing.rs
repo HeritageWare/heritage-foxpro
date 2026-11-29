@@ -20,8 +20,11 @@ impl Runtime<'_, '_, '_> {
         line: usize,
     ) -> Result<(), Error> {
         let (number, area, disk) = self.index_area(line)?;
-        if !disk.writable {
-            return Err(Error::new(line, "INDEX ON requires a writable table"));
+        if !disk.writable || area.buffering > 1 || self.data.lock().transaction_level() != 0 {
+            return Err(Error::new(
+                line,
+                "INDEX ON requires an unbuffered writable table outside a transaction",
+            ));
         }
         let (name, path, compound) = match target {
             IndexTarget::File(name) => {
@@ -89,6 +92,7 @@ impl Runtime<'_, '_, '_> {
                     position: area.position,
                     packed: false,
                     indexes: indexes.into(),
+                    changes: Default::default(),
                 },
             )
             .map_err(|message| Error::new(line, message))?;

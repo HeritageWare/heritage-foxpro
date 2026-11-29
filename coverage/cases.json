@@ -706,6 +706,170 @@
       ],
       "expected": "Group TYPE D under Data as Free Tables. Add FLL, APP and EXE members with TYPE L or Z and show the corresponding Code groups.",
       "evidence": "Synthetic Rust integration: ide_serves_icons_and_preserves_vfp_project_member_types."
+    },
+    {
+      "id": "dbc-container-metadata",
+      "packet": "DATA-04",
+      "title": "Open a DBC and resolve its tables and stored procedures",
+      "status": "partial",
+      "evidence_class": "implemented-unverified",
+      "topics": [
+        "_5wn12pe7g",
+        "_5wn12pezy",
+        "_5wn12pq4s"
+      ],
+      "expected": "Read scoped DBC/DCT table and rule metadata. Resolve a logical table name to its physical DBF and run a stored source routine. Verify current database selection and closing.",
+      "evidence": "Synthetic DBC/DCT and DBF integration test with bounded property and memo parsing."
+    },
+    {
+      "id": "transaction-buffer-snapshots",
+      "packet": "DATA-04",
+      "title": "Commit and roll back DBF and FPT changes",
+      "status": "partial",
+      "evidence_class": "implemented-unverified",
+      "topics": [
+        "_5wn12pcsu",
+        "_5wn12pdlg",
+        "_5wn12peky",
+        "_5wn12ptka"
+      ],
+      "expected": "Roll back nested buffered updates, memo changes, schema changes, and deferred creates. Publish edits when the outer transaction ends.",
+      "evidence": "Synthetic PRG and on-disk file comparisons."
+    },
+    {
+      "id": "buffering-row-table-conflicts",
+      "packet": "DATA-05",
+      "title": "Exercise buffering modes and conflict handling",
+      "status": "partial",
+      "evidence_class": "implemented-unverified",
+      "topics": [
+        "_5wn12pfbi",
+        "_5wn12pq29",
+        "_5wn12pq2k",
+        "_5wn12pqv6",
+        "_5wn12prqr",
+        "_5wn12ptgb",
+        "_5wn12ptgn"
+      ],
+      "expected": "Track touched fields and deletion flags. Revert or apply current and all rows. Reject competing writes under a pessimistic reservation and retry a conflicting optimistic update with force.",
+      "evidence": "Synthetic PRGs and loopback Command Window actions."
+    },
+    {
+      "id": "private-form-data-session",
+      "packet": "OBJ-02",
+      "title": "Isolate a form with DataSession = 2",
+      "status": "partial",
+      "evidence_class": "implemented-unverified",
+      "topics": [
+        "_5wn12pjhw"
+      ],
+      "expected": "Move an independently bound physical cursor and change deleted visibility inside a form without changing the default session.",
+      "evidence": "Synthetic SCX/SCT, DBF and loopback form test."
+    },
+    {
+      "id": "sql-single-table-mutations",
+      "packet": "SQL-03",
+      "title": "Execute single-table SQL DML and add columns",
+      "status": "partial",
+      "evidence_class": "implemented-unverified",
+      "topics": [
+        "_5wn12pdr9",
+        "_5wn12pfub",
+        "_5wn12pdbu",
+        "_5wn12pcnq"
+      ],
+      "expected": "Insert, update, mark a deletion and add a field in the same data session. Fail an incompatible update without publishing a partial table or memo.",
+      "evidence": "Synthetic PRG, SQL API and DBF/FPT checks."
+    },
+    {
+      "id": "table-designer-backend",
+      "packet": "IDE-07",
+      "title": "Edit a DBF structure through the workspace",
+      "status": "partial",
+      "evidence_class": "implemented-unverified",
+      "topics": [
+        "_5wn12py7r",
+        "_5wn12py82"
+      ],
+      "expected": "Open a project or workspace-relative table, migrate matching field names, add a nullable memo and refresh the open cursor. Reject invalid structure edits and paths outside the workspace.",
+      "evidence": "Loopback HTTP tests with synthetic PJX/PJT and DBF inputs."
+    },
+    {
+      "id": "menu-designer-backend",
+      "packet": "IDE-08",
+      "title": "Save an MNX/MNT and generate MPR source",
+      "status": "partial",
+      "evidence_class": "implemented-unverified",
+      "topics": [
+        "_5wn12p4kn",
+        "_5wn12pdze",
+        "_5wn12pdan"
+      ],
+      "expected": "Create a starter menu, open pads, save commands and a shortcut, reopen the pair and inspect the generated MPR.",
+      "evidence": "Loopback HTTP tests with independently authored menu records."
+    },
+    {
+      "id": "class-designer-method-backend",
+      "packet": "IDE-02",
+      "title": "Open a class library and save stored methods",
+      "status": "partial",
+      "evidence_class": "implemented-unverified",
+      "topics": [
+        "_5wn12py2i",
+        "_5wn12pd8k"
+      ],
+      "expected": "Create a starter library and load its top-level classes. Open, write, and reopen stored method source. Reject stale session IDs.",
+      "evidence": "Loopback HTTP tests with synthetic VCX/VCT."
+    },
+    {
+      "id": "debugger-live-prg-frames",
+      "packet": "IDE-05",
+      "title": "Inspect live PRG frames and execution state",
+      "status": "partial",
+      "evidence_class": "implemented-unverified",
+      "topics": [
+        "_5wn12p8di",
+        "_5wn12p8fd"
+      ],
+      "expected": "Pause at entry and breakpoints, step into a routine, inspect locals and stack, evaluate and remove a watch, resume and cancel.",
+      "evidence": "Loopback HTTP tests over independently authored PRG statements and routines."
+    },
+    {
+      "id": "frx-report-text-and-preview",
+      "packet": "IDE-04",
+      "title": "Render FRX reports as text and HTML",
+      "status": "partial",
+      "evidence_class": "implemented-unverified",
+      "topics": [
+        "_5wn12peim",
+        "_5wn12p5pt"
+      ],
+      "expected": "Render labels and field expressions across pages and verify literal HTML escaping. Create and preview a starter report through the IDE.",
+      "evidence": "Synthetic FRX/FRT, DBF, CLI and HTTP tests."
+    },
+    {
+      "id": "heritage-target-bundle-layouts",
+      "packet": "BUILD-05",
+      "title": "Package Heritage IR for explicit target layouts",
+      "status": "partial",
+      "evidence_class": "implemented-unverified",
+      "topics": [
+        "_5wn12pcuc"
+      ],
+      "expected": "Build macOS, Linux and Windows layouts and run their project IR with the host runtime. Inspect architecture, runtime and layout metadata.",
+      "evidence": "Synthetic CLI package inspection and portable startup."
+    },
+    {
+      "id": "fxp-candidate-header-structural-checks",
+      "packet": "BUILD-04",
+      "title": "Validate a candidate FXP header and procedure directory",
+      "status": "partial",
+      "evidence_class": "implemented-unverified",
+      "topics": [
+        "_5wn12pcx6"
+      ],
+      "expected": "Reject malformed signatures, truncation, overlapping directory entries and procedure ranges outside code.",
+      "evidence": "Independently authored byte arrays for the candidate layout."
     }
   ]
 }

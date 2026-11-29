@@ -53,6 +53,11 @@ use crate::dbf::Table;
 use crate::text::{CodePage, decode_windows_1252, encode_windows_1252};
 
 mod data_commands;
+pub mod debugger;
+mod report;
+mod session_commands;
+pub(crate) mod sql_mutation;
+pub use report::{ReportPreview, render_report};
 mod diagnostic;
 mod dynamic;
 mod file_io;
@@ -63,6 +68,7 @@ mod indexing;
 pub mod ir;
 mod objects;
 mod preprocessor;
+pub mod stdlib;
 mod syntax;
 
 use data_commands::{Edit, ScanRow, date_literal};
@@ -454,7 +460,7 @@ impl CommandSession {
             Some(host) => preprocessor::preprocess(source, &self.program_name, Some(&mut **host))?,
             None => preprocessor::preprocess(source, &self.program_name, None)?,
         };
-        let program = syntax::parse(&expanded)?;
+        let program = syntax::parse_for_session(&expanded, self.data.database().is_some())?;
         self.run_parsed(&expanded, &program, host, files, output, None)
             .map(drop)
     }
@@ -468,6 +474,34 @@ impl CommandSession {
         output: &mut dyn Write,
         form_method: Option<FormContext<'_>>,
     ) -> Result<Value, Error> {
+        self.with_runtime(
+            source,
+            program,
+            host,
+            files,
+            output,
+            form_method,
+            |runtime| {
+                runtime.block(&program.main).and_then(|flow| match flow {
+                    Flow::Return(value) => Ok(value),
+                    Flow::Next => Ok(Value::Logical(true)),
+                    Flow::Loop | Flow::Exit => Err(Error::new(1, "loop control outside a loop")),
+                })
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_runtime<T>(
+        &mut self,
+        source: &str,
+        program: &syntax::Program,
+        host: Option<&mut dyn ProjectHost>,
+        files: Option<FileIo>,
+        output: &mut dyn Write,
+        form_method: Option<FormContext<'_>>,
+        execute: impl FnOnce(&mut Runtime<'_, '_, '_>) -> Result<T, Error>,
+    ) -> Result<T, Error> {
         let suppress_on_error = form_method
             .as_ref()
             .is_some_and(|form| form.suppress_on_error);
@@ -505,6 +539,7 @@ impl CommandSession {
             steps_left: MAX_STEPS,
             nesting: 0,
             scan: None,
+            debug: None,
             string_work_left: self.string_work_left,
         };
         for name in &program.parameters {
@@ -513,7 +548,7 @@ impl CommandSession {
                 .entry(name.clone())
                 .or_insert_with(|| Variable::new(program.parameters_local, Value::Logical(false)));
         }
-        let result = runtime.block(&program.main);
+        let result = execute(&mut runtime);
         self.variables = runtime.variables;
         self.procedural.inherited = runtime
             .inherited
@@ -525,11 +560,7 @@ impl CommandSession {
         self.procedural.on_error = runtime.handlers.on_error;
         self.procedural.last_message = runtime.handlers.last_message;
         self.procedural.objects = runtime.objects;
-        result.and_then(|flow| match flow {
-            Flow::Return(value) => Ok(value),
-            Flow::Next => Ok(Value::Logical(true)),
-            Flow::Loop | Flow::Exit => Err(Error::new(1, "loop control outside a loop")),
-        })
+        result
     }
 }
 
@@ -610,6 +641,7 @@ struct Runtime<'out, 'host, 'form> {
     nesting: usize,
     string_work_left: usize,
     scan: Option<ScanRow>,
+    debug: Option<debugger::Control>,
 }
 
 enum Flow {
@@ -655,7 +687,7 @@ impl<'form> Runtime<'_, '_, 'form> {
         }
     }
 
-    fn use_table(
+    pub(super) fn use_table(
         &mut self,
         path: Option<&Expr>,
         area: Option<&AreaSelector>,
@@ -663,22 +695,55 @@ impl<'form> Runtime<'_, '_, 'form> {
         noupdate: bool,
         line: usize,
     ) -> Result<(), Error> {
+        if self.scan.is_some() {
+            return Err(Error::new(
+                line,
+                "a record expression cannot open or close a table",
+            ));
+        }
         let number = {
+            let data = self.data.lock();
+            area.map_or(Ok(data.active), |area| Self::area_number(&data, area, line))?
+        };
+        if number != 0 {
+            self.flush_row(number, line)?;
             let mut data = self.data.lock();
-            let number =
-                area.map_or(Ok(data.active), |area| Self::area_number(&data, area, line))?;
+            if data
+                .areas
+                .get(&number)
+                .is_some_and(|area| area.buffered.is_some())
+            {
+                return Err(Error::new(line, "work area has pending buffered edits"));
+            }
             if path.is_none() {
                 data.areas.remove(&number);
                 return Ok(());
             }
-            number
+        }
+        let Some(path) = path else {
+            return Ok(());
         };
-        let Value::Character(path) = self.eval(path.expect("checked USE operand"))? else {
+        let Value::Character(path) = self.eval(path)? else {
             return Err(Error::new(line, "USE file name must be character data"));
         };
-        let alias = alias.map_or_else(|| file_alias(&path), str::to_owned);
-        let disk_path = self.data_path(&path, "dbf", false, line)?;
-        let (path, bytes) = if let Some(host) = self.host.as_deref_mut() {
+        let alias = alias.map_or_else(
+            || file_alias(path.rsplit('!').next().unwrap_or(&path)),
+            str::to_owned,
+        );
+        let data_commands::TablePath {
+            database,
+            file: disk_path,
+        } = self.table_path(&path, line)?;
+        let pending = disk_path
+            .as_ref()
+            .and_then(|path| self.data.lock().pending_disk(path));
+        let (path, bytes) = if let Some(disk) = &pending {
+            (path.to_string(), disk.bytes.to_vec())
+        } else if let Some(disk_path) = disk_path.as_ref().filter(|_| database.is_some()) {
+            let bytes = super::data_session::storage::read(disk_path)
+                .map_err(|message| Error::new(line, message))?;
+            (path.to_string(), bytes)
+        } else if let Some(host) = self.host.as_deref_mut() {
             host.read_table_asset(&path, &self.program.name)
                 .map_err(|message| Error::new(line, message))?
         } else if let Some(disk_path) = &disk_path {
@@ -697,10 +762,16 @@ impl<'form> Runtime<'_, '_, 'form> {
         let table = Table::parse(&bytes)
             .map_err(|error| Error::new(line, format!("invalid DBF: {error}")))?
             .into_owned();
-        let disk = disk_path
-            .map(|path| super::data_session::storage::DiskTable::open(path, bytes, !noupdate))
-            .transpose()
-            .map_err(|message| Error::new(line, message))?;
+        let disk = match pending {
+            Some(disk) => Some(super::data_session::storage::DiskTable {
+                writable: !noupdate,
+                ..disk
+            }),
+            None => disk_path
+                .map(|path| super::data_session::storage::DiskTable::open(path, bytes, !noupdate))
+                .transpose()
+                .map_err(|message| Error::new(line, message))?,
+        };
         let number = {
             let data = self.data.lock();
             if matches!(area, Some(AreaSelector::Number(0))) {
@@ -729,6 +800,7 @@ impl<'form> Runtime<'_, '_, 'form> {
             .map_err(|message| Error::new(line, message))?;
         let opened = data.areas.get_mut(&number).expect("open table");
         opened.disk = disk;
+        opened.database = database;
         opened.indexes = indexes;
         Ok(())
     }
@@ -802,6 +874,7 @@ impl<'form> Runtime<'_, '_, 'form> {
                 return Ok(Flow::Return(Value::Logical(true)));
             }
             loop {
+                self.debug_before(statement.line)?;
                 self.step(statement.line)?;
                 match self.run_statement(statement) {
                     Ok(Flow::Next) => break,
@@ -880,17 +953,7 @@ impl<'form> Runtime<'_, '_, 'form> {
                     if index > 0 {
                         self.write(" ", line)?;
                     }
-                    match value {
-                        Value::Character(text) => self.write(&text, line)?,
-                        Value::Number(number) => self.write(&number.to_string(), line)?,
-                        Value::Date(date) => self.write(&String::from_utf8_lossy(&date), line)?,
-                        Value::Logical(true) => self.write(".T.", line)?,
-                        Value::Logical(false) => self.write(".F.", line)?,
-                        Value::Null => self.write(".NULL.", line)?,
-                        Value::Exception(_) | Value::Object(_) | Value::FormObject(..) => {
-                            self.write("(Object)", line)?
-                        }
-                    }
+                    self.write(&report::display_value(&value), line)?;
                 }
             }
             Command::If(condition, yes, no) => {
@@ -967,6 +1030,20 @@ impl<'form> Runtime<'_, '_, 'form> {
                 self.data.set_deleted(*on);
             }
             Command::EngineBehavior(behavior) => self.data.set_engine_behavior(*behavior),
+            Command::MultiLocks(on) => self.set_multilocks(*on, line)?,
+            Command::Transaction(action) => self.transaction(action, line)?,
+            Command::OpenDatabase(path) => {
+                let Value::Character(path) = self.eval(path)? else {
+                    return Err(Error::new(line, "database path must be character data"));
+                };
+                self.open_database(&path, line)?;
+            }
+            Command::SetDatabase(name) => self.set_database(name.as_deref(), line)?,
+            Command::CloseDatabases => self.close_databases(line)?,
+            Command::Mutation(target, mutation) => self.mutate_sql(target, mutation, line)?,
+            Command::Report(name, output, preview) => {
+                self.report_form(name, output.as_deref(), *preview, line)?
+            }
             Command::CreateTable(path, fields) => self.create_table(path, fields, line)?,
             Command::AppendBlank => self.edit_table(Edit::Append, line)?,
             Command::Replace(fields, condition) => {
@@ -980,7 +1057,10 @@ impl<'form> Runtime<'_, '_, 'form> {
             Command::Dynamic(source) => return self.dynamic_command(source, line),
             Command::Index(expr, source, target) => self.index_on(expr, source, target, line)?,
             Command::SetOrder(name) => self.set_order(name.as_deref(), line)?,
-            Command::Seek(expr) => self.seek(expr, line)?,
+            Command::Seek(expr) => {
+                self.flush_selected_row(line)?;
+                self.seek(expr, line)?;
+            }
             Command::Use {
                 path,
                 area,
@@ -1023,16 +1103,19 @@ impl<'form> Runtime<'_, '_, 'form> {
                 self.store(name, Value::Number(count as f64));
             }
             Command::GoTop => {
+                self.flush_selected_row(line)?;
                 let mut data = self.data.lock();
                 let deleted = data.deleted;
                 Self::work_area(&mut data, line, "GO TOP")?.go_top(deleted);
             }
             Command::GoBottom => {
+                self.flush_selected_row(line)?;
                 let mut data = self.data.lock();
                 let deleted = data.deleted;
                 Self::work_area(&mut data, line, "GO BOTTOM")?.go_bottom(deleted);
             }
             Command::GoRecord(expression) => {
+                self.flush_selected_row(line)?;
                 let Value::Number(record) = self.eval(expression)? else {
                     return Err(Error::vfp(
                         line,
@@ -1050,6 +1133,7 @@ impl<'form> Runtime<'_, '_, 'form> {
                 Self::work_area(&mut self.data.lock(), line, "GO")?.go(record as usize, line)?;
             }
             Command::Skip(offset) => {
+                self.flush_selected_row(line)?;
                 let offset = if let Some(expr) = offset {
                     let Value::Number(value) = self.eval(expr)? else {
                         return Err(Error::new(line, "SKIP offset must be numeric"));
@@ -1071,6 +1155,11 @@ impl<'form> Runtime<'_, '_, 'form> {
             }
         }
         Ok(Flow::Next)
+    }
+
+    fn flush_selected_row(&mut self, line: usize) -> Result<(), Error> {
+        let number = self.data.lock().active;
+        self.flush_row(number, line)
     }
 
     fn for_loop(&mut self, spec: &ForLoop, line: usize) -> Result<Flow, Error> {
@@ -1209,6 +1298,10 @@ impl<'form> Runtime<'_, '_, 'form> {
         if self.callers.len() >= MAX_CALL_DEPTH {
             return Err(Error::new(line, "routine call depth limit exceeded"));
         }
+        if let Some(frame) = self.database_routine(path, line)? {
+            self.run_database_routine(frame, &path.to_ascii_uppercase(), arguments, line)?;
+            return Ok(());
+        }
         let host = self
             .host
             .as_deref_mut()
@@ -1293,6 +1386,67 @@ impl<'form> Runtime<'_, '_, 'form> {
         result.map(|_| ())
     }
 
+    fn database_routine(
+        &self,
+        name: &str,
+        line: usize,
+    ) -> Result<Option<Arc<ProgramFrame>>, Error> {
+        if name.contains(['.', '/', '\\']) {
+            return Ok(None);
+        }
+        let Some((file, database)) = self.data.database() else {
+            return Ok(None);
+        };
+        let source = &database.stored_procedures;
+        if source.trim().is_empty() {
+            return Ok(None);
+        }
+        let program = syntax::parse_for_session(source, true).map_err(|err| {
+            Error::new(
+                line,
+                format!("database procedure source: {}", err.message()),
+            )
+        })?;
+        if !program.routines.contains_key(&name.to_ascii_uppercase()) {
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(ProgramFrame::new(
+            source.as_str(),
+            file.into(),
+            program.routines,
+        ))))
+    }
+
+    fn run_database_routine(
+        &mut self,
+        frame: Arc<ProgramFrame>,
+        name: &str,
+        arguments: Vec<Variable>,
+        line: usize,
+    ) -> Result<Value, Error> {
+        let previous = std::mem::replace(&mut self.program, frame);
+        let result = self
+            .resolve_routine(name, arguments.len(), line)
+            .and_then(|routine| self.run_routine(name, &routine, arguments));
+        self.program = previous;
+        result
+    }
+
+    fn call_named_routine(
+        &mut self,
+        name: &str,
+        arguments: Vec<Variable>,
+        line: usize,
+    ) -> Result<Value, Error> {
+        if !self.program.routines.contains_key(name)
+            && let Some(frame) = self.database_routine(name, line)?
+        {
+            return self.run_database_routine(frame, name, arguments, line);
+        }
+        let routine = self.resolve_routine(name, arguments.len(), line)?;
+        self.run_routine(name, &routine, arguments)
+    }
+
     fn resolve_routine(
         &self,
         name: &str,
@@ -1353,7 +1507,13 @@ impl<'form> Runtime<'_, '_, 'form> {
             .push(std::mem::replace(&mut self.variables, frame));
         let previous_name = std::mem::replace(&mut self.procedure, Arc::from(name));
         let previous_line = std::mem::replace(&mut self.procedure_line, declaration_line);
+        if let Some(debug) = &mut self.debug {
+            debug.enter();
+        }
         let result = self.block(body);
+        if let Some(debug) = &mut self.debug {
+            debug.leave();
+        }
         self.procedure = previous_name;
         self.procedure_line = previous_line;
         self.variables = self.callers.pop().expect("routine has a caller");
@@ -1604,12 +1764,21 @@ impl<'form> Runtime<'_, '_, 'form> {
             ExprKind::MemberCall(object, name, args) => self.call_member(object, name, args, line),
             ExprKind::Call(function, args) => self.call(*function, args, line),
             ExprKind::RoutineCall(name, args) => {
-                let routine = self.resolve_routine(name, args.len(), line)?;
+                let routine = self
+                    .program
+                    .routines
+                    .contains_key(name)
+                    .then(|| self.resolve_routine(name, args.len(), line))
+                    .transpose()?;
                 let mut bound = Vec::with_capacity(args.len());
                 for expr in args {
                     bound.push(Variable::new(true, self.eval(expr)?));
                 }
-                self.run_routine(name, &routine, bound)
+                if let Some(routine) = routine {
+                    self.run_routine(name, &routine, bound)
+                } else {
+                    self.call_named_routine(name, bound, line)
+                }
             }
         }
     }
@@ -1694,6 +1863,7 @@ impl<'form> Runtime<'_, '_, 'form> {
                 return self.new_object(matches!(function, Function::NewObject), args, line);
             }
             Function::DoDefault => return self.do_default(args, line),
+            Function::Session(function) => return self.session_function(function, args, line),
             Function::File(function) => {
                 if self.files.is_none() {
                     return Err(Error::new(
@@ -2261,6 +2431,7 @@ USE
             steps_left: MAX_STEPS,
             nesting: 0,
             scan: None,
+            debug: None,
             string_work_left: MAX_STRING_WORK_BYTES,
         };
         runtime.data.lock().insert(1, None, table, None).unwrap();

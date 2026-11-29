@@ -594,9 +594,14 @@
     sync();
   }
 
+  // Class Designer sessions number their IDs independently; only Form Designer methods belong to this form.
+  function ownsMethod(method) {
+    return Boolean(state && method?.designer === state.id && method.endpoint === "/api/designer/method");
+  }
+
   function close() {
     if (state?.busy) return;
-    if (state && window.codeEditor.method?.designer === state.id) {
+    if (state && ownsMethod(window.codeEditor.method)) {
       window.codeEditor.close();
       if (window.codeEditor.active) return;
     }
@@ -663,7 +668,7 @@
     const targets = selectedControls();
     if (!targets.length) return;
     const method = window.codeEditor.method;
-    if (method?.designer === state.id && targets.some((object) => object.row === method.row)) {
+    if (ownsMethod(method) && targets.some((object) => object.row === method.row)) {
       window.codeEditor.close();
       if (window.codeEditor.active) return;
     }
@@ -903,6 +908,8 @@
   });
   window.formDesigner = {
     show, save, close, discard, code: codeWindow, layout, canLayout, deleteSelected, tabOrder: openTabOrder,
+    // Event and method slots of a VFP base class, shared with the Class Designer.
+    methodSlots(base) { return [...(methodSlots[String(base ?? "").toLowerCase()] ?? defaultSlots)]; },
     objects() {
       return state ? state.objects.map(({ row, name, class: base, methods }) => ({ row, name, class: base, methods: [...(methods ?? [])] })) : [];
     },

@@ -243,6 +243,11 @@
     "browse-window": (s) => ({ x: 120, y: 72, w: Math.min(620, s.w - 144), h: Math.min(320, s.h - 96) }),
     "data-session": (s) => ({ x: Math.max(8, s.w - 372), y: Math.max(8, Math.min(190, s.h - 268)), w: 360, h: 260 }),
     "document-view": (s) => ({ x: Math.max(8, s.w - 268), y: 8, w: 260, h: Math.min(380, s.h - 16) }),
+    "table-designer": (s) => ({ x: 96, y: 40, w: Math.min(600, s.w - 120), h: Math.min(360, s.h - 56) }),
+    "menu-designer": (s) => ({ x: 112, y: 52, w: Math.min(680, s.w - 136), h: Math.min(440, s.h - 68) }),
+    "class-designer": (s) => ({ x: 80, y: 44, w: Math.min(680, s.w - 104), h: Math.min(420, s.h - 60) }),
+    "debugger-window": (s) => ({ x: 24, y: 20, w: Math.min(900, s.w - 48), h: Math.min(580, s.h - 36) }),
+    "report-preview": (s) => ({ x: 56, y: 28, w: Math.min(720, s.w - 80), h: Math.min(560, s.h - 44) }),
   };
 
   function defaultBounds(win) {

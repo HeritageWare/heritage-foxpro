@@ -2584,3 +2584,794 @@ fn run_isolated_bundle(project: Fixture, expected: &[u8], assets: &[&str]) {
         assert_eq!(result.stdout, expected);
     }
 }
+
+#[test]
+fn prg_buffering_modes_track_changes_and_publish_or_revert_rows() {
+    let source = Fixture::new(
+        "buffer.prg",
+        br#"
+CREATE TABLE items (id I, note M)
+INSERT INTO items VALUES (1, "first")
+INSERT INTO items VALUES (2, "second")
+? CURSORGETPROP("Buffering"), CURSORSETPROP("Buffering", 4), CURSORSETPROP("Buffering", 5)
+SET MULTILOCKS ON
+GO TOP
+=CURSORSETPROP("Buffering", 2)
+REPLACE id WITH 11
+? GETFLDSTATE(-1), OLDVAL("id"), id
+SKIP
+? CURSORGETPROP("Buffering"), id
+=CURSORSETPROP("Buffering", 3)
+REPLACE id WITH 22
+? TABLEREVERT(), id, GETFLDSTATE("id")
+=CURSORSETPROP("Buffering", 4)
+GO TOP
+DELETE
+RECALL
+REPLACE note WITH "buffered"
+? GETFLDSTATE(0), OLDVAL("note"), note
+GO BOTTOM
+REPLACE id WITH 23
+? TABLEUPDATE(), id, GETFLDSTATE("id")
+GO TOP
+? TABLEREVERT(.T.), note, id
+=CURSORSETPROP("Buffering", 5)
+APPEND BLANK
+? GETFLDSTATE(-1)
+REPLACE id WITH 0, note WITH "last"
+? GETFLDSTATE(-1), OLDVAL("id"), TABLEUPDATE(.T.)
+USE
+USE items
+GO BOTTOM
+? RECCOUNT(), id, note
+"#,
+    );
+    let root = source.0.parent().unwrap();
+    let output = source.invoke(&["run"], &["--data-dir", root.to_str().unwrap()]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "\r\n1 .F. .F.\r\n121 1 11\r\n2 2\r\n1 2 1\r\n2 first buffered\r\n.T. 23 1\r\n1 first 11\r\n333\r\n344 .NULL. .T.\r\n3 0 last"
+    );
+}
+
+#[test]
+fn prg_transactions_restore_buffered_memos_and_schema_and_commit_outer_changes() {
+    let fixture = Fixture::new(
+        "start.prg",
+        br#"
+CREATE TABLE items (id I, note M)
+INSERT INTO items VALUES (1, "original")
+SET MULTILOCKS ON
+=CURSORSETPROP("Buffering", 5)
+BEGIN TRANSACTION
+REPLACE note WITH "rolled back"
+? TABLEUPDATE(.T.), note, TXNLEVEL()
+BEGIN TRANSACTION
+INSERT INTO items VALUES (2, "nested")
+? TABLEUPDATE(.T.), TXNLEVEL(), RECCOUNT()
+ROLLBACK
+? TXNLEVEL(), RECCOUNT(), note
+ROLLBACK
+? TXNLEVEL(), RECCOUNT(), note
+=CURSORSETPROP("Buffering", 1)
+BEGIN TRANSACTION
+ALTER TABLE items ADD COLUMN scratch C(8)
+CREATE TABLE scratch (id I)
+INSERT INTO scratch VALUES (5)
+ROLLBACK
+? FCOUNT(), ALIAS()
+BEGIN TRANSACTION
+UPDATE items SET note = "kept"
+BEGIN TRANSACTION
+UPDATE items SET id = 12
+END TRANSACTION
+? TXNLEVEL(), id, note
+END TRANSACTION
+? TXNLEVEL()
+USE
+USE items
+? id, note
+"#,
+    );
+    let root = fixture.0.parent().unwrap();
+    let output = fixture.invoke(&["run"], &["--data-dir", root.to_str().unwrap()]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "\r\n.T. rolled back 1\r\n.T. 2 2\r\n1 1 rolled back\r\n0 1 original\r\n2 ITEMS\r\n1 12 kept\r\n0\r\n12 kept"
+    );
+    assert!(!root.join("scratch.dbf").exists());
+    let memo = fs::read(root.join("items.fpt")).unwrap();
+    assert!(!memo.windows(11).any(|part| part == b"rolled back"));
+    assert!(!memo.windows(6).any(|part| part == b"nested"));
+}
+
+#[test]
+fn prg_sql_mutations_are_atomic_and_share_open_cursor_images() {
+    use heritage_foxpro::dbf;
+
+    let fixture = Fixture::new(
+        "start.prg",
+        br#"
+CREATE TABLE items (id I, name C(8))
+INSERT INTO items VALUES (1, "one")
+INSERT INTO items (name, id) VALUES ("two", 2)
+UPDATE items.dbf SET name = UPPER(name), id = id + 10 WHERE id = 2
+? _TALLY, id, name
+DELETE FROM items WHERE id = 1
+? _TALLY
+ALTER TABLE items ADD COLUMN memo M(4)
+GO BOTTOM
+UPDATE items SET memo = "memo value", name = "updated" WHERE id = 12
+? FCOUNT(), id, name, memo
+SET DELETED ON
+SELECT id FROM items INTO CURSOR listed
+? RECCOUNT(), id
+"#,
+    );
+    let root = fixture.0.parent().unwrap();
+    let options = ["--data-dir", root.to_str().unwrap()];
+    let output = fixture.invoke(&["run"], &options);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "\r\n1 12 TWO     \r\n1\r\n3 12 updated  memo value\r\n1 12"
+    );
+    let before = fs::read(root.join("items.dbf")).unwrap();
+    let before_memo = fs::read(root.join("items.fpt")).unwrap();
+    fs::write(
+        &fixture.0,
+        br#"UPDATE items SET memo = "new", id = IIF(id = 1, 30, "bad")"#,
+    )
+    .unwrap();
+    let output = fixture.invoke(&["run"], &options);
+    assert!(!output.status.success());
+    assert_eq!(fs::read(root.join("items.dbf")).unwrap(), before);
+    assert_eq!(fs::read(root.join("items.fpt")).unwrap(), before_memo);
+    let table = dbf::Table::parse(&before).unwrap();
+    assert!(table.record(0).unwrap().deleted);
+    assert!(!table.record(1).unwrap().deleted);
+}
+
+#[test]
+fn prg_opens_database_metadata_and_calls_stored_procedures() {
+    use heritage_foxpro::{dbc, dbf};
+
+    let fixture = Fixture::new(
+        "start.prg",
+        br#"
+OPEN DATABASE ("store.dbc")
+? NOT EMPTY(DBC()), markup(4)
+USE store!stock
+? ALIAS(), id
+UPDATE store!stock SET id = 18 WHERE id = 17
+SELECT id FROM store!stock INTO CURSOR listed
+? RECCOUNT(), id
+SET DATABASE TO
+? EMPTY(DBC())
+SET DATABASE TO store
+? NOT EMPTY(DBC())
+CLOSE DATABASES
+? EMPTY(DBC()), USED()
+"#,
+    );
+    let root = fixture.0.parent().unwrap();
+    let (data, _) = dbf::create(&[("ID", b'I', 4, 0)]).unwrap();
+    let mut editor = dbf::Editor::new(data).unwrap();
+    editor.append_blank().unwrap();
+    editor.set(0, "ID", &17_i32.to_le_bytes(), false).unwrap();
+    fs::write(root.join("physical.dbf"), editor.finish()).unwrap();
+
+    let (table, memo) = dbf::create(&[
+        ("OBJECTID", b'I', 4, 0),
+        ("PARENTID", b'I', 4, 0),
+        ("OBJECTTYPE", b'C', 10, 0),
+        ("OBJECTNAME", b'C', 40, 0),
+        ("PROPERTY", b'M', 4, 0),
+        ("CODE", b'M', 4, 0),
+    ])
+    .unwrap();
+    let mut memo = memo.unwrap();
+    let mut editor = dbf::Editor::new(table).unwrap();
+    for (id, parent, kind, name) in [
+        (1_i32, 0_i32, "Database", "Store"),
+        (2, 1, "Table", "Stock"),
+        (3, 2, "Field", "ID"),
+        (4, 1, "Database", "StoredProceduresSource"),
+    ] {
+        let row = editor.append_blank().unwrap();
+        editor
+            .set(row, "OBJECTID", &id.to_le_bytes(), false)
+            .unwrap();
+        editor
+            .set(row, "PARENTID", &parent.to_le_bytes(), false)
+            .unwrap();
+        editor
+            .set(row, "OBJECTTYPE", kind.as_bytes(), false)
+            .unwrap();
+        editor
+            .set(row, "OBJECTNAME", name.as_bytes(), false)
+            .unwrap();
+    }
+    let mut properties = Vec::new();
+    for (key, value) in [(1, "physical.dbf"), (9, "ID >= 0")] {
+        properties.extend_from_slice(&((value.len() + 8) as u32).to_le_bytes());
+        properties.extend_from_slice(&[1, 0, key]);
+        properties.extend_from_slice(value.as_bytes());
+        properties.push(0);
+    }
+    let field_rule = &properties[20..];
+    for (row, bytes) in [(1, properties.as_slice()), (2, field_rule)] {
+        let pointer = dbf::append_memo(&mut memo, bytes).unwrap();
+        editor.set(row, "PROPERTY", &pointer, false).unwrap();
+    }
+    let source = b"FUNCTION markup\r\nLPARAMETERS amount\r\nRETURN amount + 3\r\nENDFUNC";
+    let pointer = dbf::append_memo(&mut memo, source).unwrap();
+    editor.set(3, "CODE", &pointer, false).unwrap();
+    let table = editor.finish();
+    let metadata = dbc::parse(&table, &memo).unwrap();
+    assert_eq!(metadata.name, "Store");
+    assert_eq!(metadata.tables[0].record_rule.as_deref(), Some("ID >= 0"));
+    assert_eq!(metadata.tables[0].field_rules["ID"], "ID >= 0");
+    assert!(dbc::parse(&table, &memo[..512]).is_err());
+    fs::write(root.join("store.dbc"), table).unwrap();
+    fs::write(root.join("store.dct"), memo).unwrap();
+    let output = fixture.invoke(&["run"], &["--data-dir", root.to_str().unwrap()]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "\r\n.T. 7\r\nSTOCK 17\r\n1 18\r\n.T.\r\n.T.\r\n.T. .T."
+    );
+}
+
+#[test]
+fn ide_stage_three_designers_round_trip_and_enforce_origin_and_paths() {
+    use heritage_foxpro::{dbf, forms, menus, project};
+
+    let fixture = Fixture::new("marker", b"");
+    let root = fixture.0.parent().unwrap();
+    let (table, memo) = project::empty_project("demo.pjx", "").unwrap();
+    fs::write(root.join("demo.pjx"), table).unwrap();
+    fs::write(root.join("demo.pjt"), memo).unwrap();
+    let (_server, origin) = start_project_ide(root);
+    let post = |route: &str, body: &str| post_local(&origin, route, body);
+    for (kind, name) in [
+        ('D', "items.dbf"),
+        ('M', "menu.mnx"),
+        ('V', "classes.vcx"),
+        ('R', "report.frx"),
+    ] {
+        let new = post("/api/project/new-file", &format!("0\n{kind}\n{name}"));
+        assert!(json_response(&new).contains(name), "{new}");
+    }
+    let command = post(
+        "/api/command",
+        "USE items\nINSERT INTO items (id) VALUES (73)",
+    );
+    assert!(
+        json_response(&command).contains(r#""error":null"#),
+        "{command}"
+    );
+    for body in ["0\n0", "path\nitems.dbf"] {
+        let open = post("/api/table-designer/open", body);
+        assert!(
+            json_response(&open)
+                .contains(r#"{"name":"ID","kind":"N","width":10,"decimals":0,"nullable":false}"#),
+            "{open}"
+        );
+    }
+    let table = post(
+        "/api/table-designer/save",
+        "items.dbf\nID|N|6|0|false\nNotes|M|4|0|true\nCost|Y|8|0|false",
+    );
+    assert!(
+        json_response(&table)
+            .contains(r#""name":"NOTES","kind":"M","width":4,"decimals":0,"nullable":true"#),
+        "{table}"
+    );
+    let bytes = fs::read(root.join("items.dbf")).unwrap();
+    let table = dbf::Table::parse(&bytes).unwrap();
+    assert_eq!(
+        table.record(0).unwrap().value(&table.fields[0]).unwrap(),
+        dbf::Value::Bytes(b"    73")
+    );
+    assert!(root.join("items.fpt").is_file());
+    assert!(
+        json_response(&post("/api/command", "GO TOP\n? FCOUNT(), id"))
+            .contains(r#""output":"\r\n3 73""#)
+    );
+    assert!(
+        post(
+            "/api/table-designer/save",
+            "items.dbf\nID|N|2|0|false\nID|C|9|0|false"
+        )
+        .starts_with("HTTP/1.1 422")
+    );
+    assert_eq!(fs::read(root.join("items.dbf")).unwrap(), bytes);
+    assert!(post("/api/table-designer/open", "path\n../outside.dbf").starts_with("HTTP/1.1 422"));
+
+    let menu = post("/api/menu-designer/open", "0\n1");
+    assert!(
+        json_response(&menu).contains(r#""prompt":"File","resultKind":"Command","command":"QUIT""#)
+    );
+    let menu = post(
+        "/api/menu-designer/save",
+        "0\n1\nTools|Command|DO tools|CTRL+T\nSave|Procedure|? 'saved'|",
+    );
+    assert!(
+        json_response(&menu).contains("ON SELECTION PAD HWPad1 OF _MSYSMENU DO tools"),
+        "{menu}"
+    );
+    let generated = fs::read_to_string(root.join("menu.mpr")).unwrap();
+    assert!(generated.starts_with("DEFINE MENU _MSYSMENU BAR\r\n"));
+    assert!(generated.contains("PROCEDURE HWPad2Action"));
+    let rows = menus::parse(
+        &fs::read(root.join("menu.mnx")).unwrap(),
+        &fs::read(root.join("menu.mnt")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rows[0].shortcut, "CTRL+T");
+    assert_eq!(rows[1].result_kind, "Procedure");
+    assert!(json_response(&post("/api/menu-designer/open", "0\n1")).contains("Tools"));
+
+    let open = post("/api/class-designer/open", "0\n2");
+    assert!(
+        json_response(&open).contains(r#""row":1,"name":"Class1","base":"form""#),
+        "{open}"
+    );
+    let read = post("/api/class-designer/method/open", "1\n1\nInit");
+    assert!(json_response(&read).contains(r#""body":"""#), "{read}");
+    let saved = post("/api/class-designer/method/save", "1\n1\nInit\nRETURN .T.");
+    assert!(
+        json_response(&saved).contains(r#""methods":["Init"]"#),
+        "{saved}"
+    );
+    assert!(
+        json_response(&post("/api/class-designer/method/open", "1\n1\nInit"))
+            .contains("RETURN .T.")
+    );
+    let classes = forms::parse_with_methods(
+        &fs::read(root.join("classes.vcx")).unwrap(),
+        &fs::read(root.join("classes.vct")).unwrap(),
+    )
+    .unwrap();
+    assert!(classes[0].methods.contains("RETURN .T."));
+    assert!(
+        post(
+            "/api/class-designer/method/save",
+            "999\n1\nInit\nRETURN .F."
+        )
+        .starts_with("HTTP/1.1 422")
+    );
+
+    let preview = post("/api/report/preview", "0\n3");
+    assert!(
+        json_response(&preview).contains(r#""title":"report.frx","pages":["Report"#),
+        "{preview}"
+    );
+    assert!(preview.contains("report-page"));
+    let host = origin.strip_prefix("http://").unwrap();
+    let denied = http(
+        host,
+        &format!(
+            "POST /api/report/preview HTTP/1.1\r\nHost: {host}\r\nOrigin: http://example.test\r\nContent-Type: text/plain\r\nX-HeritageWare-Event: 1\r\nContent-Length: 3\r\nConnection: close\r\n\r\n0\n3"
+        ),
+    );
+    assert!(denied.starts_with("HTTP/1.1 403"), "{denied}");
+}
+
+#[test]
+fn ide_debugger_steps_into_routines_keeps_live_locals_and_evaluates_watches() {
+    let fixture = Fixture::new("code.prg", b"x = 42\nDO bump WITH x\n? x\nRETURN\nPROCEDURE bump\nLPARAMETERS n\nn = n + 1\n? n\nENDPROC\n");
+    let root = fixture.0.parent().unwrap();
+    let _project = bundle_project(root, &[("code.prg", b'P')]);
+    let (_server, origin) = start_project_ide(root);
+    let start = |breakpoints| {
+        post_local(
+            &origin,
+            "/api/debugger/start",
+            &format!("0\n0\n{breakpoints}"),
+        )
+    };
+    let step = |id, action| post_local(&origin, "/api/debugger/step", &format!("{id}\n{action}"));
+    let paused = start("");
+    assert!(
+        json_response(&paused)
+            .contains(r#""sessionId":1,"file":"code.prg","line":1,"status":"paused""#),
+        "{paused}"
+    );
+    let next = step(1, "over");
+    assert!(
+        json_response(&next).contains(r#""line":2,"status":"paused""#),
+        "{next}"
+    );
+    assert!(next.contains(r#"{"name":"x","value":"42","kind":"Numeric"}"#));
+    let watch = step(1, "watch-add:x + 1");
+    assert!(
+        json_response(&watch).contains(r#"{"expr":"x + 1","value":"43"}"#),
+        "{watch}"
+    );
+    let inner = step(1, "into");
+    let inner = json_response(&inner);
+    assert!(inner.contains(r#""line":7,"status":"paused""#), "{inner}");
+    assert!(inner.contains(r#""stack":[{"routine":"bump","file":"code.prg","line":7},{"routine":"main","file":"code.prg","line":2}]"#));
+    assert!(json_response(&step(1, "toggle-bp:3")).contains(r#""breakpoints":[3]"#));
+    assert!(json_response(&step(1, "watch-remove:x + 1")).contains(r#""watches":[]"#));
+    let next = step(1, "resume");
+    assert!(
+        json_response(&next).contains(r#""line":3,"status":"paused""#),
+        "{next}"
+    );
+    assert!(next.contains(r#""output":"\r\n43""#));
+    let done = step(1, "resume");
+    assert!(
+        json_response(&done).contains(r#""status":"finished""#),
+        "{done}"
+    );
+    assert!(done.contains(r#""output":"\r\n43\r\n43""#));
+    assert!(
+        json_response(&start("2"))
+            .contains(r#""sessionId":2,"file":"code.prg","line":2,"status":"paused""#)
+    );
+    let cancelled = step(2, "cancel");
+    assert!(
+        json_response(&cancelled).contains(r#""status":"finished""#),
+        "{cancelled}"
+    );
+    fs::write(&fixture.0, "? undefined_variable\n").unwrap();
+    assert!(json_response(&start("99")).contains(r#""status":"error""#));
+}
+
+#[test]
+fn private_form_data_session_keeps_default_work_area_and_deleted_setting() {
+    use heritage_foxpro::project::{Edit, edit, empty_project};
+
+    let (scx, sct) = object_pair_with_methods(&[
+        [
+            "form",
+            "",
+            "form",
+            "PrivateDemo",
+            "",
+            "DataSession = 2\nWidth = 180\nHeight = 100",
+            "PROCEDURE Init\nSET DELETED ON\nSKIP\nENDPROC",
+        ],
+        [
+            "cursor",
+            "",
+            "cursor",
+            "ItemsCursor",
+            "DataEnvironment",
+            "Alias = 'items'\nCursorSource = 'items'",
+            "",
+        ],
+        [
+            "textbox",
+            "",
+            "textbox",
+            "Item",
+            "PrivateDemo",
+            "Width = 100\nHeight = 20\nControlSource = 'items.name'",
+            "",
+        ],
+    ]);
+    let fixture = Fixture::new("private.scx", &scx);
+    let root = fixture.0.parent().unwrap();
+    fs::write(root.join("private.sct"), sct).unwrap();
+    let mut items = heritage_foxpro::dbf::Editor::new(synthetic_table()).unwrap();
+    let row = items.append_blank().unwrap();
+    items.set(row, "NAME", b"Z", false).unwrap();
+    fs::write(root.join("items.dbf"), items.finish()).unwrap();
+    let (table, memo) = empty_project("demo.pjx", "").unwrap();
+    let (table, memo) = edit(
+        &table,
+        &memo,
+        Edit::Add {
+            name: "private.scx",
+            kind: b'K',
+        },
+    )
+    .unwrap();
+    fs::write(root.join("demo.pjx"), table).unwrap();
+    fs::write(root.join("demo.pjt"), memo).unwrap();
+    let (_server, origin) = start_project_ide(root);
+    let command = |source| post_local(&origin, "/api/command", source);
+    assert!(json_response(&command("USE items\nSET DELETED OFF")).contains(r#""error":null"#));
+    let run = post_local(&origin, "/api/run", "0:0");
+    let run = json_response(&run);
+    let form = run
+        .split_once(r#""forms":[""#)
+        .unwrap()
+        .1
+        .split('"')
+        .next()
+        .unwrap();
+    let boundary = form["http://".len()..].find('/').unwrap() + "http://".len();
+    let view = get_local(&form[..boundary], &form[boundary..]);
+    assert!(view.contains(r#"data-recno="3""#), "{view}");
+    let default_session = get_local(&origin, "/api/data-session");
+    let default_session = json_response(&default_session);
+    assert!(
+        default_session.contains(r#""deleted":false"#),
+        "{default_session}"
+    );
+    let position = command("? RECNO(), DELETED()");
+    assert!(
+        json_response(&position).contains(r#""output":"\r\n1 .F.""#),
+        "{position}"
+    );
+}
+
+#[test]
+fn report_prg_and_cli_render_distinct_pages_and_escape_values() {
+    use heritage_foxpro::dbf;
+
+    let fixture = Fixture::new(
+        "preview.prg",
+        br#"
+CREATE TABLE rows (id I, name C(12))
+FOR n = 1 TO 8
+  INSERT INTO rows VALUES (n, "<item>")
+ENDFOR
+USE rows
+REPORT FORM list.frx TO FILE list.txt
+REPORT FORM list.frx PREVIEW
+"#,
+    );
+    let root = fixture.0.parent().unwrap();
+    let (table, memo) = dbf::create(&[
+        ("OBJTYPE", b'N', 2, 0),
+        ("OBJCODE", b'N', 3, 0),
+        ("EXPR", b'M', 4, 0),
+        ("VPOS", b'N', 9, 0),
+        ("HPOS", b'N', 9, 0),
+        ("HEIGHT", b'N', 9, 0),
+        ("WIDTH", b'N', 9, 0),
+    ])
+    .unwrap();
+    let mut memo = memo.unwrap();
+    let mut editor = dbf::Editor::new(table).unwrap();
+    for (kind, code, top, left, height, expression) in [
+        ("9", "1", "0", "0", "200", ""),
+        ("9", "4", "200", "0", "2000", ""),
+        ("9", "7", "2200", "0", "200", ""),
+        ("5", "0", "0", "0", "200", "\"Inventory & stock\""),
+        ("8", "0", "200", "0", "200", "id"),
+        ("8", "0", "200", "400", "200", "ALLTRIM(name)"),
+        ("5", "0", "2200", "0", "200", "Page footer"),
+    ] {
+        let row = editor.append_blank().unwrap();
+        for (name, value) in [
+            ("OBJTYPE", kind),
+            ("OBJCODE", code),
+            ("VPOS", top),
+            ("HPOS", left),
+            ("HEIGHT", height),
+            ("WIDTH", "3000"),
+        ] {
+            editor.set(row, name, value.as_bytes(), true).unwrap();
+        }
+        let pointer = dbf::append_memo(&mut memo, expression.as_bytes()).unwrap();
+        editor.set(row, "EXPR", &pointer, false).unwrap();
+    }
+    fs::write(root.join("list.frx"), editor.finish()).unwrap();
+    fs::write(root.join("list.frt"), memo).unwrap();
+    let directory = root.to_str().unwrap();
+    let output = fixture.invoke(&["run"], &["--data-dir", directory]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let html = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(html.matches("<section").count(), 2);
+    assert!(html.contains("Inventory &amp; stock"));
+    assert!(html.contains("1   &lt;item&gt;"));
+    let text = fs::read_to_string(root.join("list.txt")).unwrap();
+    assert_eq!(text.matches("\x0c").count(), 1);
+    assert_eq!(text.matches("Inventory & stock").count(), 2);
+    assert_eq!(text.matches("Page footer").count(), 2);
+    assert!(text.contains("8   <item>"));
+    let cli = |format| {
+        Command::new(env!("CARGO_BIN_EXE_heritage-foxpro"))
+            .arg("report")
+            .arg(root.join("list.frx"))
+            .args(["--data-dir", directory, "--format", format])
+            .output()
+            .unwrap()
+    };
+    assert_eq!(cli("text").stdout, text.as_bytes());
+    assert_eq!(cli("html").stdout, html.as_bytes());
+}
+
+#[test]
+fn native_build_writes_macos_linux_and_windows_layouts_and_runs_portable_ir() {
+    let fixture = Fixture::new("main.prg", b"? 'target'\n");
+    let root = fixture.0.parent().unwrap();
+    let project = bundle_project(root, &[("main.prg", b'P')]);
+    for (target, layout, output_name, asset_root, launcher) in [
+        (
+            "macos",
+            "app",
+            "Target.app",
+            "Contents/Resources",
+            "Contents/MacOS/heritage-launcher",
+        ),
+        ("linux", "elf", "linux-bundle", "", "run"),
+        ("windows", "windows", "windows-bundle", "", "run.cmd"),
+    ] {
+        let output = root.join(output_name);
+        let build = project.invoke(
+            &["build"],
+            &["--output", output.to_str().unwrap(), "--target", target],
+        );
+        assert!(
+            build.status.success(),
+            "{}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let manifest = fs::read_to_string(output.join(asset_root).join("heritage.bundle")).unwrap();
+        assert!(manifest.contains(&format!("@target={target}\n")));
+        assert!(manifest.contains(&format!("@architecture={}\n", std::env::consts::ARCH)));
+        assert!(manifest.contains(&format!("@layout={layout}\n")));
+        assert!(output.join(launcher).is_file());
+        if target == "macos" {
+            assert!(
+                fs::read_to_string(output.join("Contents/Info.plist"))
+                    .unwrap()
+                    .contains("CFBundleExecutable")
+            );
+        }
+        assert_eq!(
+            manifest.contains("@runtime=bundled\n"),
+            target == std::env::consts::OS
+        );
+        let run = Command::new(env!("CARGO_BIN_EXE_heritage-foxpro"))
+            .arg("run-bundle")
+            .arg(output)
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(run.stdout, b"\r\ntarget");
+    }
+}
+
+#[test]
+fn buffering_conflicts_distinguish_pessimistic_reservation_and_forced_update() {
+    let fixture = Fixture::new("writer.prg", b"UPDATE items SET ID = 25");
+    let root = fixture.0.parent().unwrap();
+    let (_server, origin) = start_project_ide(root);
+    let command = |source| {
+        let answer = post_local(&origin, "/api/command", source);
+        json_response(&answer).to_owned()
+    };
+    let seed =
+        command("CREATE TABLE items (id I)\nINSERT INTO items VALUES (1)\nSET MULTILOCKS ON");
+    assert!(seed.contains(r#""error":null"#), "{seed}");
+    let pending = command("=CURSORSETPROP('Buffering', 4)\nREPLACE id WITH 4");
+    assert!(pending.contains(r#""error":null"#), "{pending}");
+    let write = || fixture.invoke(&["run"], &["--data-dir", root.to_str().unwrap()]);
+    assert!(!write().status.success());
+    assert!(command("? TABLEREVERT(.T.), id").contains(r#""output":"\r\n1 1""#));
+    let pending = command("=CURSORSETPROP('Buffering', 5)\nREPLACE id WITH 5");
+    assert!(pending.contains(r#""error":null"#), "{pending}");
+    let competing = write();
+    assert!(
+        competing.status.success(),
+        "{}",
+        String::from_utf8_lossy(&competing.stderr)
+    );
+    let moved = command("? TABLEUPDATE(.T.), OLDVAL('id'), id\n? TABLEUPDATE(.T., .T.), id");
+    assert!(
+        moved.contains(r#""output":"\r\n.F. 1 5\r\n.T. 5""#),
+        "{moved}"
+    );
+}
+
+#[test]
+fn sql_mutation_api_operates_on_the_same_command_session() {
+    use heritage_foxpro::{prg, sql};
+
+    struct TableHost(PathBuf);
+    impl prg::ProjectHost for TableHost {
+        fn execute(&mut self, _: prg::ProjectCommand<'_>, _: &mut dyn Write) -> Result<(), String> {
+            Err("The test host only resolves data.".into())
+        }
+
+        fn data_path(
+            &mut self,
+            name: &str,
+            extension: &str,
+            _: &str,
+            _: bool,
+        ) -> Result<Option<PathBuf>, String> {
+            if !name.eq_ignore_ascii_case("items") || extension != "dbf" {
+                return Err("Unknown test data file.".into());
+            }
+            Ok(Some(self.0.join("items.dbf")))
+        }
+
+        fn read_table(&mut self, name: &str) -> Result<Vec<u8>, String> {
+            let path = self.data_path(name, "dbf", "", false)?.unwrap();
+            fs::read(path).map_err(|err| err.to_string())
+        }
+    }
+
+    let fixture = Fixture::new("marker", b"");
+    let mut host = TableHost(fixture.0.parent().unwrap().canonicalize().unwrap());
+    let mut session = prg::CommandSession::default();
+    session
+        .execute_with_host("CREATE TABLE items (id I)", &mut host, &mut Vec::new())
+        .unwrap();
+    let mutation = sql::Mutation::parse("INSERT INTO items VALUES (10)").unwrap();
+    assert_eq!(mutation.execute(&mut session, None).unwrap(), 1);
+    let mutation = sql::Mutation::parse("UPDATE items SET id = id + 3").unwrap();
+    assert_eq!(mutation.execute(&mut session, None).unwrap(), 1);
+    let mut output = Vec::new();
+    session.execute("? id, _TALLY", &mut output).unwrap();
+    assert_eq!(output, b"\r\n13 1");
+    assert!(sql::Mutation::parse("DELETE FROM items\n? 3").is_err());
+}
+
+#[test]
+fn transaction_commit_failure_restores_previously_published_table() {
+    let fixture = Fixture::new("marker", b"");
+    let folder = fixture.0.parent().unwrap();
+    let (_server, origin) = start_project_ide(folder);
+    let command = |source| {
+        let answer = post_local(&origin, "/api/command", source);
+        json_response(&answer).to_owned()
+    };
+    let seed = command(concat!(
+        "CREATE TABLE first (id I, note M)\nINSERT INTO first VALUES (1, 'original')\n",
+        "CREATE TABLE second (id I)\nINSERT INTO second VALUES (2)\n"
+    ));
+    assert!(seed.contains(r#""error":null"#), "{seed}");
+    let first = folder.join("first.dbf");
+    let memo = folder.join("first.fpt");
+    let old_first = fs::read(&first).unwrap();
+    let old_memo = fs::read(&memo).unwrap();
+    let stage = command(concat!(
+        "BEGIN TRANSACTION\n",
+        "UPDATE first SET id = 10, note = 'staged'\n",
+        "UPDATE second SET id = 20\n"
+    ));
+    assert!(stage.contains(r#""error":null"#), "{stage}");
+    assert_eq!(fs::read(&first).unwrap(), old_first);
+    assert_eq!(fs::read(&memo).unwrap(), old_memo);
+    let second = folder.join("second.dbf");
+    let mut external = fs::read(&second).unwrap();
+    external[1] ^= 1;
+    fs::write(&second, &external).unwrap();
+    let commit = command("END TRANSACTION");
+    assert!(commit.contains("table changed on disk"), "{commit}");
+    assert_eq!(fs::read(&first).unwrap(), old_first);
+    assert_eq!(fs::read(&memo).unwrap(), old_memo);
+    assert_eq!(fs::read(&second).unwrap(), external);
+    let rollback = command("? TXNLEVEL()\nROLLBACK\n? TXNLEVEL(), id");
+    assert!(
+        rollback.contains(r#""output":"\r\n1\r\n0 2""#),
+        "{rollback}"
+    );
+}

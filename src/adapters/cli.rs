@@ -14,6 +14,7 @@ use crate::application::{
     paths::{MAX_DBF_BYTES, read_input},
     program::{self, MAX_PRG_BYTES},
     query::{self, QuerySource},
+    reports,
 };
 
 const HELP: &str = "Usage:
@@ -22,7 +23,8 @@ const HELP: &str = "Usage:
   heritage-foxpro form render <file.scx> [--library <file.vcx>]... [--format html|tsv]
   heritage-foxpro form run <file.scx> [--library <file.vcx>]... [--table alias=file.dbf] [--init control]... [--select control:index | --click control | --move first|previous|next|last]... [--format html|trace]
   heritage-foxpro form serve <file.scx> [--library <file.vcx>]... [--table alias=file.dbf] [--init control]... [--port number]
-  heritage-foxpro build <project.pjx> --output <bundle-dir>  (Heritage Extension)
+  heritage-foxpro build <project.pjx> --output <bundle-dir> [--target host|macos|linux|windows]  (Heritage Extension)
+  heritage-foxpro report <file.frx> --data-dir <directory> [--format text|html]
   heritage-foxpro run-bundle <bundle-dir>
   heritage-foxpro dbf inspect <file.dbf>
   heritage-foxpro dbf rows <file.dbf> [--deleted on|off]
@@ -32,7 +34,8 @@ const HELP: &str = "Usage:
 enum Command {
     Help,
     Run(OsString, RunScope),
-    Build(PathBuf, PathBuf),
+    Build(PathBuf, PathBuf, bundle::Target),
+    Report(PathBuf, PathBuf, bool),
     RunBundle(PathBuf),
     Inspect(OsString),
     Rows(OsString, bool),
@@ -92,12 +95,44 @@ fn parse_args(args: &[OsString]) -> Option<Command> {
         }
         [] => Some(Command::Help),
         [_] if matches!(keyword(0), Some("--help" | "-h")) => Some(Command::Help),
-        [_, project, option, directory]
-            if keyword(0) == Some("build") && option == OsStr::new("--output") =>
-        {
+        [_, project, options @ ..] if keyword(0) == Some("build") => {
+            let mut output = None;
+            let mut target = None;
+            let (pairs, remainder) = options.as_chunks::<2>();
+            if !remainder.is_empty() {
+                return None;
+            }
+            for [key, value] in pairs {
+                match key.to_str()? {
+                    "--output" if output.is_none() => output = Some(PathBuf::from(value)),
+                    "--target" if target.is_none() => {
+                        target = Some(bundle::Target::parse(value.to_str()?)?)
+                    }
+                    _ => return None,
+                }
+            }
             Some(Command::Build(
                 PathBuf::from(project),
+                output?,
+                target.unwrap_or(bundle::Target::Host),
+            ))
+        }
+        [_, path, option, directory, tail @ ..]
+            if keyword(0) == Some("report") && option == "--data-dir" =>
+        {
+            let html = match tail {
+                [] => false,
+                [option, value] if option == "--format" => match value.to_str()? {
+                    "text" => false,
+                    "html" => true,
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            Some(Command::Report(
+                PathBuf::from(path),
                 PathBuf::from(directory),
+                html,
             ))
         }
         [_, directory] if keyword(0) == Some("run-bundle") => {
@@ -190,7 +225,15 @@ fn execute(command: Command, output: &mut impl Write) -> Result<(), Box<dyn Erro
     match command {
         Command::Help => output.write_all(HELP.as_bytes())?,
         Command::Run(path, scope) => run(Path::new(&path), scope, output)?,
-        Command::Build(project, directory) => bundle::build(&project, &directory)?,
+        Command::Build(project, directory, target) => bundle::build(&project, &directory, target)?,
+        Command::Report(path, directory, html) => {
+            let report = reports::cli(&path, &directory)?;
+            if html {
+                output.write_all(report.html.as_bytes())?;
+            } else {
+                output.write_all(report.pages.join("\x0c\r\n").as_bytes())?;
+            }
+        }
         Command::RunBundle(directory) => bundle::run(&directory, output)?,
         Command::Inspect(path) => {
             let data = read_input(Path::new(&path), MAX_DBF_BYTES)?;

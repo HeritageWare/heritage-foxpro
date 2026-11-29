@@ -13,8 +13,8 @@ pub(super) use lexer::{MAX_LINE_TOKENS, MAX_SOURCE_BYTES};
 #[cfg(test)]
 pub(super) use parser::MAX_NESTING;
 pub(super) use parser::{
-    parse, parse_dynamic_command, parse_expression, parse_method, parse_property,
-    parse_stored_routine,
+    parse, parse_dynamic_command, parse_expression, parse_for_session, parse_method,
+    parse_property, parse_stored_routine,
 };
 
 #[derive(Clone, Debug)]
@@ -128,6 +128,19 @@ pub(super) enum Function {
     DoDefault,
     File(FileFunction),
     Table(TableFunction),
+    Session(SessionFunction),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum SessionFunction {
+    Dbc,
+    TxnLevel,
+    CursorSetProp,
+    CursorGetProp,
+    GetFldState,
+    OldVal,
+    TableUpdate,
+    TableRevert,
 }
 
 #[derive(Clone, Copy)]
@@ -156,7 +169,13 @@ pub(super) enum FileFunction {
 impl Function {
     pub(super) fn arity(self) -> RangeInclusive<usize> {
         use FileFunction as File;
+        use SessionFunction as Session;
         match self {
+            Self::Session(Session::Dbc | Session::TxnLevel) => 0..=0,
+            Self::Session(Session::CursorSetProp) => 2..=3,
+            Self::Session(Session::CursorGetProp | Session::GetFldState | Session::OldVal) => 1..=2,
+            Self::Session(Session::TableUpdate) => 0..=3,
+            Self::Session(Session::TableRevert) => 0..=2,
             Self::Alias
             | Self::Used
             | Self::SelectedArea
@@ -178,7 +197,16 @@ impl Function {
 
     fn named(name: &str) -> Option<(Self, RangeInclusive<usize>)> {
         use FileFunction as File;
+        use SessionFunction as Session;
         let function = match name {
+            "DBC" => Self::Session(Session::Dbc),
+            "TXNLEVEL" => Self::Session(Session::TxnLevel),
+            "CURSORSETPROP" => Self::Session(Session::CursorSetProp),
+            "CURSORGETPROP" => Self::Session(Session::CursorGetProp),
+            "GETFLDSTATE" => Self::Session(Session::GetFldState),
+            "OLDVAL" => Self::Session(Session::OldVal),
+            "TABLEUPDATE" => Self::Session(Session::TableUpdate),
+            "TABLEREVERT" => Self::Session(Session::TableRevert),
             "LEN" => Self::Len,
             "ASC" => Self::Asc,
             "CHR" => Self::Chr,
@@ -285,6 +313,19 @@ pub(super) struct ForLoop {
     pub(super) body: Vec<Statement>,
 }
 
+pub(super) enum Transaction {
+    Begin,
+    End,
+    Rollback,
+}
+
+pub(super) enum Mutation {
+    Insert(Vec<String>, Vec<Expr>),
+    Update(Vec<(String, Expr)>, Option<Expr>),
+    Delete(Option<Expr>),
+    AddColumn(FieldDefinition),
+}
+
 pub(super) enum Command {
     Local(Vec<String>),
     Store(Vec<String>, Expr),
@@ -311,6 +352,13 @@ pub(super) enum Command {
     Exact(bool),
     Deleted(bool),
     EngineBehavior(crate::data_session::EngineBehavior),
+    MultiLocks(bool),
+    Transaction(Transaction),
+    OpenDatabase(Expr),
+    SetDatabase(Option<String>),
+    CloseDatabases,
+    Mutation(String, Mutation),
+    Report(String, Option<String>, bool),
     CreateTable(Expr, Vec<FieldDefinition>),
     AppendBlank,
     Replace(Vec<(String, Expr)>, Option<Expr>),

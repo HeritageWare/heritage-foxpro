@@ -20,14 +20,30 @@ pub(crate) struct Designer {
     scx: Vec<u8>,
     sct: Vec<u8>,
     rows: Vec<usize>,
+    class_library: bool,
 }
 
 impl Designer {
     pub(crate) fn open(root: &Path, path: PathBuf, id: u64) -> Result<Self, Box<dyn Error>> {
-        let memo = sidecar(root, &path, "sct").ok_or("Missing form memo file (.sct).")?;
+        Self::open_pair(root, path, id, false)
+    }
+
+    pub(crate) fn open_class(root: &Path, path: PathBuf, id: u64) -> Result<Self, Box<dyn Error>> {
+        Self::open_pair(root, path, id, true)
+    }
+
+    fn open_pair(
+        root: &Path,
+        path: PathBuf,
+        id: u64,
+        class_library: bool,
+    ) -> Result<Self, Box<dyn Error>> {
+        let extension = if class_library { "vct" } else { "sct" };
+        let memo = sidecar(root, &path, extension)
+            .ok_or_else(|| format!("Missing .{extension} designer memo file."))?;
         let scx = read_input(&path, MAX_FILE)?;
         let sct = read_input(&memo, MAX_FILE)?;
-        let rows = editable_objects(&scx, &sct)?
+        let rows = designer_objects(&scx, &sct, class_library)?
             .into_iter()
             .map(|(row, _)| row)
             .collect();
@@ -38,7 +54,15 @@ impl Designer {
             scx,
             sct,
             rows,
+            class_library,
         })
+    }
+
+    pub(crate) fn class_properties(
+        &self,
+        row: usize,
+    ) -> Result<Vec<(String, String)>, Box<dyn Error>> {
+        Ok(forms::class_properties(&self.scx, &self.sct, row)?)
     }
 
     pub(crate) fn id(&self) -> u64 {
@@ -46,7 +70,7 @@ impl Designer {
     }
 
     pub(crate) fn objects(&self) -> Result<Vec<(usize, forms::Object)>, Box<dyn Error>> {
-        editable_objects(&self.scx, &self.sct)
+        designer_objects(&self.scx, &self.sct, self.class_library)
     }
 
     pub(crate) fn contains_row(&self, row: usize) -> bool {
@@ -184,7 +208,7 @@ impl Designer {
         if scx.len() > MAX_FILE || sct.len() > MAX_FILE {
             return Err("Form exceeds the editable size limit.".into());
         }
-        let rows = editable_objects(&scx, &sct)?
+        let rows = designer_objects(&scx, &sct, self.class_library)?
             .into_iter()
             .map(|(row, _)| row)
             .collect();
@@ -229,8 +253,19 @@ impl Designer {
     }
 }
 
-fn editable_objects(scx: &[u8], sct: &[u8]) -> Result<Vec<(usize, forms::Object)>, Box<dyn Error>> {
+fn designer_objects(
+    scx: &[u8],
+    sct: &[u8],
+    class_library: bool,
+) -> Result<Vec<(usize, forms::Object)>, Box<dyn Error>> {
     let mut objects = forms::indexed_objects(scx, sct, true)?;
+    if class_library {
+        objects.retain(|(_, object)| object.parent.is_empty());
+        if objects.len() > 512 {
+            return Err("Class library exceeds the designer class limit.".into());
+        }
+        return Ok(objects);
+    }
     let is_form = |object: &forms::Object| {
         object.parent.is_empty() && object.base_class.eq_ignore_ascii_case("form")
     };

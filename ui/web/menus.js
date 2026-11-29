@@ -136,6 +136,9 @@
       case "center-horizontal": case "center-vertical": return state.designerSelection;
       case "same-width": case "same-height": return state.designerMultiple;
       case "document-view": return true;
+      case "debugger": return true;
+      case "report-preview": return state.report;
+      case "debug-resume": case "debug-over": case "debug-into": case "debug-cancel": return state.debugPaused;
       case "command-toggle": case "data-session": case "data-session-toggle": return true;
       case "code-window": return state.designer;
       case "window-cascade": case "window-cycle": return state.windows;

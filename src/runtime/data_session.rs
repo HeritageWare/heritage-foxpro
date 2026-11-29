@@ -9,7 +9,10 @@ use crate::dbf::Table;
 
 pub(super) mod index;
 pub(super) mod storage;
+mod transactions;
+use buffering::Buffer;
 use storage::DiskTable;
+pub(super) mod buffering;
 
 const MIN_SKIP_SCAN_BUDGET: usize = 8 * 1024 * 1024;
 const MAX_OPEN_AREAS: usize = 32;
@@ -26,6 +29,10 @@ pub(super) struct State {
     pub(super) active: u16,
     pub(super) deleted: bool,
     pub(super) engine_behavior: EngineBehavior,
+    pub(super) multilocks: bool,
+    transactions: transactions::Transactions,
+    pub(super) databases: HashMap<String, Arc<OpenDatabase>>,
+    pub(super) active_database: Option<String>,
 }
 
 impl Default for State {
@@ -35,8 +42,19 @@ impl Default for State {
             active: 1,
             deleted: false,
             engine_behavior: EngineBehavior::V90,
+            multilocks: false,
+            transactions: transactions::Transactions::default(),
+            databases: HashMap::new(),
+            active_database: None,
         }
     }
+}
+
+#[derive(Debug)]
+pub(super) struct OpenDatabase {
+    pub(super) name: String,
+    pub(super) path: std::path::PathBuf,
+    pub(super) metadata: Arc<crate::dbc::Database>,
 }
 
 /// SQL semantics selected by SET ENGINEBEHAVIOR.
@@ -116,6 +134,13 @@ impl DataSession {
         (state.deleted, state.engine_behavior)
     }
 
+    /// Identify the active database and share its parsed metadata.
+    pub fn database(&self) -> Option<(String, Arc<crate::dbc::Database>)> {
+        let data = self.lock();
+        let database = data.databases.get(data.active_database.as_ref()?)?;
+        Some((database.name.clone(), Arc::clone(&database.metadata)))
+    }
+
     pub fn open_work_areas(&self) -> Vec<WorkAreaInfo> {
         let data = self.lock();
         data.areas
@@ -170,11 +195,70 @@ impl DataSession {
             .map(drop)
     }
 
+    /// Migrate a scoped DBF schema and refresh any open writable images.
+    #[doc(hidden)]
+    pub fn rewrite_structure(
+        &self,
+        path: &std::path::Path,
+        relative: &str,
+        columns: &[crate::dbf::ColumnSpec],
+    ) -> Result<(), String> {
+        let mut data = self.lock();
+        let path = path.canonicalize().map_err(|err| err.to_string())?;
+        let old = storage::read(&path)?;
+        let table = Table::parse(&old).map_err(|err| err.to_string())?;
+        let affected = |area: &WorkArea| {
+            area.disk.as_ref().is_some_and(|disk| disk.path == path)
+                || area.disk.is_none()
+                    && area.path.as_deref() == Some(relative)
+                    && area.table.same_records(&table)
+        };
+        if table.table_flags & 1 != 0
+            || data
+                .areas
+                .values()
+                .filter(|area| affected(area))
+                .any(|area| area.buffered.is_some() || !area.indexes.is_empty())
+            || data.transaction_level() != 0
+        {
+            return Err("structure editing requires a table without active buffers, indexes, or transactions".into());
+        }
+        let (bytes, fresh_memo) = crate::dbf::migrate(&old, columns)?;
+        let replacement = Arc::new(
+            Table::parse(&bytes)
+                .map_err(|err| err.to_string())?
+                .into_owned(),
+        );
+        let disk = DiskTable::open(path.clone(), old.clone(), true)?;
+        let memo = fresh_memo.map(|memo| disk.memo.clone().unwrap_or_else(|| Arc::from(memo)));
+        let committed = disk.publish(bytes, memo, &[], false)?;
+        for area in data.areas.values_mut().filter(|area| affected(area)) {
+            if let Some(prior) = &area.disk {
+                let disk = DiskTable {
+                    writable: prior.writable,
+                    ..committed.clone()
+                };
+                area.replace_image(
+                    disk,
+                    Arc::clone(&replacement),
+                    Arc::default(),
+                    area.position,
+                );
+            } else {
+                area.table = Arc::clone(&replacement);
+            }
+        }
+        Ok(())
+    }
+
     pub fn close(&self, alias: &str) -> Result<(), String> {
         let mut data = self.lock();
         let number = data
             .alias_number(alias)
             .ok_or_else(|| format!("unknown table alias {alias}"))?;
+        if data.areas[&number].buffered.is_some() {
+            return Err("work area has pending buffered edits".into());
+        }
         data.areas.remove(&number);
         Ok(())
     }
@@ -311,6 +395,14 @@ impl State {
         })
     }
 
+    pub(super) fn table_number(&self, path: &std::path::Path) -> Option<u16> {
+        self.areas
+            .iter()
+            .filter(|(_, area)| area.disk.as_ref().is_some_and(|disk| disk.path == path))
+            .map(|(&number, _)| number)
+            .min_by_key(|&number| (number != self.active, number))
+    }
+
     pub(super) fn free_number(&self) -> u16 {
         (1..=u16::MAX)
             .find(|number| !self.areas.contains_key(number))
@@ -386,6 +478,7 @@ impl State {
             position,
             packed,
             indexes,
+            changes,
         } = change;
         let table = Table::parse(&bytes)
             .map_err(|error| error.to_string())?
@@ -412,34 +505,81 @@ impl State {
         if records > MAX_LOADED_RECORDS || size > MAX_TABLE_INPUT_BYTES {
             return Err("open table storage limit exceeded".into());
         }
-        let published = expected.publish(bytes, memo, &indexes)?;
-        let table = Arc::new(table);
+        let current = DiskTable {
+            bytes: bytes.into(),
+            memo,
+            ..expected.clone()
+        };
+        let original_indexes = Arc::clone(&self.areas[&number].indexes);
+        let area = self.areas.get_mut(&number).expect("checked area");
+        if area.buffering > 1 {
+            let buffer = match &mut area.buffered {
+                Some(buffer) => buffer,
+                empty @ None => {
+                    let mut reservation = self.transactions.reservation(&expected.path);
+                    if reservation.is_none() && matches!(area.buffering, 2 | 4) {
+                        reservation = Some(Arc::new(expected.reserve()?));
+                        if self.transactions.pending_disk(&expected.path).is_none() {
+                            expected.check_table()?;
+                        }
+                    }
+                    empty.insert(Buffer {
+                        disk: expected.clone(),
+                        table: Arc::clone(&area.table),
+                        indexes: original_indexes,
+                        changes: Arc::default(),
+                        reservation,
+                    })
+                }
+            };
+            let pending = Arc::make_mut(&mut buffer.changes);
+            for (row, fields) in changes {
+                pending.entry(row).or_default().extend(fields);
+            }
+            area.replace_image(current, Arc::new(table), indexes, position);
+            return Ok(());
+        }
+        let published = self.publish_change(expected, original_indexes, current, &indexes, None)?;
+        self.refresh_tables(
+            number,
+            published,
+            Arc::new(table),
+            indexes,
+            position,
+            packed,
+        );
+        Ok(())
+    }
+
+    pub(in crate::runtime) fn refresh_tables(
+        &mut self,
+        number: u16,
+        published: DiskTable,
+        table: Arc<Table<'static>>,
+        indexes: Arc<[index::Index]>,
+        position: usize,
+        packed: bool,
+    ) {
         for (&other, area) in &mut self.areas {
-            if let Some(disk) = &mut area.disk
-                && disk.path == expected.path
+            if area.buffered.is_none()
+                && let Some(disk) = &area.disk
+                && disk.path == published.path
             {
-                let writable = disk.writable;
-                *disk = published.clone();
-                disk.writable = writable;
-                area.table = Arc::clone(&table);
-                area.indexes = Arc::clone(&indexes);
-                area.undeleted_count = None;
-                area.first_undeleted = None;
-                area.last_undeleted = None;
-                area.found = false;
-                area.position = if other == number {
+                let disk = DiskTable {
+                    writable: disk.writable,
+                    ..published.clone()
+                };
+                let position = if other == number {
                     position
                 } else {
                     area.position
                 };
-                area.position = area.position.min(table.record_count);
-                area.before_first = table.record_count == 0;
+                area.replace_image(disk, Arc::clone(&table), Arc::clone(&indexes), position);
                 if packed {
                     area.go_top(self.deleted);
                 }
             }
         }
-        Ok(())
     }
 }
 
@@ -449,14 +589,18 @@ pub(super) struct TableUpdate {
     pub(super) position: usize,
     pub(super) packed: bool,
     pub(super) indexes: Arc<[index::Index]>,
+    pub(super) changes: buffering::Changes,
 }
 
 #[derive(Clone, Debug)]
 pub(super) struct WorkArea {
     pub(super) alias: Option<String>,
     pub(super) path: Option<String>,
+    pub(super) database: Option<std::path::PathBuf>,
     pub(super) table: Arc<Table<'static>>,
     pub(super) disk: Option<DiskTable>,
+    pub(super) buffering: u8,
+    pub(super) buffered: Option<Buffer>,
     pub(super) found: bool,
     pub(super) indexes: Arc<[index::Index]>,
     pub(super) order: Option<String>,
@@ -474,8 +618,11 @@ impl WorkArea {
         let mut area = Self {
             alias,
             path: None,
+            database: None,
             table: Arc::new(table),
             disk: None,
+            buffering: 1,
+            buffered: None,
             found: false,
             indexes: Arc::default(),
             order: None,
@@ -488,6 +635,24 @@ impl WorkArea {
         };
         area.go_top(deleted);
         area
+    }
+
+    pub(super) fn replace_image(
+        &mut self,
+        disk: DiskTable,
+        table: Arc<Table<'static>>,
+        indexes: Arc<[index::Index]>,
+        position: usize,
+    ) {
+        self.disk = Some(disk);
+        self.position = position.min(table.record_count);
+        self.before_first = table.record_count == 0;
+        self.table = table;
+        self.indexes = indexes;
+        self.undeleted_count = None;
+        self.first_undeleted = None;
+        self.last_undeleted = None;
+        self.found = false;
     }
 
     pub(super) fn deleted(&self) -> bool {

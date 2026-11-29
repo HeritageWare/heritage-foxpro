@@ -1,7 +1,9 @@
-//! Read-only SELECT over fixed-width Visual FoxPro tables.
+//! SELECT and scoped SQL mutations over Visual FoxPro tables.
 
 mod execution;
 mod parser;
+
+pub use crate::prg::sql_mutation::Mutation;
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -194,13 +196,24 @@ impl Select {
         self.0.cursor.as_deref()
     }
 
-    /// Collect the base tables needed to execute this SELECT.
+    /// Collect the base table names needed to execute this SELECT.
     pub fn tables(&self) -> Vec<&str> {
-        fn collect<'a>(source: &'a parser::Source, tables: &mut Vec<&'a str>) {
+        let mut tables = Vec::new();
+        for (_, name) in self.table_sources() {
+            if !tables.contains(&name) {
+                tables.push(name);
+            }
+        }
+        tables
+    }
+
+    pub(crate) fn table_sources(&self) -> Vec<(Option<&str>, &str)> {
+        fn collect<'a>(source: &'a parser::Source, tables: &mut Vec<(Option<&'a str>, &'a str)>) {
             match source {
-                parser::Source::Table { name, .. } => {
-                    if !tables.contains(&name.as_str()) {
-                        tables.push(name);
+                parser::Source::Table { name, database, .. } => {
+                    let entry = (database.as_deref(), name.as_str());
+                    if !tables.contains(&entry) {
+                        tables.push(entry);
                     }
                 }
                 parser::Source::Join { left, right, .. } => {

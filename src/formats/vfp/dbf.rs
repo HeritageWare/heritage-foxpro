@@ -7,7 +7,7 @@
 //! Variable-length fields and Blob storage are outside this profile.
 
 mod edit;
-pub use edit::{Editor, FieldSpec, append_memo, create};
+pub use edit::{ColumnSpec, Editor, FieldSpec, append_memo, create, migrate};
 pub(crate) use edit::{create_with_nullable, read_memo};
 
 use std::borrow::Cow;
@@ -419,7 +419,7 @@ impl<'a> Table<'a> {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Record<'a> {
     pub deleted: bool,
     bytes: &'a [u8],

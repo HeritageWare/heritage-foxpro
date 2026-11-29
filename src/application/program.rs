@@ -320,6 +320,10 @@ impl prg::ProjectHost for CommandTables {
     }
 }
 
+pub(crate) fn debugger_host(root: &Path, directory: &Path) -> Box<dyn prg::ProjectHost> {
+    Box::new(ProjectProgram::new(root, directory))
+}
+
 pub(super) struct ProjectProgram {
     root: PathBuf,
     directory: PathBuf,

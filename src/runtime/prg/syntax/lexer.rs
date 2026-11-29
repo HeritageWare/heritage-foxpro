@@ -174,6 +174,25 @@ fn command_path<'a>(tokens: &[Located<Token<'_>>], rest: &'a str) -> Option<&'a 
             .iter()
             .any(|word| operand.eq_ignore_ascii_case(word)),
         [verb, table] if keyword(verb, "CREATE") && keyword(table, "TABLE") => true,
+        [verb, database] if keyword(verb, "OPEN") && keyword(database, "DATABASE") => true,
+        [verb, database, to]
+            if keyword(verb, "SET") && keyword(database, "DATABASE") && keyword(to, "TO") =>
+        {
+            true
+        }
+        [verb, form] if keyword(verb, "REPORT") && keyword(form, "FORM") => true,
+        [verb, form, _, to, file]
+            if keyword(verb, "REPORT")
+                && keyword(form, "FORM")
+                && keyword(to, "TO")
+                && keyword(file, "FILE") =>
+        {
+            true
+        }
+        [verb] if keyword(verb, "UPDATE") => true,
+        [verb, into] if keyword(verb, "INSERT") && keyword(into, "INTO") => true,
+        [verb, from] if keyword(verb, "DELETE") && keyword(from, "FROM") => true,
+        [verb, table] if keyword(verb, "ALTER") && keyword(table, "TABLE") => true,
         [verb, .., to] if keyword(verb, "INDEX") && keyword(to, "TO") => true,
         [verb, order, to]
             if keyword(verb, "SET")
@@ -195,7 +214,7 @@ fn command_path<'a>(tokens: &[Located<Token<'_>>], rest: &'a str) -> Option<&'a 
         && !operand.is_empty()
         && operand
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"_./\\-".contains(&byte)))
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_./\\-!".contains(&byte)))
     .then_some(operand)
 }
 

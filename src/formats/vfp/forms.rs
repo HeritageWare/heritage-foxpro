@@ -417,6 +417,14 @@ pub fn update_properties(
 
 /// Create a starter SCX/SCT pair with a single top-level form.
 pub fn starter() -> Result<(Vec<u8>, Vec<u8>), String> {
+    starter_for(false)
+}
+
+pub fn starter_class() -> Result<(Vec<u8>, Vec<u8>), String> {
+    starter_for(true)
+}
+
+fn starter_for(class: bool) -> Result<(Vec<u8>, Vec<u8>), String> {
     let mut fields = vec![
         ("PLATFORM", b'C', 8, 0),
         ("UNIQUEID", b'C', 10, 0),
@@ -451,16 +459,32 @@ pub fn starter() -> Result<(Vec<u8>, Vec<u8>), String> {
     let mut editor = dbf::Editor::new(table)?;
     editor.append_blank()?;
     editor.set(0, "PLATFORM", b"COMMENT", false)?;
-    editor.set(0, "UNIQUEID", b"Screen", false)?;
-    append_object(
+    editor.set(
+        0,
+        "UNIQUEID",
+        if class { b"Class" } else { b"Screen" },
+        false,
+    )?;
+    let name = if class { "Class1" } else { "Form1" };
+    let (table, mut memo, row) = append_object(
         editor.finish(),
         memo.expect("memo fields"),
         "form",
-        "Form1",
+        name,
         "",
-        "Width = 375\r\nHeight = 250\r\nCaption = \"Form1\"\r\n",
-    )
-    .map(|(table, memo, _)| (table, memo))
+        &format!("Width = 375\r\nHeight = 250\r\nCaption = \"{name}\"\r\n"),
+    )?;
+    if !class {
+        return Ok((table, memo));
+    }
+    let mut editor = dbf::Editor::new(table)?;
+    for (field, value) in [
+        ("RESERVED1", b"Class".as_slice()),
+        ("RESERVED2", b"1".as_slice()),
+    ] {
+        editor.set(row, field, &dbf::append_memo(&mut memo, value)?, false)?;
+    }
+    Ok((editor.finish(), memo))
 }
 
 /// Append a native form control, retaining all existing physical record numbers.
@@ -629,6 +653,32 @@ fn replace_property(text: &str, property: &str, value: &str) -> String {
         };
         format!("{text}{separator}{property} = {value}\r\n")
     }
+}
+
+/// Preserve the display names of stored class properties.
+pub fn class_properties(
+    table: &[u8],
+    memo: &[u8],
+    row: usize,
+) -> Result<Vec<(String, String)>, Error> {
+    let table = Table::parse(table)?;
+    let properties = field(&table, "PROPERTIES", b'M')?;
+    let row = table.record(row).ok_or(Error::InvalidField("PROPERTIES"))?;
+    let text = Memos::new(memo)?.read(&row, properties)?;
+    let mut result = Vec::new();
+    for (key, value) in text
+        .split(['\r', '\n'])
+        .filter_map(|line| line.split_once('='))
+    {
+        let key = key.trim();
+        if !key.is_empty() {
+            if result.len() == MAX_ASSIGNMENTS {
+                return Err(Error::LimitExceeded("property assignments"));
+            }
+            result.push((key.to_owned(), value.trim().to_owned()));
+        }
+    }
+    Ok(result)
 }
 
 fn property_map(

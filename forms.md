@@ -26,6 +26,8 @@ For a supported ComboBox, `--init name` requires a stored Init handler during no
 
 Execute `--move first|previous|next|last` to refresh bound controls. These actions move the shared DBF cursor and clamp single-step moves at the visible ends of the table. The actions run in command-line order after initialization. `--format trace` records the resulting control values and physical record number at every step. The default HTML output shows the final state. Bound values are read-only in the preview. For a browser session, use the serve command below.
 
+A form with `DataSession = 2` creates its own work areas and starts with `SET DELETED OFF`. Its event methods and bound controls use that session for the life of the form. The default session retains its cursor positions and visibility settings. This Visual FoxPro 9.0 SP2 case has **implemented-unverified** evidence from synthetic fixtures. [DataSession Property](https://www.vfphelp.com/vfp9/_5wn12pjhw.htm)
+
 ## Interactive browser session
 
 ```sh

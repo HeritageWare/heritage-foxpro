@@ -352,6 +352,194 @@
           <p id="document-view-status" class="dv-status" role="status"></p>
         </div>
       </dialog>
+
+      <dialog id="table-designer" class="mdi-window designer-window" aria-labelledby="table-designer-title">
+        <header class="mdi-titlebar">
+          <svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-table-dbf"/></svg>
+          <h2 id="table-designer-title" class="mdi-title" data-window-handle>Table Designer</h2>
+          <div class="mdi-controls">
+            <button type="button" class="caption-button" data-mdi-minimize aria-label="Minimize Table Designer"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-minimize"/></svg></button>
+            <button type="button" class="caption-button" data-mdi-maximize aria-label="Maximize Table Designer"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-maximize"/></svg></button>
+            <button type="button" class="caption-button" data-mdi-close aria-label="Close Table Designer"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-close-x"/></svg></button>
+          </div>
+        </header>
+        <div class="mdi-body dsg-body">
+          <div class="win-tabs dsg-tabs" role="tablist" aria-label="Table Designer pages">
+            <button type="button" role="tab" aria-selected="true">Fields</button>
+            <button type="button" role="tab" aria-selected="false" disabled title="Index editing is pending">Indexes</button>
+            <button type="button" role="tab" aria-selected="false" disabled title="Table properties are pending">Table</button>
+          </div>
+          <div class="dsg-main">
+            <div class="dsg-grid-scroll">
+              <table id="table-designer-grid" class="dsg-grid" aria-label="Fields">
+                <thead><tr><th scope="col" class="dsg-pointer"><span class="sr-only">Current</span></th><th scope="col">Name</th><th scope="col">Type</th><th scope="col">Width</th><th scope="col">Decimal</th><th scope="col">NULL</th></tr></thead>
+                <tbody></tbody>
+              </table>
+            </div>
+            <div class="dsg-actions" role="group" aria-label="Field actions">
+              <button type="button" id="table-designer-ok" class="win-button is-default">OK</button>
+              <button type="button" id="table-designer-cancel" class="win-button">Cancel</button>
+              <span class="dsg-gap" aria-hidden="true"></span>
+              <button type="button" id="table-designer-insert" class="win-button">Insert</button>
+              <button type="button" id="table-designer-delete" class="win-button">Delete</button>
+            </div>
+          </div>
+          <p id="table-designer-status" class="dsg-status" role="status"></p>
+        </div>
+      </dialog>
+
+      <dialog id="menu-designer" class="mdi-window designer-window" aria-labelledby="menu-designer-title">
+        <header class="mdi-titlebar">
+          <svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-menu-mnx"/></svg>
+          <h2 id="menu-designer-title" class="mdi-title" data-window-handle>Menu Designer</h2>
+          <div class="mdi-controls">
+            <button type="button" class="caption-button" data-mdi-minimize aria-label="Minimize Menu Designer"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-minimize"/></svg></button>
+            <button type="button" class="caption-button" data-mdi-maximize aria-label="Maximize Menu Designer"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-maximize"/></svg></button>
+            <button type="button" class="caption-button" data-mdi-close aria-label="Close Menu Designer"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-close-x"/></svg></button>
+          </div>
+        </header>
+        <div class="mdi-body dsg-body">
+          <div class="dsg-main">
+            <div class="dsg-grid-scroll">
+              <table id="menu-designer-grid" class="dsg-grid" aria-label="Menu items">
+                <thead><tr><th scope="col" class="dsg-pointer"><span class="sr-only">Current</span></th><th scope="col">Prompt</th><th scope="col">Result</th><th scope="col">Command / Option</th><th scope="col">Shortcut</th></tr></thead>
+                <tbody></tbody>
+              </table>
+            </div>
+            <div class="dsg-actions" role="group" aria-label="Menu actions">
+              <label class="dsg-level">Menu level <select class="win-combo" disabled><option>Menu Bar</option></select></label>
+              <button type="button" id="menu-designer-insert" class="win-button">Insert</button>
+              <button type="button" id="menu-designer-delete" class="win-button">Delete</button>
+              <span class="dsg-gap" aria-hidden="true"></span>
+              <button type="button" id="menu-designer-generate" class="win-button is-default">Generate…</button>
+              <button type="button" id="menu-designer-close" class="win-button">Close</button>
+            </div>
+          </div>
+          <section id="menu-designer-output" class="md-output" aria-labelledby="menu-designer-output-title" hidden>
+            <h3 id="menu-designer-output-title" class="pane-caption">Generated program <span id="menu-designer-mpr" class="pane-caption-detail"></span></h3>
+            <pre id="menu-designer-code" class="md-code" aria-label="Generated menu program" tabindex="0"></pre>
+          </section>
+          <p id="menu-designer-status" class="dsg-status" role="status"></p>
+        </div>
+      </dialog>
+
+      <dialog id="class-designer" class="mdi-window designer-window" aria-labelledby="class-designer-title">
+        <header class="mdi-titlebar">
+          <svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-classlib-vcx"/></svg>
+          <h2 id="class-designer-title" class="mdi-title" data-window-handle>Class Designer</h2>
+          <div class="mdi-controls">
+            <button type="button" class="caption-button" data-mdi-minimize aria-label="Minimize Class Designer"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-minimize"/></svg></button>
+            <button type="button" class="caption-button" data-mdi-maximize aria-label="Maximize Class Designer"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-maximize"/></svg></button>
+            <button type="button" class="caption-button" data-mdi-close aria-label="Close Class Designer"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-close-x"/></svg></button>
+          </div>
+        </header>
+        <div class="mdi-body cd-body">
+          <section class="cd-pane cd-classes" aria-labelledby="class-designer-classes-title">
+            <h3 id="class-designer-classes-title" class="pane-caption">Classes</h3>
+            <div id="class-designer-classes" class="cd-list" role="listbox" aria-labelledby="class-designer-classes-title" tabindex="0"></div>
+          </section>
+          <section class="cd-pane cd-inspector" aria-label="Class details">
+            <dl id="class-designer-info" class="cd-info"></dl>
+            <div class="cd-split">
+              <section class="cd-pane" aria-labelledby="class-designer-properties-title">
+                <h3 id="class-designer-properties-title" class="pane-caption">Properties</h3>
+                <div class="cd-table-scroll"><table id="class-designer-properties" class="pane-table" aria-labelledby="class-designer-properties-title">
+                  <thead><tr><th scope="col">Property</th><th scope="col">Value</th></tr></thead><tbody></tbody>
+                </table></div>
+              </section>
+              <section class="cd-pane" aria-labelledby="class-designer-methods-title">
+                <h3 id="class-designer-methods-title" class="pane-caption">Methods</h3>
+                <div id="class-designer-methods" class="cd-list" role="listbox" aria-labelledby="class-designer-methods-title" tabindex="0"></div>
+                <button type="button" id="class-designer-code" class="win-button cd-code" title="Opens the selected method in the Code Editor (double-click or Enter)">Code…</button>
+              </section>
+            </div>
+          </section>
+          <p id="class-designer-status" class="dsg-status cd-status" role="status"></p>
+        </div>
+      </dialog>
+
+      <dialog id="debugger-window" class="mdi-window dbg-window" aria-labelledby="debugger-title">
+        <header class="mdi-titlebar">
+          <svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-debugger"/></svg>
+          <h2 id="debugger-title" class="mdi-title" data-window-handle>Debugger</h2>
+          <div class="mdi-controls">
+            <button type="button" class="caption-button" data-mdi-minimize aria-label="Minimize Debugger"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-minimize"/></svg></button>
+            <button type="button" class="caption-button" data-mdi-maximize aria-label="Maximize Debugger"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-maximize"/></svg></button>
+            <button type="button" class="caption-button" data-mdi-close aria-label="Close Debugger"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-close-x"/></svg></button>
+          </div>
+        </header>
+        <div class="mdi-body dbg-body">
+          <div class="dbg-toolbar" role="toolbar" aria-label="Debug">
+            <label class="dbg-program">Program <select id="debugger-program" class="win-combo"></select></label>
+            <button type="button" id="debugger-start" class="dbg-tool" title="Debug Selected Program"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-run"/></svg><span>Start</span></button>
+            <span class="dbg-separator" aria-hidden="true"></span>
+            <button type="button" id="debugger-resume" class="dbg-tool" data-debug-action="resume" aria-keyshortcuts="F5" title="Resume (F5)"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-resume"/></svg><span>Resume</span></button>
+            <button type="button" id="debugger-over" class="dbg-tool" data-debug-action="over" aria-keyshortcuts="F6" title="Step Over (F6)"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-step-over"/></svg><span>Step Over</span></button>
+            <button type="button" id="debugger-into" class="dbg-tool" data-debug-action="into" aria-keyshortcuts="F8" title="Step Into (F8)"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-step-into"/></svg><span>Step Into</span></button>
+            <button type="button" id="debugger-cancel" class="dbg-tool" data-debug-action="cancel" title="Cancel"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-stop-debug"/></svg><span>Cancel</span></button>
+          </div>
+          <div class="dbg-panes">
+            <section class="dbg-pane dbg-trace-pane" aria-labelledby="debugger-trace-title">
+              <h3 class="pane-caption"><span id="debugger-trace-title">Trace</span> <span id="debugger-trace-file" class="pane-caption-detail"></span></h3>
+              <div class="dbg-scroll dbg-trace-scroll"><ol id="debugger-trace" class="dbg-trace" aria-labelledby="debugger-trace-title"></ol></div>
+            </section>
+            <section class="dbg-pane dbg-locals-pane" aria-labelledby="debugger-locals-title">
+              <h3 id="debugger-locals-title" class="pane-caption">Locals</h3>
+              <div class="dbg-scroll"><table id="debugger-locals" class="pane-table" aria-labelledby="debugger-locals-title">
+                <thead><tr><th scope="col">Name</th><th scope="col">Value</th><th scope="col">Type</th></tr></thead><tbody></tbody>
+              </table></div>
+            </section>
+            <section class="dbg-pane dbg-watch-pane" aria-labelledby="debugger-watch-title">
+              <h3 id="debugger-watch-title" class="pane-caption">Watch</h3>
+              <form id="debugger-watch-form" class="dbg-watch-form">
+                <input id="debugger-watch-input" class="win-input" aria-label="Watch expression" maxlength="254" autocomplete="off" spellcheck="false" placeholder="Expression">
+                <button type="submit" id="debugger-watch-add" class="win-button">Add</button>
+              </form>
+              <div class="dbg-scroll"><table id="debugger-watch" class="pane-table" aria-labelledby="debugger-watch-title">
+                <thead><tr><th scope="col">Expression</th><th scope="col">Value</th><th scope="col"><span class="sr-only">Remove</span></th></tr></thead><tbody></tbody>
+              </table></div>
+            </section>
+            <section class="dbg-pane dbg-stack-pane" aria-labelledby="debugger-stack-title">
+              <h3 id="debugger-stack-title" class="pane-caption">Call Stack</h3>
+              <div class="dbg-scroll"><table id="debugger-stack" class="pane-table" aria-labelledby="debugger-stack-title">
+                <thead><tr><th scope="col"><span class="sr-only">Current</span></th><th scope="col">Routine</th><th scope="col">File</th><th scope="col">Line</th></tr></thead><tbody></tbody>
+              </table></div>
+            </section>
+            <section class="dbg-pane dbg-output-pane" aria-labelledby="debugger-output-title">
+              <h3 id="debugger-output-title" class="pane-caption">Debug Output</h3>
+              <pre id="debugger-output" class="dbg-scroll dbg-output" aria-labelledby="debugger-output-title" tabindex="0"></pre>
+            </section>
+          </div>
+          <p id="debugger-status" class="dbg-status" role="status"></p>
+        </div>
+      </dialog>
+
+      <dialog id="report-preview" class="mdi-window" aria-labelledby="report-preview-title">
+        <header class="mdi-titlebar">
+          <svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-print-preview"/></svg>
+          <h2 id="report-preview-title" class="mdi-title" data-window-handle>Report Preview</h2>
+          <div class="mdi-controls">
+            <button type="button" class="caption-button" data-mdi-minimize aria-label="Minimize Report Preview"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-minimize"/></svg></button>
+            <button type="button" class="caption-button" data-mdi-maximize aria-label="Maximize Report Preview"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-maximize"/></svg></button>
+            <button type="button" class="caption-button" data-mdi-close aria-label="Close Report Preview"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-close-x"/></svg></button>
+          </div>
+        </header>
+        <div class="mdi-body rp-body">
+          <div class="rp-toolbar" role="toolbar" aria-label="Print Preview">
+            <button type="button" id="report-preview-previous" class="win-button">Previous Page</button>
+            <output id="report-preview-page" class="sunken-field rp-page-number" role="status"></output>
+            <button type="button" id="report-preview-next" class="win-button">Next Page</button>
+            <label class="rp-zoom">Zoom <select id="report-preview-zoom" class="win-combo">
+              <option value="0.75">75%</option><option value="1" selected>100%</option><option value="1.25">125%</option><option value="1.5">150%</option>
+            </select></label>
+            <span class="rp-heading" id="report-preview-heading"></span>
+            <button type="button" id="report-preview-close" class="win-button">Close</button>
+          </div>
+          <div id="report-preview-desk" class="rp-desk" tabindex="0" role="region" aria-label="Report page">
+            <article class="rp-paper"><pre id="report-preview-text" class="rp-text"></pre><footer id="report-preview-folio" class="rp-folio" aria-hidden="true"></footer></article>
+          </div>
+        </div>
+      </dialog>
     </main>
     <div id="toolbar-dock-right" class="toolbar-dock toolbar-dock-side"></div>
   </div>
@@ -433,6 +621,9 @@
         <option value="D" data-extension="dbf" data-kind="Free Tables">Free Table (.dbf)</option>
         <option value="Q" data-extension="qpr" data-kind="Queries">Query (.qpr)</option>
         <option value="T" data-extension="txt" data-kind="Text Files">Text File (.txt)</option>
+        <option value="M" data-extension="mnx" data-kind="Menus">Menu (.mnx)</option>
+        <option value="R" data-extension="frx" data-kind="Reports">Report (.frx)</option>
+        <option value="V" data-extension="vcx" data-kind="Class Libraries">Class Library (.vcx)</option>
       </select></label>
       <label class="dialog-row">Relative file path <input id="project-new-path" class="win-input" required maxlength="512" autocomplete="off" spellcheck="false"></label>
       <p id="project-new-status" class="dialog-note" role="status"></p>

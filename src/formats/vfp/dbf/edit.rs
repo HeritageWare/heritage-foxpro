@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use super::{BACKLINK_SIZE, DESCRIPTOR_SIZE, Field, HEADER_SIZE, MAX_DESCRIPTORS, Table};
+use super::{BACKLINK_SIZE, DESCRIPTOR_SIZE, Field, HEADER_SIZE, MAX_DESCRIPTORS, Table, Value};
 use crate::formats::vfp::memo;
 
 const MAX_EDIT_BYTES: usize = 128 * 1024 * 1024;
@@ -103,8 +103,8 @@ impl Editor {
         let count = table.record_count;
         let fields = table.fields.clone();
         let bitmap_offset = table.bitmap_offset;
-        if table.marker != 0x30 || table.table_flags & 0x04 != 0 {
-            return Err("editing requires a free VFP 0x30 table".into());
+        if table.marker != 0x30 {
+            return Err("editing requires a VFP 0x30 table".into());
         }
         let start = usize::from(u16::from_le_bytes([bytes[8], bytes[9]]));
         Ok(Self {
@@ -225,4 +225,140 @@ pub(crate) fn read_memo(bytes: &[u8], pointer: &[u8]) -> Result<String, &'static
                 memo::BlockError::TextLimit => "memo text limit exceeded",
             })?;
     Ok(crate::text::decode_windows_1252(payload))
+}
+
+/// A field in an editable DBF structure.
+#[derive(Clone, Debug)]
+pub struct ColumnSpec {
+    pub name: String,
+    pub kind: u8,
+    pub width: u8,
+    pub decimals: u8,
+    pub nullable: bool,
+}
+
+impl From<&Field> for ColumnSpec {
+    fn from(field: &Field) -> Self {
+        Self {
+            name: field.name.clone(),
+            kind: field.kind,
+            width: field.width as u8,
+            decimals: field.decimals,
+            nullable: field.nullable(),
+        }
+    }
+}
+
+/// Rewrite a packed table and migrate fields matched by case-insensitive name.
+pub fn migrate(bytes: &[u8], columns: &[ColumnSpec]) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
+    let old = Table::parse(bytes).map_err(|err| err.to_string())?;
+    if old.marker != 0x30 || old.fields.iter().any(|field| field.flags() & 4 != 0) {
+        return Err("unsupported DBF schema for structure editing".into());
+    }
+    let mut specs = Vec::with_capacity(columns.len());
+    let mut nullable = Vec::with_capacity(columns.len());
+    for column in columns {
+        let ColumnSpec {
+            name,
+            kind,
+            width,
+            decimals,
+            nullable: null,
+        } = column;
+        let valid = match kind {
+            b'C' => (1..=254).contains(width),
+            b'N' | b'F' => (1..=20).contains(width),
+            b'L' => *width == 1,
+            b'D' | b'Y' | b'B' | b'T' => *width == 8,
+            b'M' | b'I' | b'G' | b'P' => *width == 4,
+            _ => false,
+        };
+        if !valid || !matches!(kind, b'N' | b'F') && *decimals != 0 {
+            return Err(format!("invalid width or precision for {name}"));
+        }
+        specs.push((name.as_str(), *kind, *width, *decimals));
+        nullable.push(*null);
+    }
+    let (mut replacement, memo) = create_with_nullable(&specs, &nullable)?;
+    replacement[1..4].copy_from_slice(&bytes[1..4]);
+    replacement[29] = old.code_page_mark;
+    let backlink = old.backlink();
+    if backlink.len() == BACKLINK_SIZE {
+        let end = usize::from(u16::from_le_bytes([replacement[8], replacement[9]]));
+        replacement[end - BACKLINK_SIZE..end].copy_from_slice(backlink);
+    }
+    let mut editor = Editor::new(replacement)?;
+    let pairs = old
+        .fields
+        .iter()
+        .filter_map(|field| {
+            columns
+                .iter()
+                .find(|column| column.name.eq_ignore_ascii_case(&field.name))
+                .map(|column| (field, column))
+        })
+        .collect::<Vec<_>>();
+    for record in old.records() {
+        let row = editor.append_blank()?;
+        editor.mark(row, record.deleted)?;
+        for (field, column) in &pairs {
+            let name = &column.name;
+            let value = record.value(field).map_err(|err| err.to_string())?;
+            if value == Value::Null {
+                editor.set_null(row, name)?;
+                continue;
+            }
+            match (field.kind, column.kind, value) {
+                (b'C', b'C', Value::Bytes(raw)) => {
+                    editor.set(
+                        row,
+                        name,
+                        &raw[..raw.len().min(usize::from(column.width))],
+                        false,
+                    )?;
+                }
+                (b'N' | b'F', b'N' | b'F', Value::Bytes(raw)) => {
+                    let numeric = std::str::from_utf8(raw)
+                        .map_err(|err| err.to_string())?
+                        .trim();
+                    if !numeric.is_empty() {
+                        if field.decimals == column.decimals {
+                            editor.set(row, name, numeric.as_bytes(), true)?;
+                        } else {
+                            let value: f64 =
+                                numeric.parse::<f64>().map_err(|err| err.to_string())?;
+                            let value = format!(
+                                "{value:.precision$}",
+                                precision = usize::from(column.decimals)
+                            );
+                            editor.set(row, name, value.as_bytes(), true)?;
+                        }
+                    }
+                }
+                (old, new, _) if old == new => {
+                    let raw = &record.bytes[field.offset..field.offset + field.width];
+                    editor.set(row, name, raw, false)?;
+                }
+                _ => return Err(format!("incompatible type change for {name}")),
+            }
+        }
+    }
+    let mut bytes = editor.finish();
+    bytes[28] |= old.table_flags & 5;
+    Ok((bytes, memo))
+}
+
+impl Editor {
+    pub(crate) fn copy_row(
+        &mut self,
+        row: usize,
+        record: &super::Record<'_>,
+    ) -> Result<(), String> {
+        if self.width != record.bytes.len() || self.fields != record.fields {
+            return Err("record layouts differ".into());
+        }
+        let start = self.row_start(row)?;
+        self.bytes[start..start + self.width].copy_from_slice(record.bytes);
+        Ok(())
+    }
 }

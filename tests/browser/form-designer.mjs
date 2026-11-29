@@ -953,6 +953,255 @@ try {
   await expect(page.getByRole("link", { name: "Open form 2" })).toBeHidden();
   await secondForm.close();
   expect(pageErrors).toEqual([]);
+
+  // VFP 9 designers open as non-modal MDI windows from the Project Manager.
+  const memberModify = projectActions.getByRole("button", { name: "Modify" });
+  async function newProjectFile(kind, path) {
+    await projectActions.getByRole("button", { name: "New…" }).click();
+    const dialog = page.getByRole("dialog", { name: "New File", exact: true });
+    await dialog.getByLabel("File type").selectOption(kind);
+    await dialog.getByLabel("Relative file path").fill(path);
+    const created = page.waitForResponse((response) => response.url().endsWith("/api/project/new-file"));
+    await dialog.getByRole("button", { name: "Create" }).click();
+    expect((await created).request().postData()).toMatch(new RegExp(`^\\d+\\n${kind}\\n${escapeRegExp(path)}$`));
+    await expect(dialog).toBeHidden();
+    await expect(treeItem(new RegExp(`^${escapeRegExp(path)}(?: Excluded)?$`), false))
+      .toHaveAttribute("aria-selected", "true");
+  }
+  const designerRows = (designerWindow) => designerWindow.locator("tbody tr").evaluateAll((rows) => rows.map((tableRow) =>
+    Array.from(tableRow.querySelectorAll("input:not([type=checkbox]), select"), (control) => control.value.toUpperCase()).join("|")));
+
+  // Table Designer (MODIFY STRUCTURE): Modify on a free table edits its fields; OK saves the structure.
+  await newProjectFile("D", "designed.dbf");
+  await expect(projectActions.getByRole("button", { name: "Browse" })).toBeEnabled();
+  await expect(memberModify).toBeEnabled();
+  await memberModify.click();
+  const tableDesigner = page.getByRole("dialog", { name: "Table Designer - designed.dbf", exact: true });
+  const tableDesignerStatus = tableDesigner.getByRole("status");
+  const fieldNames = tableDesigner.getByRole("textbox", { name: /^Name, row \d+$/ });
+  await expect(tableDesigner).toBeVisible();
+  await expect(page.locator("dialog[open]:modal")).toHaveCount(0);
+  await expect(tableDesigner.getByRole("tab", { name: "Fields" })).toHaveAttribute("aria-selected", "true");
+  await expect(tableDesignerStatus).toHaveText(/^Fields: \d+ · Record length: \d+$/);
+  const fieldCount = await fieldNames.count();
+  await tableDesigner.getByRole("button", { name: "Insert" }).click();
+  await expect(fieldNames).toHaveCount(fieldCount + 1);
+  const insertedField = tableDesigner.locator("tbody tr.is-current");
+  await expect(insertedField.getByRole("textbox", { name: /^Name, row / })).toBeFocused();
+  await insertedField.getByRole("textbox", { name: /^Name, row / }).fill("AMOUNT");
+  await insertedField.getByRole("combobox", { name: /^Type, row / }).selectOption("L");
+  await expect(insertedField.getByRole("spinbutton", { name: /^Width, row / })).toHaveValue("1");
+  await expect(insertedField.getByRole("spinbutton", { name: /^Width, row / })).toBeDisabled();
+  await insertedField.getByRole("combobox", { name: /^Type, row / }).selectOption("N");
+  await expect(insertedField.getByRole("spinbutton", { name: /^Decimal, row / })).toBeEnabled();
+  await insertedField.getByRole("spinbutton", { name: /^Width, row / }).fill("10");
+  await insertedField.getByRole("spinbutton", { name: /^Decimal, row / }).fill("2");
+  await expect(tableDesignerStatus).toHaveText(/ · Unsaved changes$/);
+  await menubar.getByRole("menuitem", { name: "Window", exact: true }).click();
+  await expect(menubar.getByRole("menu", { name: "Window" })
+    .getByRole("menuitem", { name: /^\d+ Table Designer - designed\.dbf$/ })).toBeVisible();
+  await page.keyboard.press("Escape");
+  const savedStructure = page.waitForResponse((response) => response.url().endsWith("/api/table-designer/save"));
+  await tableDesigner.getByRole("button", { name: "OK", exact: true }).click();
+  const structureLines = (await savedStructure).request().postData().split("\n");
+  expect(structureLines[0]).toMatch(/designed\.dbf$/i);
+  expect(structureLines).toContain("AMOUNT|N|10|2|false");
+  await expect(tableDesigner).toBeHidden();
+  await memberModify.click();
+  await expect(tableDesigner).toBeVisible();
+  await expect.poll(() => designerRows(tableDesigner)).toContain("AMOUNT|N|10|2");
+  await expect(fieldNames).toHaveCount(fieldCount + 1);
+  await tableDesigner.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(tableDesigner).toBeHidden();
+
+  // Menu Designer: New… creates an MNX, Modify edits its items, and Generate… writes and previews the MPR program.
+  await newProjectFile("M", "main.mnx");
+  await memberModify.click();
+  const menuDesigner = page.getByRole("dialog", { name: "Menu Designer - main.mnx", exact: true });
+  const menuPrompts = menuDesigner.getByRole("textbox", { name: /^Prompt, row \d+$/ });
+  await expect(menuDesigner).toBeVisible();
+  await expect(page.locator("dialog[open]:modal")).toHaveCount(0);
+  await expect(menuDesigner.getByRole("status")).toHaveText(/menu items|Insert a menu item/);
+  const menuItemCount = await menuPrompts.count();
+  await menuDesigner.getByRole("button", { name: "Insert", exact: true }).click();
+  await expect(menuPrompts).toHaveCount(menuItemCount + 1);
+  const menuItem = menuDesigner.locator("tbody tr.is-current");
+  await expect(menuItem.getByRole("textbox", { name: /^Prompt, row / })).toBeFocused();
+  await menuItem.getByRole("textbox", { name: /^Prompt, row / }).fill("\\<Customers");
+  await expect(menuItem.getByRole("combobox", { name: /^Result, row / })).toHaveValue("Command");
+  await menuItem.getByRole("textbox", { name: /^Command, row / }).fill("DO FORM completion");
+  await menuItem.getByRole("textbox", { name: /^Shortcut, row / }).fill("CTRL+K");
+  await expect(menuDesigner.getByLabel("Generated menu program")).toBeHidden();
+  const generatedMenu = page.waitForResponse((response) => response.url().endsWith("/api/menu-designer/save"));
+  await menuDesigner.getByRole("button", { name: "Generate…" }).click();
+  const menuLines = (await generatedMenu).request().postData().split("\n");
+  expect(menuLines.slice(0, 2).join("\n")).toMatch(/^\d+\n\d+$/);
+  expect(menuLines).toContain("\\<Customers|Command|DO FORM completion|CTRL+K");
+  await expect(menuDesigner.getByRole("status")).toHaveText(/^Generated \S+\.mpr\.$/i);
+  const menuProgram = menuDesigner.getByLabel("Generated menu program");
+  await expect(menuProgram).toBeVisible();
+  await expect(menuProgram).toContainText("Customers");
+  await expect.poll(() => designerRows(menuDesigner)).toContain("\\<CUSTOMERS|COMMAND|DO FORM COMPLETION|CTRL+K");
+  await menuDesigner.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(menuDesigner).toBeHidden();
+
+  // Class Designer: Modify on a VCX lists its classes; a method opens in the Code Editor and saves back to the library.
+  await treeItem("dialogs.vcx").click();
+  await expect(memberModify).toBeEnabled();
+  await memberModify.click();
+  const classDesigner = page.getByRole("dialog", { name: "Class Designer - dialogs.vcx", exact: true });
+  const libraryClasses = classDesigner.getByRole("listbox", { name: "Classes" });
+  const customerDialog = libraryClasses.getByRole("option", { name: /^CustomerDialog\b/i });
+  await expect(classDesigner).toBeVisible();
+  await expect(page.locator("dialog[open]:modal")).toHaveCount(0);
+  await expect(customerDialog).toBeVisible();
+  await customerDialog.click();
+  await expect(customerDialog).toHaveAttribute("aria-selected", "true");
+  const classDetails = classDesigner.getByRole("region", { name: "Class details" });
+  await expect(classDetails).toContainText(/CustomerDialog/i);
+  await expect(classDetails).toContainText(/BaseDialog/i);
+  await expect(classDesigner.getByRole("table", { name: "Properties" }).getByRole("row", { name: /DialogState/i })).toHaveCount(1);
+  const classMethodList = classDesigner.getByRole("listbox", { name: "Methods" });
+  const classInit = classMethodList.getByRole("option", { name: "Init", exact: true });
+  await expect(classInit).toContainText("[Default]");
+  await classInit.dblclick();
+  const classMethodEditor = page.getByRole("dialog", { name: /^dialogs - CustomerDialog\.Init$/i });
+  const classMethodCode = classMethodEditor.getByRole("textbox", { name: "Source code" });
+  await expect(classMethodEditor).toBeVisible();
+  await expect(classMethodCode).toBeFocused();
+  await classMethodCode.fill("THIS.DialogState = 1");
+  await expect(page.locator("#code-status")).toHaveText("Unsaved changes.");
+  const savedClassMethod = page.waitForResponse((response) => response.url().endsWith("/api/class-designer/method/save"));
+  await classMethodCode.press("Control+s");
+  expect((await savedClassMethod).request().postData()).toMatch(/^\d+\n\d+\nInit\nTHIS\.DialogState = 1$/i);
+  await expect(page.locator("#code-status")).toHaveText("Method saved.");
+  await expect(classInit).toContainText("[User Procedure]");
+  await classMethodEditor.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(classMethodEditor).toBeHidden();
+  await classDesigner.getByRole("button", { name: "Close Class Designer" }).click();
+  await expect(classDesigner).toBeHidden();
+  await memberModify.click();
+  await expect(classInit).toContainText("[User Procedure]");
+  await classInit.click();
+  await classDesigner.getByRole("button", { name: "Code…" }).click();
+  await expect(classMethodCode).toHaveValue(/THIS\.DialogState = 1/);
+  await classMethodEditor.getByRole("button", { name: "Close", exact: true }).click();
+  await classDesigner.getByRole("button", { name: "Close Class Designer" }).click();
+  await expect(classDesigner).toBeHidden();
+
+  // Tools → Debugger: Trace with breakpoints and the execution arrow, Locals, Watch, Call Stack and stepping.
+  await treeItem("launch.prg").click();
+  await menu("Tools", "Debugger");
+  const debuggerWindow = page.getByRole("dialog", { name: "Debugger", exact: true });
+  const debugBar = debuggerWindow.getByRole("toolbar", { name: "Debug" });
+  const debugState = debuggerWindow.getByRole("status");
+  const traceLines = debuggerWindow.getByRole("list", { name: "Trace" }).getByRole("listitem");
+  const executionLine = debuggerWindow.locator(".dbg-line[aria-current='step']");
+  const localsTable = debuggerWindow.getByRole("table", { name: "Locals" });
+  const watchTable = debuggerWindow.getByRole("table", { name: "Watch" });
+  const stackTable = debuggerWindow.getByRole("table", { name: "Call Stack" });
+  const debugIdle = () => expect(debuggerWindow).not.toHaveAttribute("aria-busy");
+  const pausedLine = async () => Number(/^Paused at line (\d+)$/.exec(await debugState.textContent())?.[1] ?? 0);
+  await expect(debuggerWindow).toBeVisible();
+  await expect(page.locator("dialog[open]:modal")).toHaveCount(0);
+  await expect(debugBar.getByLabel("Program")).toHaveValue(/^\d+$/);
+  await expect(debugBar.getByLabel("Program").locator("option:checked")).toHaveText("launch.prg");
+  for (const name of ["Resume", "Step Over", "Step Into", "Cancel"]) {
+    await expect(debugBar.getByRole("button", { name, exact: true })).toBeDisabled();
+  }
+  await menubar.getByRole("menuitem", { name: "Window", exact: true }).click();
+  await expect(menubar.getByRole("menu", { name: "Window" }).getByRole("menuitem", { name: /^\d+ Debugger$/ })).toBeVisible();
+  await page.keyboard.press("Escape");
+  const debugStarted = page.waitForResponse((response) => response.url().endsWith("/api/debugger/start"));
+  await debugBar.getByRole("button", { name: "Start", exact: true }).click();
+  expect((await debugStarted).request().postData()).toMatch(/^\d+\n\d+\n$/);
+  await debugIdle();
+  await expect(debugState).toHaveText(/^Paused at line \d+$/);
+  expect(await traceLines.count()).toBeGreaterThanOrEqual(8);
+  await expect(executionLine).toHaveCount(1);
+  await expect(executionLine).toHaveAttribute("data-line", String(await pausedLine()));
+  await expect(stackTable.locator("tbody")).toContainText(/launch/i);
+  const startLine = await pausedLine();
+  await debugBar.getByRole("button", { name: "Step Over", exact: true }).click();
+  await debugIdle();
+  await expect.poll(pausedLine).not.toBe(startLine);
+  await expect.poll(pausedLine).toBeGreaterThan(0);
+
+  // Watch expressions evaluate in the paused program and can be removed.
+  await debuggerWindow.getByLabel("Watch expression").fill("6 * 7");
+  await debuggerWindow.getByRole("button", { name: "Add", exact: true }).click();
+  await debugIdle();
+  await expect(watchTable.getByRole("row", { name: /^6 \* 7\s+42\b/ })).toHaveCount(1);
+  await expect(debuggerWindow.getByLabel("Watch expression")).toHaveValue("");
+  await watchTable.getByRole("button", { name: "Remove watch 6 * 7" }).click();
+  await debugIdle();
+  await expect(watchTable.getByRole("row", { name: /^6 \* 7/ })).toHaveCount(0);
+
+  // Step Into (button, then F8) until the CATCH variable appears in Locals.
+  const caughtLocal = localsTable.getByRole("row", { name: /^handled\b/i });
+  await debugBar.getByRole("button", { name: "Step Into", exact: true }).click();
+  await debugIdle();
+  for (let step = 0; step < 8 && !(await caughtLocal.count()) && await pausedLine(); step++) {
+    await page.keyboard.press("F8");
+    await debugIdle();
+  }
+  await expect(caughtLocal).toHaveCount(1);
+  await expect(debugState).toHaveText(/^Paused at line \d+$/);
+  await debugBar.getByRole("button", { name: "Cancel", exact: true }).click();
+  await debugIdle();
+  await expect(debugState).toHaveText(/^(Cancelled|Finished)$/);
+  await expect(executionLine).toHaveCount(0);
+  await expect(debugBar.getByRole("button", { name: "Step Over", exact: true })).toBeDisabled();
+
+  // A breakpoint set in the Trace margin is sent with the next Start; Start stops directly on it, and Resume (F5) runs to the end.
+  const breakpointGutter = debuggerWindow.getByRole("button", { name: "Breakpoint at line 4", exact: true });
+  await breakpointGutter.click();
+  await expect(breakpointGutter).toHaveAttribute("aria-pressed", "true");
+  const debugRestarted = page.waitForResponse((response) => response.url().endsWith("/api/debugger/start"));
+  await debugBar.getByRole("button", { name: "Start", exact: true }).click();
+  expect((await debugRestarted).request().postData()).toMatch(/^\d+\n\d+\n4$/);
+  await debugIdle();
+  await expect(debugState).toHaveText("Paused at line 4");
+  await expect(breakpointGutter).toHaveAttribute("aria-pressed", "true");
+  await debugBar.getByRole("button", { name: "Resume", exact: true }).press("F5");
+  await debugIdle();
+  await expect(debugState).not.toHaveText(/^Paused/);
+  await expect(debugBar.getByRole("button", { name: "Resume", exact: true })).toBeDisabled();
+  await debuggerWindow.getByRole("button", { name: "Close Debugger" }).click();
+  await expect(debuggerWindow).toBeHidden();
+
+  // Report Preview: New… creates an FRX; the Project Manager's contextual Preview button renders its pages.
+  await newProjectFile("R", "summary.frx");
+  const previewMember = projectActions.getByRole("button", { name: "Preview" });
+  await expect(previewMember).toBeEnabled();
+  await previewMember.click();
+  const reportPreview = page.getByRole("dialog", { name: "Report Preview - summary.frx", exact: true });
+  const reportPageStatus = reportPreview.getByRole("status");
+  await expect(reportPreview).toBeVisible();
+  await expect(page.locator("dialog[open]:modal")).toHaveCount(0);
+  await expect(reportPageStatus).toHaveText(/^Page 1 of \d+$/);
+  await expect(reportPreview.getByRole("region", { name: "Report page" })).toBeVisible();
+  await expect(reportPreview.getByRole("button", { name: "Previous Page" })).toBeDisabled();
+  const reportPages = Number(/of (\d+)$/.exec(await reportPageStatus.textContent())[1]);
+  if (reportPages > 1) {
+    await reportPreview.getByRole("button", { name: "Next Page" }).click();
+    await expect(reportPageStatus).toHaveText(`Page 2 of ${reportPages}`);
+    await reportPreview.getByRole("button", { name: "Previous Page" }).click();
+    await expect(reportPageStatus).toHaveText(`Page 1 of ${reportPages}`);
+  } else {
+    await expect(reportPreview.getByRole("button", { name: "Next Page" })).toBeDisabled();
+  }
+  await reportPreview.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(reportPreview).toBeHidden();
+
+  // The designer fixtures leave the project's member list as the CLI test expects.
+  for (const name of ["designed.dbf", "main.mnx", "summary.frx"]) {
+    const item = treeItem(new RegExp(`^${escapeRegExp(name)}(?: Excluded)?$`), false);
+    await item.click();
+    await memberAction("Remove File");
+    await expect(item).toHaveCount(0);
+  }
+  expect(pageErrors).toEqual([]);
 } finally {
   await browser.close();
 }

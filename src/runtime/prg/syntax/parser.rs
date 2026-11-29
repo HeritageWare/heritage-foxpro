@@ -7,7 +7,8 @@ use super::super::Error;
 use super::lexer::{Line, Token, lex};
 use super::{
     AreaSelector, Argument, Catch, Child, Class, Command, Expr, ExprKind, FieldDefinition, ForLoop,
-    Function, IndexTarget, Located, Op, Program, Property, Routine, Statement, Value,
+    Function, IndexTarget, Located, Mutation, Op, Program, Property, Routine, Statement,
+    Transaction, Value,
 };
 
 pub(in crate::runtime::prg) const MAX_NESTING: usize = 64;
@@ -15,11 +16,18 @@ const MAX_PARAMETERS: usize = 26;
 const MAX_AREA_NUMBER: u16 = 32_767;
 
 pub(in crate::runtime::prg) fn parse(source: &str) -> Result<Program, Error> {
-    parse_source(source, false)
+    parse_source(source, false, false)
+}
+
+pub(in crate::runtime::prg) fn parse_for_session(
+    source: &str,
+    database: bool,
+) -> Result<Program, Error> {
+    parse_source(source, false, database)
 }
 
 pub(in crate::runtime::prg) fn parse_method(source: &str) -> Result<Program, Error> {
-    parse_source(source, true)
+    parse_source(source, true, false)
 }
 
 pub(in crate::runtime::prg) fn parse_expression(
@@ -60,10 +68,14 @@ pub(in crate::runtime::prg) fn parse_dynamic_command(
     parse().map_err(|error| Error::new(line, error.message()))
 }
 
-fn parse_source(source: &str, form_method: bool) -> Result<Program, Error> {
+fn parse_source(source: &str, form_method: bool, database: bool) -> Result<Program, Error> {
     let lines = lex(source, form_method)?;
     let mut class = false;
     let mut routine_names = HashSet::new();
+    // A DBC can supply function names at execution time.
+    if database {
+        routine_names.insert(String::new());
+    }
     for line in &lines {
         match line.as_slice() {
             [verb, kind, ..] if matches!((&verb.value, &kind.value), (Token::Word(verb), Token::Word(kind)) if verb == "DEFINE" && kind == "CLASS") => {
@@ -77,6 +89,10 @@ fn parse_source(source: &str, form_method: bool) -> Result<Program, Error> {
                     && matches!(verb.as_str(), "PROCEDURE" | "FUNCTION")
                 {
                     routine_names.insert(name.clone());
+                }
+                if matches!((&verb.value, &name.value), (Token::Word(verb), Token::Word(name)) if verb == "OPEN" && name == "DATABASE")
+                {
+                    routine_names.insert(String::new());
                 }
             }
             _ => {}
@@ -482,109 +498,7 @@ impl Parser<'_> {
                     };
                     Command::Return(value)
                 }
-                Some("SET") => cursor.setting()?,
-                Some("CREATE") if !cursor.starts_assignment() => cursor.create_table()?,
-                Some("APPEND") if !cursor.starts_assignment() => {
-                    cursor.next += 1;
-                    if !cursor.take_word("BLANK") {
-                        return Err(cursor.error("expected APPEND BLANK"));
-                    }
-                    Command::AppendBlank
-                }
-                Some("REPLACE") if !cursor.starts_assignment() => cursor.replace_fields()?,
-                Some("DELETE" | "RECALL") if !cursor.starts_assignment() => {
-                    cursor.next += 1;
-                    Command::Mark(keyword == Some("DELETE"), cursor.for_condition()?)
-                }
-                Some("PACK") if !cursor.starts_assignment() => {
-                    cursor.next += 1;
-                    Command::Pack
-                }
-                Some("INDEX") if !cursor.starts_assignment() => cursor.index_command()?,
-                Some("SEEK") if !cursor.starts_assignment() => {
-                    cursor.next += 1;
-                    Command::Seek(cursor.expression(0)?)
-                }
-                Some("COUNT") if !cursor.starts_assignment() => {
-                    cursor.next += 1;
-                    if !cursor.take_word("TO") {
-                        return Err(cursor.error("expected TO after COUNT"));
-                    }
-                    Command::Count(cursor.variable(true)?)
-                }
-                Some("GO" | "GOTO") if !cursor.starts_assignment() => {
-                    cursor.next += 1;
-                    if cursor.take_word("TOP") {
-                        Command::GoTop
-                    } else if cursor.take_word("BOTTOM") {
-                        Command::GoBottom
-                    } else {
-                        Command::GoRecord(cursor.expression(0)?)
-                    }
-                }
-                Some("SKIP") if !cursor.starts_assignment() => {
-                    cursor.next += 1;
-                    let offset = if cursor.peek().is_some() {
-                        Some(cursor.expression(0)?)
-                    } else {
-                        None
-                    };
-                    Command::Skip(offset)
-                }
-                Some("USE") if !cursor.starts_assignment() => cursor.use_command()?,
-                Some("SELECT") if !cursor.starts_assignment() => {
-                    cursor.next += 1;
-                    if matches!(cursor.peek(), Some(Token::LeftParen)) {
-                        Command::SelectAlias(cursor.expression(0)?)
-                    } else {
-                        Command::SelectArea(cursor.area()?)
-                    }
-                }
-                Some("DODEFAULT")
-                    if matches!(
-                        cursor.tokens.get(1).map(|token| &token.value),
-                        Some(Token::LeftParen)
-                    ) =>
-                {
-                    Command::Evaluate(cursor.expression(0)?)
-                }
-                _ if cursor.starts_member() => cursor.member_statement()?,
-                _ => match cursor.peek() {
-                    Some(Token::Dynamic(source)) => {
-                        cursor.next += 1;
-                        Command::Dynamic(source.clone())
-                    }
-                    Some(Token::Sql(source)) => {
-                        let query = crate::sql::Select::parse(source)
-                            .map_err(|err| cursor.error(err.to_string()))?;
-                        if query.cursor_alias().is_none() {
-                            return Err(cursor.error("expected SQL INTO CURSOR"));
-                        }
-                        cursor.next += 1;
-                        Command::Sql(source.clone())
-                    }
-                    Some(Token::Print(newline)) => {
-                        let newline = *newline;
-                        cursor.next += 1;
-                        let items = if cursor.peek().is_some() {
-                            cursor.expressions()?
-                        } else {
-                            Vec::new()
-                        };
-                        Command::Print(newline, items)
-                    }
-                    Some(Token::Word(_) | Token::MemoryPrefix) => {
-                        let name = cursor.variable(true)?;
-                        if !cursor.take_symbol(Op::Equal) {
-                            return Err(Error::new(
-                                line,
-                                format!("unsupported statement beginning with {name}"),
-                            ));
-                        }
-                        Command::Store(vec![name], cursor.expression(0)?)
-                    }
-                    _ => return Err(cursor.error("unsupported statement")),
-                },
+                _ => cursor.simple_command()?,
             };
             cursor.finish()?;
             block.push(Located {
@@ -786,6 +700,13 @@ impl<'a> Cursor<'a> {
         matches
     }
 
+    fn require(&mut self, word: &str) -> Result<(), Error> {
+        if !self.take_word(word) {
+            return Err(self.error(format!("expected {word}")));
+        }
+        Ok(())
+    }
+
     fn take_symbol(&mut self, operator: Op) -> bool {
         let matches = matches!(self.peek(), Some(Token::Symbol(op)) if *op == operator);
         self.next += usize::from(matches);
@@ -948,6 +869,177 @@ impl<'a> Cursor<'a> {
         }
     }
 
+    fn simple_command(&mut self) -> Result<Command, Error> {
+        let keyword = self.word();
+        let line = self.line();
+        Ok(match keyword {
+            Some("SET") => self.setting()?,
+            Some("BEGIN" | "END") if !self.starts_assignment() => {
+                self.next += 1;
+                self.require("TRANSACTION")?;
+                Command::Transaction(if keyword == Some("BEGIN") {
+                    Transaction::Begin
+                } else {
+                    Transaction::End
+                })
+            }
+            Some("ROLLBACK") if !self.starts_assignment() => {
+                self.next += 1;
+                Command::Transaction(Transaction::Rollback)
+            }
+            Some("OPEN") if !self.starts_assignment() => {
+                self.next += 1;
+                self.require("DATABASE")?;
+                let path = if matches!(self.peek(), Some(Token::LeftParen)) {
+                    self.expression(0)?
+                } else {
+                    Expr {
+                        line,
+                        kind: ExprKind::Literal(Value::Character(self.filename()?.into())),
+                    }
+                };
+                Command::OpenDatabase(path)
+            }
+            Some("CLOSE") if !self.starts_assignment() => {
+                self.next += 1;
+                self.require("DATABASES")?;
+                self.take_word("ALL");
+                Command::CloseDatabases
+            }
+            Some("REPORT") if !self.starts_assignment() => {
+                self.next += 1;
+                self.require("FORM")?;
+                let name = self.filename()?;
+                let output = if self.take_word("TO") {
+                    self.require("FILE")?;
+                    Some(self.filename()?)
+                } else {
+                    None
+                };
+                let preview = output.is_none() && self.take_word("PREVIEW");
+                Command::Report(name, output, preview)
+            }
+            Some("INSERT" | "UPDATE" | "ALTER") if !self.starts_assignment() => self.mutation()?,
+            Some("DELETE") if matches!(self.tokens.get(1).map(|token| &token.value), Some(Token::Word(word)) if word == "FROM") => {
+                self.mutation()?
+            }
+            Some("CURSORSETPROP" | "TABLEUPDATE" | "TABLEREVERT")
+                if matches!(
+                    self.tokens.get(1).map(|token| &token.value),
+                    Some(Token::LeftParen)
+                ) =>
+            {
+                Command::Evaluate(self.expression(0)?)
+            }
+            Some("CREATE") if !self.starts_assignment() => self.create_table()?,
+            Some("APPEND") if !self.starts_assignment() => {
+                self.next += 1;
+                if !self.take_word("BLANK") {
+                    return Err(self.error("expected APPEND BLANK"));
+                }
+                Command::AppendBlank
+            }
+            Some("REPLACE") if !self.starts_assignment() => self.replace_fields()?,
+            Some("DELETE" | "RECALL") if !self.starts_assignment() => {
+                self.next += 1;
+                Command::Mark(keyword == Some("DELETE"), self.for_condition()?)
+            }
+            Some("PACK") if !self.starts_assignment() => {
+                self.next += 1;
+                Command::Pack
+            }
+            Some("INDEX") if !self.starts_assignment() => self.index_command()?,
+            Some("SEEK") if !self.starts_assignment() => {
+                self.next += 1;
+                Command::Seek(self.expression(0)?)
+            }
+            Some("COUNT") if !self.starts_assignment() => {
+                self.next += 1;
+                if !self.take_word("TO") {
+                    return Err(self.error("expected TO after COUNT"));
+                }
+                Command::Count(self.variable(true)?)
+            }
+            Some("GO" | "GOTO") if !self.starts_assignment() => {
+                self.next += 1;
+                if self.take_word("TOP") {
+                    Command::GoTop
+                } else if self.take_word("BOTTOM") {
+                    Command::GoBottom
+                } else {
+                    Command::GoRecord(self.expression(0)?)
+                }
+            }
+            Some("SKIP") if !self.starts_assignment() => {
+                self.next += 1;
+                let offset = if self.peek().is_some() {
+                    Some(self.expression(0)?)
+                } else {
+                    None
+                };
+                Command::Skip(offset)
+            }
+            Some("USE") if !self.starts_assignment() => self.use_command()?,
+            Some("SELECT") if !self.starts_assignment() => {
+                self.next += 1;
+                if matches!(self.peek(), Some(Token::LeftParen)) {
+                    Command::SelectAlias(self.expression(0)?)
+                } else {
+                    Command::SelectArea(self.area()?)
+                }
+            }
+            Some("DODEFAULT")
+                if matches!(
+                    self.tokens.get(1).map(|token| &token.value),
+                    Some(Token::LeftParen)
+                ) =>
+            {
+                Command::Evaluate(self.expression(0)?)
+            }
+            _ if self.starts_member() => self.member_statement()?,
+            _ => match self.peek() {
+                Some(Token::Dynamic(source)) => {
+                    self.next += 1;
+                    Command::Dynamic(source.clone())
+                }
+                Some(Token::Sql(source)) => {
+                    let query = crate::sql::Select::parse(source)
+                        .map_err(|err| self.error(err.to_string()))?;
+                    if query.cursor_alias().is_none() {
+                        return Err(self.error("expected SQL INTO CURSOR"));
+                    }
+                    self.next += 1;
+                    Command::Sql(source.clone())
+                }
+                Some(Token::Symbol(Op::Equal)) => {
+                    self.next += 1;
+                    Command::Evaluate(self.expression(0)?)
+                }
+                Some(Token::Print(newline)) => {
+                    let newline = *newline;
+                    self.next += 1;
+                    let items = if self.peek().is_some() {
+                        self.expressions()?
+                    } else {
+                        Vec::new()
+                    };
+                    Command::Print(newline, items)
+                }
+                Some(Token::Word(_) | Token::MemoryPrefix) => {
+                    let name = self.variable(true)?;
+                    if !self.take_symbol(Op::Equal) {
+                        return Err(Error::new(
+                            line,
+                            format!("unsupported statement beginning with {name}"),
+                        ));
+                    }
+                    Command::Store(vec![name], self.expression(0)?)
+                }
+                _ => return Err(self.error("unsupported statement")),
+            },
+        })
+    }
+
     fn setting(&mut self) -> Result<Command, Error> {
         self.next += 1;
         if self.take_word("ENGINEBEHAVIOR") {
@@ -959,6 +1051,11 @@ impl<'a> Cursor<'a> {
                 _ => return Err(self.error("expected SET ENGINEBEHAVIOR 70, 80 or 90")),
             };
             return Ok(Command::EngineBehavior(behavior));
+        }
+        if self.take_word("DATABASE") {
+            self.require("TO")?;
+            let name = self.peek().is_some().then(|| self.filename()).transpose()?;
+            return Ok(Command::SetDatabase(name));
         }
         if self.take_word("ORDER") {
             if !self.take_word("TO") {
@@ -979,7 +1076,7 @@ impl<'a> Cursor<'a> {
         }
         let setting = self
             .word()
-            .filter(|word| matches!(*word, "EXACT" | "DELETED"))
+            .filter(|word| matches!(*word, "EXACT" | "DELETED" | "MULTILOCKS"))
             .ok_or_else(|| self.error("expected a supported SET setting"))?;
         self.next += 1;
         let on = match self.word() {
@@ -988,10 +1085,10 @@ impl<'a> Cursor<'a> {
             _ => return Err(self.error(format!("expected ON or OFF after SET {setting}"))),
         };
         self.next += 1;
-        Ok(if setting == "EXACT" {
-            Command::Exact(on)
-        } else {
-            Command::Deleted(on)
+        Ok(match setting {
+            "EXACT" => Command::Exact(on),
+            "DELETED" => Command::Deleted(on),
+            _ => Command::MultiLocks(on),
         })
     }
 
@@ -1021,60 +1118,129 @@ impl<'a> Cursor<'a> {
         }
     }
 
+    fn open_paren(&mut self) -> Result<(), Error> {
+        if !matches!(self.peek(), Some(Token::LeftParen)) {
+            return Err(self.error("expected opening parenthesis"));
+        }
+        self.next += 1;
+        Ok(())
+    }
+
+    fn mutation(&mut self) -> Result<Command, Error> {
+        let verb = self.word().expect("SQL mutation verb");
+        self.next += 1;
+        match verb {
+            "INSERT" => self.require("INTO")?,
+            "DELETE" => self.require("FROM")?,
+            "ALTER" => self.require("TABLE")?,
+            _ => {}
+        }
+        let table = self.filename()?;
+        let mutation = match verb {
+            "INSERT" => {
+                let columns = if matches!(self.peek(), Some(Token::LeftParen)) {
+                    self.next += 1;
+                    let columns = self.names(false)?;
+                    self.close_paren()?;
+                    columns
+                } else {
+                    Vec::new()
+                };
+                self.require("VALUES")?;
+                self.open_paren()?;
+                let values = self.expressions()?;
+                self.close_paren()?;
+                Mutation::Insert(columns, values)
+            }
+            "UPDATE" => {
+                self.require("SET")?;
+                let mut fields = Vec::new();
+                loop {
+                    let name = self.variable(false)?;
+                    if !self.take_symbol(Op::Equal) {
+                        return Err(self.error("expected = after column name"));
+                    }
+                    fields.push((name, self.expression(0)?));
+                    if !self.comma() {
+                        break;
+                    }
+                }
+                Mutation::Update(
+                    fields,
+                    self.take_word("WHERE")
+                        .then(|| self.expression(0))
+                        .transpose()?,
+                )
+            }
+            "DELETE" => Mutation::Delete(
+                self.take_word("WHERE")
+                    .then(|| self.expression(0))
+                    .transpose()?,
+            ),
+            _ => {
+                self.require("ADD")?;
+                self.take_word("COLUMN");
+                Mutation::AddColumn(self.field_definition()?)
+            }
+        };
+        Ok(Command::Mutation(table, mutation))
+    }
+
     fn create_table(&mut self) -> Result<Command, Error> {
         let line = self.line();
         self.next += 1;
-        if !self.take_word("TABLE") {
-            return Err(self.error("expected CREATE TABLE"));
-        }
+        self.require("TABLE")?;
         let name = self.filename()?;
         let path = Expr {
             line,
             kind: ExprKind::Literal(Value::Character(name.into())),
         };
-        if !matches!(self.peek(), Some(Token::LeftParen)) {
-            return Err(self.error("expected a field list"));
-        }
-        self.next += 1;
+        self.open_paren()?;
         let mut fields = Vec::new();
         loop {
-            let name = self.variable(false)?;
-            let (kind, mut width) = match self.word() {
-                Some("C") => (b'C', 0),
-                Some("N") => (b'N', 0),
-                Some("L") => (b'L', 1),
-                Some("D") => (b'D', 8),
-                Some("M") => (b'M', 4),
-                _ => return Err(self.error("expected field type C, N, L, D or M")),
-            };
-            self.next += 1;
-            let mut decimals = 0;
-            if width == 0 {
-                if !matches!(self.peek(), Some(Token::LeftParen)) {
-                    return Err(self.error("expected a field width"));
-                }
-                self.next += 1;
-                width = self.integer()?;
-                if kind == b'N' && self.comma() {
-                    decimals = self.integer()?;
-                }
-                if !(1..=if kind == b'C' { 254 } else { 20 }).contains(&width) {
-                    return Err(self.error("field width is outside the CREATE TABLE profile"));
-                }
-                self.close_paren()?;
-            }
-            fields.push(FieldDefinition {
-                name,
-                kind,
-                width,
-                decimals,
-            });
+            fields.push(self.field_definition()?);
             if !self.comma() {
                 break;
             }
         }
         self.close_paren()?;
         Ok(Command::CreateTable(path, fields))
+    }
+
+    fn field_definition(&mut self) -> Result<FieldDefinition, Error> {
+        let name = self.variable(false)?;
+        let (kind, mut width) = match self.word() {
+            Some("C") => (b'C', 0),
+            Some("N") => (b'N', 0),
+            Some("L") => (b'L', 1),
+            Some("D") => (b'D', 8),
+            Some("M") => (b'M', 4),
+            Some("I") => (b'I', 4),
+            Some("Y") => (b'Y', 8),
+            _ => return Err(self.error("expected field type C, N, L, D, M, I or Y")),
+        };
+        self.next += 1;
+        let mut decimals = 0;
+        if width == 0 || matches!(self.peek(), Some(Token::LeftParen)) {
+            self.open_paren()?;
+            let requested = self.integer()?;
+            if kind == b'N' && self.comma() {
+                decimals = self.integer()?;
+            }
+            if !(1..=if kind == b'C' { 254 } else { 20 }).contains(&requested)
+                || width != 0 && width != requested
+            {
+                return Err(self.error("field width is outside the DBF profile"));
+            }
+            width = requested;
+            self.close_paren()?;
+        }
+        Ok(FieldDefinition {
+            name,
+            kind,
+            width,
+            decimals,
+        })
     }
 
     fn replace_fields(&mut self) -> Result<Command, Error> {
@@ -1300,7 +1466,7 @@ impl<'a> Cursor<'a> {
                             ));
                         }
                         ExprKind::Call(function, args)
-                    } else if self.routines.contains(&name) {
+                    } else if self.routines.contains(&name) || self.routines.contains("") {
                         if args.len() > MAX_PARAMETERS {
                             return Err(Error::new(line, "routine argument limit exceeded"));
                         }

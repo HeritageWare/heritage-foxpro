@@ -96,16 +96,16 @@
       {"label": "Snap to Grid", "status": "pending"}
     ]},
     {"label": "Project", "context": "project", "sources": ["project"], "items": [
-      {"label": "New File", "status": "partial", "note": "Creates a program, form, free table, query or text file in the project directory, adds it and selects it. The type follows the selected category.", "action": "project-new", "icon": "new"},
+      {"label": "New File", "status": "partial", "note": "Creates a program, form, free table, query, text file, menu, report or class library in the project directory, adds it and selects it. The type follows the selected category.", "action": "project-new", "icon": "new"},
       {"label": "Add File", "status": "partial", "action": "project-add", "note": "Adds a supported file by its project-relative path.", "icon": "open"},
-      {"label": "Modify File", "status": "partial", "note": "Opens the Code Editor for source members or the Form Designer for supported SCX members.", "action": "modify", "icon": "modify-form"},
+      {"label": "Modify File", "status": "partial", "note": "Opens the Code Editor for source members, the Form Designer for SCX forms, the Table Designer for free tables, the Menu Designer for MNX menus and the Class Designer for VCX class libraries.", "action": "modify", "icon": "modify-form"},
       {"label": "Browse File", "status": "partial", "note": "Reads DBF rows in physical order, with a deleted-record marker and 50-row pages.", "action": "browse", "icon": "table-dbf"},
       {"label": "Open File", "status": "pending"},
       {"label": "Close File", "status": "pending"},
       null,
       {"label": "Run File", "status": "partial", "note": "Runs a PRG, QPR or SCX in the supported workspace runtime, including bounded project startup commands.", "action": "run", "icon": "run"},
       {"label": "Run Project", "status": "partial", "note": "Dispatches the unique Main member. Opens a modeless form group and suspends the program until CLEAR EVENTS.", "action": "run-project", "extension": true},
-      {"label": "Preview File", "status": "pending"},
+      {"label": "Preview File", "status": "partial", "note": "Opens the selected FRX report in the paged Report Preview window. Label preview and printing are pending.", "action": "report-preview", "icon": "print-preview"},
       {"label": "Remove File", "status": "partial", "action": "project-remove", "note": "Removes the member and keeps the source file."},
       {"label": "Set Main", "status": "partial", "action": "project-main"},
       {"label": "Include", "status": "partial", "action": "project-include"},
@@ -137,19 +137,19 @@
       {"label": "Document View", "id": "_MTI_DOCVIEW", "status": "partial", "note": "Lists PROCEDURE, FUNCTION and DEFINE CLASS declarations of the active program, or the active form's objects and stored methods. Click an item to go to it. Sorting and #DEFINE constants are pending.", "action": "document-view", "icon": "document-view"},
       null,
       {"label": "Coverage Profiler", "id": "_MTL_COVERAGE", "status": "pending"},
-      {"label": "Breakpoints", "id": "_MTI_BREAKPOINT", "status": "pending"},
-      {"label": "Debugger", "id": "_MTL_DEBUGGER", "status": "pending"},
+      {"label": "Breakpoints", "id": "_MTI_BREAKPOINT", "status": "partial", "note": "Opens the Debugger. Click the Trace margin, double-click a line or press F9 to toggle a line breakpoint. Conditional and expression breakpoints are pending.", "action": "debugger", "icon": "breakpoint"},
+      {"label": "Debugger", "id": "_MTL_DEBUGGER", "status": "partial", "note": "Opens the non-modal Debugger inside _SCREEN: debug a project program with Resume (F5), Step Over (F6), Step Into (F8) and Cancel, line breakpoints, and Trace, Locals, Watch, Call Stack and Debug Output panes. The separate Debugger frame and Step Out are pending.", "action": "debugger", "icon": "debugger"},
       null,
-      {"label": "Trace", "id": "_MTI_TRACE", "status": "pending"},
-      {"label": "Locals", "id": "_MTI_LOCALS", "status": "pending"},
-      {"label": "Call Stack", "id": "_MTI_CALLSTACK", "status": "pending"},
-      {"label": "Output", "id": "_MTI_DBGOUT", "status": "pending"},
+      {"label": "Trace", "id": "_MTI_TRACE", "status": "partial", "note": "Opens the Debugger with its Trace pane: numbered source, breakpoints and the current-line arrow.", "action": "debugger", "icon": "trace-arrow"},
+      {"label": "Locals", "id": "_MTI_LOCALS", "status": "partial", "note": "Opens the Debugger with its Locals pane: name, value and type of the variables in scope.", "action": "debugger"},
+      {"label": "Call Stack", "id": "_MTI_CALLSTACK", "status": "partial", "note": "Opens the Debugger with its Call Stack pane.", "action": "debugger"},
+      {"label": "Output", "id": "_MTI_DBGOUT", "status": "partial", "note": "Opens the Debugger with its Debug Output pane.", "action": "debugger"},
       {"label": "Options…", "id": "_MTL_OPTNS", "status": "pending"}
     ]},
     {"label": "Program", "sources": ["system"], "items": [
       {"label": "Do…", "id": "_MPR_DO", "status": "partial", "note": "Chooses an available PRG, QPR, or SCX in the active project and runs it, printing output on _SCREEN.", "action": "do", "icon": "run"},
-      {"label": "Cancel", "id": "_MPR_CANCL", "status": "pending"},
-      {"label": "Resume", "id": "_MPR_RESUM", "status": "pending"},
+      {"label": "Cancel", "id": "_MPR_CANCL", "status": "partial", "note": "Cancels the program paused in the Debugger.", "action": "debug-cancel", "icon": "stop-debug"},
+      {"label": "Resume", "id": "_MPR_RESUM", "status": "partial", "note": "Resumes the program paused in the Debugger until the next breakpoint or the end.", "action": "debug-resume", "icon": "resume"},
       {"label": "Suspend", "id": "_MPR_SUSPEND", "status": "pending"},
       null,
       {"label": "Compile…", "id": "_MPR_COMPL", "status": "pending"}
@@ -202,19 +202,19 @@
       {"label": "Exit", "status": "pending"}
     ]},
     {"label": "Debugger / Debug", "context": "reference", "sources": ["debugger"], "items": [
-      {"label": "Do", "status": "pending"},
-      {"label": "Resume", "status": "pending"},
-      {"label": "Cancel", "status": "pending"},
+      {"label": "Do", "status": "partial", "note": "Start in the Debugger toolbar debugs the selected project program."},
+      {"label": "Resume", "status": "partial", "note": "Resume (F5) in the Debugger toolbar."},
+      {"label": "Cancel", "status": "partial", "note": "Cancel in the Debugger toolbar."},
       {"label": "Fix", "status": "pending"},
       {"label": "Step Out", "status": "pending"},
-      {"label": "Step Over", "status": "pending"},
-      {"label": "Step Into", "status": "pending"},
+      {"label": "Step Over", "status": "partial", "note": "Step Over (F6) in the Debugger toolbar."},
+      {"label": "Step Into", "status": "partial", "note": "Step Into (F8) in the Debugger toolbar."},
       {"label": "Run To Cursor", "status": "pending"},
       {"label": "Throttle", "status": "pending"},
       {"label": "Set Next Statement", "status": "pending"}
     ]},
     {"label": "Debugger / Tools", "context": "reference", "sources": ["debugger"], "items": [
-      {"label": "Breakpoints", "status": "pending"},
+      {"label": "Breakpoints", "status": "partial", "note": "Line breakpoints toggle from the Trace margin."},
       {"label": "Event Tracking", "status": "pending"},
       {"label": "Coverage Logging", "status": "pending"}
     ]}

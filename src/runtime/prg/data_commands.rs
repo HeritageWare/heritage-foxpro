@@ -5,13 +5,20 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::data_session::{
-    DataSession, TableUpdate, file_alias,
+    DataSession, TableUpdate,
+    buffering::Changes,
+    file_alias,
     storage::{DiskTable, read},
 };
 use crate::{dbf, sql};
 
-use super::syntax::{Expr, FieldDefinition, Value};
+use super::syntax::{Expr, ExprKind, FieldDefinition, Mutation, Value};
 use super::{Error, Runtime, Table, decode_windows_1252, encode_windows_1252, finite, truth};
+
+pub(super) struct TablePath {
+    pub(super) database: Option<PathBuf>,
+    pub(super) file: Option<PathBuf>,
+}
 
 pub(super) struct ScanRow {
     pub(super) area: u16,
@@ -21,6 +28,8 @@ pub(super) struct ScanRow {
 
 pub(super) enum Edit<'a> {
     Append,
+    Insert(&'a [String], &'a [Expr]),
+    AddColumn(&'a FieldDefinition),
     Replace(&'a [(String, Expr)], Option<&'a Expr>),
     Mark(bool, Option<&'a Expr>),
     Pack,
@@ -44,6 +53,33 @@ impl Runtime<'_, '_, '_> {
         result.map_err(|message| Error::new(line, message))
     }
 
+    pub(super) fn table_path(&mut self, name: &str, line: usize) -> Result<TablePath, Error> {
+        if let Some((database, file)) = self.database_table(name, line)? {
+            return Ok(TablePath {
+                database: Some(database),
+                file: Some(file),
+            });
+        }
+        let file = match self.data_path(name, "dbf", false, line) {
+            Ok(file) => file,
+            Err(error) => {
+                let pending = self
+                    .data_path(name, "dbf", true, line)
+                    .ok()
+                    .flatten()
+                    .filter(|path| self.data.lock().pending_disk(path).is_some());
+                match pending {
+                    Some(path) => Some(path),
+                    None => return Err(error),
+                }
+            }
+        };
+        Ok(TablePath {
+            database: None,
+            file,
+        })
+    }
+
     pub(super) fn create_table(
         &mut self,
         path: &Expr,
@@ -59,6 +95,8 @@ impl Runtime<'_, '_, '_> {
                 "a record expression cannot create a table",
             ));
         }
+        let number = self.data.lock().active;
+        self.flush_row(number, line)?;
         let file = self
             .data_path(&path, "dbf", true, line)?
             .ok_or_else(|| Error::new(line, "CREATE TABLE requires a scoped data directory"))?;
@@ -72,11 +110,18 @@ impl Runtime<'_, '_, '_> {
             .map_err(|err| Error::new(line, err.to_string()))?
             .into_owned();
         let mut data = self.data.lock();
-        let number = data.active;
+        if data
+            .areas
+            .get(&number)
+            .is_some_and(|area| area.buffered.is_some())
+        {
+            return Err(Error::new(line, "work area has pending buffered edits"));
+        }
         data.validate_insert(number, Some(&alias), &table)
             .map_err(|message| Error::new(line, message))?;
-        let disk =
-            DiskTable::create(file, bytes, memo).map_err(|message| Error::new(line, message))?;
+        let disk = data
+            .create_disk(file, bytes, memo)
+            .map_err(|message| Error::new(line, message))?;
         let display = if PathBuf::from(path.as_ref()).extension().is_some() {
             path.to_string()
         } else {
@@ -92,12 +137,37 @@ impl Runtime<'_, '_, '_> {
     }
 
     pub(super) fn edit_table(&mut self, edit: Edit<'_>, line: usize) -> Result<(), Error> {
+        let number = self.data.lock().active;
+        self.edit_area(number, edit, line).map(drop)
+    }
+
+    fn edit_area(&mut self, number: u16, edit: Edit<'_>, line: usize) -> Result<usize, Error> {
+        if self.scan.is_some() {
+            return Err(Error::new(
+                line,
+                "a record expression cannot write to a table",
+            ));
+        }
         let fail = |message: String| Error::new(line, message);
-        let (number, snapshot, image, hide_deleted) = {
-            let mut data = self.data.lock();
-            let number = data.active;
+        if matches!(edit, Edit::Append | Edit::Insert(..)) {
+            self.flush_row(number, line)?;
+        }
+        let (snapshot, image, hide_deleted) = {
+            let data = self.data.lock();
             let hide_deleted = data.deleted;
-            let area = Self::work_area(&mut data, line, "table editing")?;
+            let area = data.areas.get(&number).ok_or_else(|| {
+                Error::vfp(
+                    line,
+                    super::NO_OPEN_TABLE,
+                    "table editing requires an open work area",
+                )
+            })?;
+            if area.buffering > 1 && matches!(edit, Edit::Pack | Edit::AddColumn(_)) {
+                return Err(Error::new(
+                    line,
+                    "structure changes require an unbuffered table",
+                ));
+            }
             let snapshot = area
                 .disk
                 .clone()
@@ -108,14 +178,8 @@ impl Runtime<'_, '_, '_> {
                         "editing requires a writable DBF in a scoped data directory",
                     )
                 })?;
-            (number, snapshot, Arc::new(area.clone()), hide_deleted)
+            (snapshot, Arc::new(area.clone()), hide_deleted)
         };
-        if self.scan.is_some() {
-            return Err(Error::new(
-                line,
-                "a record expression cannot write to a table",
-            ));
-        }
         if image.table.table_flags & 1 != 0 && image.indexes.iter().all(|index| !index.compound) {
             return Err(Error::new(
                 line,
@@ -127,8 +191,65 @@ impl Runtime<'_, '_, '_> {
         let mut editor = dbf::Editor::new(snapshot.bytes.to_vec()).map_err(fail)?;
         let mut memo = None;
         let mut next = position;
+        let mut affected = 0;
+        let mut changes = Changes::new();
+        let field_number = |name: &str| {
+            image
+                .table
+                .fields
+                .iter()
+                .position(|field| field.name.eq_ignore_ascii_case(name))
+                .map(|index| index + 1)
+                .expect("edited field is present")
+        };
         match edit {
-            Edit::Append => next = editor.append_blank().map_err(fail)?,
+            Edit::Append => {
+                next = editor.append_blank().map_err(fail)?;
+                if image.buffering > 1 {
+                    changes.entry(next).or_default();
+                }
+                affected = 1;
+            }
+            Edit::Insert(names, values) => {
+                if names.len() != values.len()
+                    || names.iter().collect::<HashSet<_>>().len() != names.len()
+                {
+                    return Err(Error::new(
+                        line,
+                        "INSERT requires one value per distinct column",
+                    ));
+                }
+                next = editor.append_blank().map_err(fail)?;
+                for (name, expression) in names.iter().zip(values) {
+                    let value = self.eval(expression)?;
+                    write_value(&mut editor, next, name, value, &snapshot, &mut memo)
+                        .map_err(fail)?;
+                }
+                if image.buffering > 1 {
+                    changes.insert(next, names.iter().map(|name| field_number(name)).collect());
+                }
+                affected = 1;
+            }
+            Edit::AddColumn(field) => {
+                let mut columns = image
+                    .table
+                    .fields
+                    .iter()
+                    .map(dbf::ColumnSpec::from)
+                    .collect::<Vec<_>>();
+                columns.push(dbf::ColumnSpec {
+                    name: field.name.clone(),
+                    kind: field.kind,
+                    width: field.width,
+                    decimals: field.decimals,
+                    nullable: false,
+                });
+                let (bytes, new_memo) = dbf::migrate(&snapshot.bytes, &columns).map_err(fail)?;
+                editor = dbf::Editor::new(bytes).map_err(fail)?;
+                if snapshot.memo.is_none() {
+                    memo = new_memo;
+                }
+            }
             Edit::Pack => editor.pack(),
             Edit::Mark(_, _) | Edit::Replace(_, _) => {
                 let (condition, recall) = match edit {
@@ -158,6 +279,7 @@ impl Runtime<'_, '_, '_> {
                         {
                             return Ok(());
                         }
+                        affected += 1;
                         match edit {
                             Edit::Replace(fields, _) => {
                                 for (name, expr) in fields {
@@ -171,9 +293,17 @@ impl Runtime<'_, '_, '_> {
                                         &mut memo,
                                     )
                                     .map_err(fail)?;
+                                    if image.buffering > 1 {
+                                        changes.entry(row).or_default().insert(field_number(name));
+                                    }
                                 }
                             }
-                            Edit::Mark(deleted, _) => editor.mark(row, deleted).map_err(fail)?,
+                            Edit::Mark(deleted, _) => {
+                                editor.mark(row, deleted).map_err(fail)?;
+                                if image.buffering > 1 {
+                                    changes.entry(row).or_default().insert(0);
+                                }
+                            }
                             _ => unreachable!(),
                         }
                         Ok::<_, Error>(())
@@ -182,6 +312,9 @@ impl Runtime<'_, '_, '_> {
                     result?;
                 }
             }
+        }
+        if affected == 0 && matches!(edit, Edit::Mark(..) | Edit::Replace(..)) {
+            return Ok(0);
         }
         let bytes = editor.finish();
         let memo = memo.map(Arc::from).or_else(|| snapshot.memo.clone());
@@ -210,6 +343,7 @@ impl Runtime<'_, '_, '_> {
         {
             return Err(Error::new(line, "indexes changed during editing"));
         }
+        drop(image);
         data.update_disk(
             number,
             &snapshot,
@@ -219,9 +353,90 @@ impl Runtime<'_, '_, '_> {
                 position: next,
                 packed: matches!(edit, Edit::Pack),
                 indexes,
+                changes,
             },
         )
-        .map_err(fail)
+        .map_err(fail)?;
+        Ok(affected)
+    }
+
+    pub(super) fn mutate_sql(
+        &mut self,
+        target: &str,
+        mutation: &Mutation,
+        line: usize,
+    ) -> Result<(), Error> {
+        if self.scan.is_some() {
+            return Err(Error::new(
+                line,
+                "a record expression cannot write to a table",
+            ));
+        }
+        let alias = file_alias(target.rsplit('!').next().unwrap_or(target));
+        let bare = !target.contains(['.', '/', '\\', '!']);
+        let mut open = bare
+            .then(|| self.data.lock().alias_number(&alias))
+            .flatten();
+        if open.is_none()
+            && let Some(file) = self.table_path(target, line)?.file
+        {
+            open = self.data.lock().table_number(&file);
+        }
+        let number = if let Some(number) = open {
+            number
+        } else {
+            let path = Expr {
+                line,
+                kind: ExprKind::Literal(Value::Character(target.into())),
+            };
+            self.use_table(
+                Some(&path),
+                Some(&super::syntax::AreaSelector::Number(0)),
+                None,
+                false,
+                line,
+            )?;
+            self.data
+                .lock()
+                .alias_number(&alias)
+                .ok_or_else(|| Error::new(line, "SQL table did not open"))?
+        };
+        let all = Expr {
+            line,
+            kind: ExprKind::Literal(Value::Logical(true)),
+        };
+        let result = match mutation {
+            Mutation::Insert(names, args) if names.is_empty() => {
+                let names = self.data.lock().areas[&number]
+                    .table
+                    .fields
+                    .iter()
+                    .map(|field| field.name.to_ascii_uppercase())
+                    .collect::<Vec<_>>();
+                self.edit_area(number, Edit::Insert(&names, args), line)
+            }
+            Mutation::Insert(names, args) => {
+                self.edit_area(number, Edit::Insert(names, args), line)
+            }
+            Mutation::Update(fields, condition) => self.edit_area(
+                number,
+                Edit::Replace(fields, Some(condition.as_ref().unwrap_or(&all))),
+                line,
+            ),
+            Mutation::Delete(condition) => self.edit_area(
+                number,
+                Edit::Mark(true, Some(condition.as_ref().unwrap_or(&all))),
+                line,
+            ),
+            Mutation::AddColumn(field) => self.edit_area(number, Edit::AddColumn(field), line),
+        };
+        if open.is_none() {
+            let mut data = self.data.lock();
+            data.areas.remove(&number);
+        }
+        let count = result?;
+        self.store("_TALLY", Value::Number(count as f64));
+        Ok(())
     }
 
     pub(super) fn select_cursor(&mut self, source: &str, line: usize) -> Result<(), Error> {
@@ -231,21 +446,40 @@ impl Runtime<'_, '_, '_> {
             .cursor_alias()
             .ok_or_else(|| Error::new(line, "expected INTO CURSOR"))?;
         let mut catalog = sql::Catalog::default();
-        for name in query.tables() {
-            if let Some(table) = self.data.table(name) {
+        for (database, name) in query.table_sources() {
+            if database.is_none()
+                && let Some(table) = self.data.table(name)
+            {
                 catalog.insert_table(None, name, table).map_err(sql_error)?;
-            } else {
-                let bytes = if let Some(path) = self.data_path(name, "dbf", false, line)? {
-                    read(&path)
-                } else {
-                    self.host
-                        .as_deref_mut()
-                        .ok_or_else(|| Error::new(line, format!("unknown table {name}")))?
-                        .read_table_from(name, &self.program.name)
-                }
-                .map_err(|message| Error::new(line, message))?;
-                catalog.insert_dbf(None, name, &bytes).map_err(sql_error)?;
+                continue;
             }
+            let qualified =
+                database.map_or_else(|| name.to_owned(), |database| format!("{database}!{name}"));
+            let path = self.table_path(&qualified, line)?.file;
+            let open = path.as_ref().and_then(|path| {
+                let data = self.data.lock();
+                data.table_number(path)
+                    .map(|number| Arc::clone(&data.areas[&number].table))
+            });
+            if let Some(table) = open {
+                catalog
+                    .insert_table(database, name, table)
+                    .map_err(sql_error)?;
+                continue;
+            }
+            let bytes = if let Some(path) = path {
+                let pending = self.data.lock().pending_disk(&path);
+                pending.map_or_else(|| read(&path), |disk| Ok(disk.bytes.to_vec()))
+            } else {
+                self.host
+                    .as_deref_mut()
+                    .ok_or_else(|| Error::new(line, format!("unknown table {name}")))?
+                    .read_table_from(name, &self.program.name)
+            }
+            .map_err(|message| Error::new(line, message))?;
+            catalog
+                .insert_dbf(database, name, &bytes)
+                .map_err(sql_error)?;
         }
         let relation = query
             .execute_in_session(&catalog, &self.data)
@@ -286,6 +520,21 @@ fn write_value(
         (b'N' | b'F', Value::Number(number)) => {
             let value = format!("{number:.precision$}", precision = field.decimals as usize);
             editor.set(row, name, value.as_bytes(), true)
+        }
+        (b'I', Value::Number(value))
+            if (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&value.round()) =>
+        {
+            editor.set(row, name, &(value.round() as i32).to_le_bytes(), false)
+        }
+        (b'Y', Value::Number(value))
+            if (i64::MIN as f64..i64::MAX as f64).contains(&(value * 10_000.0).round()) =>
+        {
+            editor.set(
+                row,
+                name,
+                &((value * 10_000.0).round() as i64).to_le_bytes(),
+                false,
+            )
         }
         (b'L', Value::Logical(value)) => {
             editor.set(row, name, if value { b"T" } else { b"F" }, false)
@@ -477,5 +726,9 @@ pub(super) fn date_literal(text: &str) -> Option<[u8; 8]> {
 }
 
 pub(super) fn routine_names(runtime: &Runtime<'_, '_, '_>) -> HashSet<String> {
-    runtime.program.routines.keys().cloned().collect()
+    let mut names: HashSet<_> = runtime.program.routines.keys().cloned().collect();
+    if runtime.data.database().is_some() {
+        names.insert(String::new());
+    }
+    names
 }
