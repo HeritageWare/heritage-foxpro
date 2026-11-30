@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::data_session::buffering::Buffer;
 use crate::data_session::storage::{self, DiskTable};
-use crate::data_session::{OpenDatabase, file_alias};
+use crate::data_session::{OpenDatabase, create_database, file_alias};
 use crate::dbf::Table;
 use crate::formats::vfp::dbc;
 
@@ -306,9 +306,7 @@ impl Runtime<'_, '_, '_> {
         self.require_not_scanning(line)?;
         let mut data = self.data.lock();
         let catalog = data
-            .active_database
-            .as_ref()
-            .and_then(|name| data.databases.get(name))
+            .current_database()
             .map(|database| database.path.clone());
         let affected = |area: &super::WorkArea| all || area.database == catalog;
         if data
@@ -350,33 +348,38 @@ impl Runtime<'_, '_, '_> {
         .map_err(|message| Error::new(line, message))
     }
 
-    pub(super) fn open_database(&mut self, name: &str, line: usize) -> Result<(), Error> {
+    pub(super) fn use_database(
+        &mut self,
+        name: &str,
+        create: bool,
+        line: usize,
+    ) -> Result<(), Error> {
         self.require_not_scanning(line)?;
         let error = |message| Error::new(line, message);
-        let path = self.database_container_path(name, line)?;
+        let path = self.database_container_path(name, create, line)?;
         let key = file_alias(name);
-        {
-            let mut data = self.data.lock();
-            if let Some(database) = data.databases.get(&key) {
-                if path != database.path {
-                    return Err(error("database name is already in use".into()));
-                }
-                data.active_database = Some(key);
-                return Ok(());
-            }
-            if data.databases.len() == 8 {
-                return Err(error("open database limit exceeded".into()));
-            }
-        }
-        let bytes = storage::read(&path).map_err(error)?;
-        let memo = path.with_extension("dct");
-        let memo = storage::sibling(&memo)
-            .map_err(error)?
-            .map(|file| storage::read(&file))
-            .transpose()
-            .map_err(error)?;
-        let metadata = dbc::parse(&bytes, memo.as_deref().unwrap_or_default()).map_err(error)?;
         let mut data = self.data.lock();
+        if let Some(database) = data.databases.get(&key) {
+            if create || path != database.path {
+                return Err(error("database name is already in use".into()));
+            }
+            data.active_database = Some(key);
+            return Ok(());
+        }
+        if data.databases.len() >= 8 {
+            return Err(error("open database limit exceeded".into()));
+        }
+        let metadata = if create {
+            create_database(&path).map_err(error)?
+        } else {
+            let bytes = storage::read(&path).map_err(error)?;
+            let memo = storage::sibling(&path.with_extension("dct"))
+                .map_err(error)?
+                .map(|file| storage::read(&file))
+                .transpose()
+                .map_err(error)?;
+            dbc::parse(&bytes, memo.as_deref().unwrap_or_default()).map_err(error)?
+        };
         data.databases.insert(
             key.clone(),
             Arc::new(OpenDatabase {
@@ -389,38 +392,89 @@ impl Runtime<'_, '_, '_> {
         Ok(())
     }
 
-    fn database_container_path(&mut self, name: &str, line: usize) -> Result<PathBuf, Error> {
+    fn database_container_path(
+        &mut self,
+        name: &str,
+        create: bool,
+        line: usize,
+    ) -> Result<PathBuf, Error> {
         let error = |message| Error::new(line, message);
         let normalized = name.replace('\\', "/");
         let operand = Path::new(&normalized);
+        let workspace_error =
+            || error("database path must be inside the selected workspace".into());
         let name = if operand.is_absolute() {
             self.workspace_root()
                 .and_then(|root| operand.strip_prefix(root).ok())
                 .and_then(Path::to_str)
-                .ok_or_else(|| error("database path must be inside the selected workspace"))?
-        } else if normalized.contains(':') {
-            return Err(error("database path must be inside the selected workspace"));
+                .ok_or_else(workspace_error)?
         } else {
             &normalized
         };
+        let parent_operand = name.split('/').any(|part| part == "..");
+        if name.contains([':', '\0'])
+            || create && parent_operand
+            || matches!(name.rsplit('/').next(), Some("" | ".") | None)
+        {
+            return Err(workspace_error());
+        }
+        let root = self
+            .workspace_root()
+            .map(Path::canonicalize)
+            .transpose()
+            .map_err(|err| error(err.to_string()))?;
+        let scoped = |path: PathBuf| {
+            let directory = path
+                .parent()
+                .ok_or_else(workspace_error)?
+                .canonicalize()
+                .map_err(|err| error(err.to_string()))?;
+            if root
+                .as_ref()
+                .is_some_and(|root| !directory.starts_with(root))
+            {
+                return Err(workspace_error());
+            }
+            let file = directory.join(path.file_name().ok_or_else(workspace_error)?);
+            if create {
+                Ok(file)
+            } else {
+                storage::sibling(&file)
+                    .map_err(error)?
+                    .ok_or_else(|| error("database file was not found".into()))
+            }
+        };
+        if create {
+            return self
+                .data_path(name, "dbc", true, line)?
+                .ok_or_else(|| error("CREATE DATABASE requires a scoped data directory".into()))
+                .and_then(scoped);
+        }
         let original_error = match self.data_path(name, "dbc", false, line) {
-            Ok(Some(path)) => return Ok(path),
-            Ok(None) => return Err(error("OPEN DATABASE requires a scoped data directory")),
+            Ok(Some(path)) => return scoped(path),
+            Ok(None) => {
+                return Err(error(
+                    "OPEN DATABASE requires a scoped data directory".into(),
+                ));
+            }
             Err(error) => error,
         };
-        let Some(file) = name
-            .rsplit('/')
-            .next()
-            .filter(|file| !matches!(*file, "" | "." | ".."))
-        else {
+        if parent_operand {
             return Err(original_error);
-        };
+        }
+        if let Ok(Some(path)) = self.data_path(name, "dbc", true, line)
+            && let Ok(path) = scoped(path)
+        {
+            return Ok(path);
+        }
+        let file = name.rsplit('/').next().expect("database filename checked");
         // Resolve each fallback through the host so it enforces the workspace boundary.
         let mut directory = String::new();
         for _ in 0..32 {
             let candidate = format!("{directory}Data/{file}");
             if candidate != name
                 && let Ok(Some(path)) = self.data_path(&candidate, "dbc", false, line)
+                && let Ok(path) = scoped(path)
             {
                 return Ok(path);
             }
@@ -447,9 +501,8 @@ impl Runtime<'_, '_, '_> {
         self.require_not_scanning(line)?;
         let mut data = self.data.lock();
         let current = data.active_database.clone();
-        let path = current
-            .as_ref()
-            .and_then(|name| data.databases.get(name))
+        let path = data
+            .current_database()
             .map(|database| database.path.clone());
         let affected = |area: &super::WorkArea| area.database == path;
         if data
@@ -560,15 +613,10 @@ impl Runtime<'_, '_, '_> {
             .collect::<Result<Vec<_>, _>>()?;
         let alias_index = match function {
             Dbc => {
-                let data = self.data.lock();
-                let path = data
-                    .active_database
-                    .as_ref()
-                    .and_then(|key| data.databases.get(key))
-                    .map_or_else(
-                        || Arc::from(""),
-                        |db| Arc::from(db.path.to_string_lossy().as_ref()),
-                    );
+                let path = self.data.active_database().map_or_else(
+                    || Arc::from(""),
+                    |path| Arc::from(path.to_string_lossy().as_ref()),
+                );
                 return Ok(Value::Character(path));
             }
             TxnLevel => return Ok(Value::Number(self.data.lock().transaction_level() as f64)),

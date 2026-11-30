@@ -20,37 +20,8 @@ use crate::application::{
 };
 use crate::form_engine::runtime::{Action, Move, Session};
 
-const MAX_ACTION_BYTES: usize = 256;
+const MAX_ACTION_BYTES: usize = 4096;
 const BROWSER_JS: &str = include_str!("../../ui/web/form_browser.js");
-
-// Extend the shared event transport inside its closure so all widgets use
-// the same request queue, error display and DOM replacement.
-const INPUT_EVENTS_JS: &str = r#"
-  document.addEventListener("change", async (event) => {
-    const input = event.target.closest("input[data-form-input]");
-    const current = input?.closest("main");
-    if (!current || current.inert || input.disabled || !input.validity.valid) return;
-    const value = input.type === "radio" ? ".T." : input.value;
-    if (!value) return;
-    await dispatch(input, `input:${input.dataset.vfpName}:${value}`);
-    if (!input.isConnected) return;
-    if (input.type === "radio") {
-      for (const radio of current.querySelectorAll("input[type=radio]")) {
-        if (radio.name === input.name) radio.checked = radio.defaultChecked;
-      }
-    } else {
-      input.value = input.defaultValue;
-    }
-  });
-})();
-"#;
-
-fn browser_script() -> String {
-    let (transport, _) = BROWSER_JS
-        .rsplit_once("})();")
-        .expect("form event transport closure");
-    [transport, INPUT_EVENTS_JS].concat()
-}
 
 pub(crate) fn serve_form(
     source: FormSource,
@@ -242,7 +213,7 @@ impl FormGroup {
             return Ok(Reply::error(403, "Expected the local form host."));
         }
         if request.method() == &Method::Get && request.url() == "/events.js" {
-            return Ok(Reply::new(200, "text/javascript", &browser_script()));
+            return Ok(Reply::new(200, "text/javascript", BROWSER_JS));
         }
         let Some((id, path)) = form_route(request.url()) else {
             return Ok(Reply::error(404, "Unknown form route."));
@@ -384,8 +355,12 @@ fn parse_action(text: &str) -> Option<Action> {
         return Move::parse(direction).map(Action::Move);
     }
     if let Some(control) = text.strip_prefix("click:") {
-        return crate::application::forms::control_path(control)
-            .then(|| Action::Click(control.to_owned()));
+        return forms::control_path(control).then(|| Action::Click(control.to_owned()));
+    }
+    if let Some(input) = text.strip_prefix("text:") {
+        let (name, value) = input.split_once(':')?;
+        return forms::control_path(name)
+            .then(|| Action::Input(name.to_owned(), FormValue::Character(value.into())));
     }
     if let Some(input) = text.strip_prefix("input:") {
         let (name, value) = input.split_once(':')?;
@@ -440,12 +415,102 @@ impl Reply {
             ("Content-Type", content_type.as_str()),
             ("Cache-Control", "no-store"),
             ("X-Content-Type-Options", "nosniff"),
-            ("X-Frame-Options", "DENY"),
+            (
+                "Content-Security-Policy",
+                "frame-ancestors 'self' http://127.0.0.1:*",
+            ),
             ("Referrer-Policy", "no-referrer"),
         ] {
             response
                 .add_header(Header::from_bytes(name, value).expect("valid fixed response header"));
         }
         response
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use heritage_foxpro::forms::Object;
+    use heritage_foxpro::prg::{FormHost, FormObject};
+
+    fn object(class: &str, name: &str, parent: &str) -> Object {
+        Object {
+            class: class.into(),
+            base_class: class.into(),
+            name: name.into(),
+            parent: parent.into(),
+            class_location: String::new(),
+            include_file: String::new(),
+            properties: Default::default(),
+            methods: String::new(),
+            inherited_methods: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn parsed_text_and_click_update_a_live_session_and_close_it() {
+        let mut session = Session::open(
+            forms::LoadedForm {
+                form: object("form", "Demo", ""),
+                formset: None,
+                source_path: None,
+                controls: vec![
+                    object("textbox", "Text1", "Demo"),
+                    object("commandbutton", "Command1", "Demo"),
+                ],
+                bindings: Vec::new(),
+                initial_alias: None,
+                initializers: Vec::new(),
+                classes: Default::default(),
+            },
+            Rc::new(RefCell::new(FormExecution::default())),
+        )
+        .unwrap();
+        let textbox = session.child(FormObject::ROOT, "Text1").unwrap();
+        for (action, expected) in [
+            ("text:Text1:Hello World", "Hello World"),
+            ("text:Text1:café: first\nsecond", "café: first\nsecond"),
+            ("text:Text1:", ""),
+        ] {
+            session.apply(&parse_action(action).unwrap()).unwrap();
+            assert!(matches!(
+                session.property(textbox, "Value").unwrap(),
+                FormValue::Character(value) if &*value == expected
+            ));
+        }
+        let click = parse_action("click:Command1").unwrap();
+        assert_eq!(session.apply(&click).unwrap(), "click:Command1");
+        assert!(
+            String::from_utf8(page(&session, 4).unwrap().body)
+                .unwrap()
+                .contains(" data-form-close")
+        );
+        session.apply(&parse_action("close").unwrap()).unwrap();
+        assert!(session.closed());
+        assert!(
+            String::from_utf8(page(&session, 5).unwrap().body)
+                .unwrap()
+                .contains(" data-form-closed")
+        );
+    }
+
+    #[test]
+    fn response_allows_only_same_origin_and_loopback_frame_ancestors() {
+        let response = Reply::new(200, "text/html", "").into_http();
+        assert_eq!(
+            response
+                .headers()
+                .iter()
+                .find(|header| header.field.equiv("Content-Security-Policy"))
+                .map(|header| header.value.as_str()),
+            Some("frame-ancestors 'self' http://127.0.0.1:*")
+        );
+        assert!(
+            !response
+                .headers()
+                .iter()
+                .any(|header| header.field.equiv("X-Frame-Options"))
+        );
     }
 }

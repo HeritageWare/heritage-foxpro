@@ -21,6 +21,17 @@ const HEAD: &str = r#"<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 "#;
+const LIVE_STYLE: &str = r#"
+<style>
+.titlebar.form-title { display: flex; align-items: center; gap: 6px; padding: 2px 3px 2px 6px; }
+.form-title-caption { flex: 1; min-width: 0; margin: 0; font: inherit; overflow: hidden; text-overflow: ellipsis; }
+.form-win-buttons { display: flex; gap: 2px; }
+.form-win-buttons > * { box-sizing: border-box; display: grid; place-items: center; width: 18px; height: 16px; padding: 0; border: 1px solid; border-color: #fff #454545 #454545 #fff; border-radius: 0; background: #d4d0c8; color: #161616; font: bold 12px/1 Arial, sans-serif; }
+.form-win-close:active { border-color: #454545 #fff #fff #454545; }
+.textbox:enabled, .editbox:enabled { background-color: #fff; color: #161616; }
+.commandbutton:enabled { color: #161616; }
+</style>
+"#;
 const STYLE: &str = r#"
 <style>
 :root { color-scheme: light; font: 8pt "MS Sans Serif", Tahoma, Arial, sans-serif; }
@@ -137,6 +148,7 @@ fn render(
     writeln!(output, "\">")?;
     if live.is_some() {
         writeln!(output, "<script src=\"/events.js\" defer></script>")?;
+        output.write_all(LIVE_STYLE.as_bytes())?;
     }
     output.write_all(STYLE.as_bytes())?;
     write_escaped(title, output)?;
@@ -154,11 +166,32 @@ fn render(
             write!(output, " role=\"dialog\" aria-modal=\"true\"")?;
         }
     }
-    write!(output, "><h1 class=\"titlebar\" id=\"form-title\">")?;
+    if live.is_some() {
+        write!(
+            output,
+            "><div class=\"titlebar form-title\"><h1 class=\"form-title-caption\" id=\"form-title\">"
+        )?;
+    } else {
+        write!(output, "><h1 class=\"titlebar\" id=\"form-title\">")?;
+    }
     write_escaped(title, output)?;
+    write!(output, "</h1>")?;
+    if live.is_some() {
+        write!(
+            output,
+            "<div class=\"form-win-buttons\"><span aria-hidden=\"true\">—</span><span aria-hidden=\"true\">□</span>"
+        )?;
+        if !is_false(form, "closable") {
+            write!(
+                output,
+                "<button type=\"button\" class=\"form-win-close\" data-form-close aria-label=\"Close\">×</button>"
+            )?;
+        }
+        write!(output, "</div></div>")?;
+    }
     write!(
         output,
-        "</h1><div class=\"client\" style=\"width:{width}px;height:{height}px;"
+        "<div class=\"client\" style=\"width:{width}px;height:{height}px;"
     )?;
     appearance(form, "form", output)?;
     writeln!(output, "\">")?;
@@ -815,14 +848,14 @@ impl<'a> Control<'a> {
         let select = matches!(class, "combobox" | "listbox")
             && list.is_some_and(|list| !list.items.is_empty())
             && !is_true(object, "readonly");
-        let click =
-            live.is_some_and(|session| session.click_targets.contains(&object.name.as_str()));
-        let input = matches!(class, "optionbutton" | "spinner");
-        let dispatchable = select || click || input;
-        let disabled = !form_enabled
-            || self.ancestor_disabled
-            || is_false(object, "enabled")
-            || (live.is_some() && self.focusable() && !dispatchable);
+        let disabled = !form_enabled || self.ancestor_disabled || is_false(object, "enabled");
+        let click = live.is_some_and(|session| {
+            if class == "commandbutton" {
+                !disabled
+            } else {
+                session.click_targets.contains(&object.name.as_str())
+            }
+        });
         let tag = match class {
             "label" if label_target.is_some() => "label",
             "label" => "span",
@@ -843,8 +876,8 @@ impl<'a> Control<'a> {
         if click {
             write!(output, " data-form-click")?;
         }
-        if live.is_some() && class == "spinner" {
-            write!(output, " data-form-input data-form-click")?;
+        if live.is_some() && matches!(class, "textbox" | "editbox" | "spinner") {
+            write!(output, " data-form-input")?;
         }
         if live.is_some() && class == "checkbox" {
             attribute("data-vfp-value", value, output)?;
@@ -884,17 +917,28 @@ impl<'a> Control<'a> {
                 }
                 writeln!(output, ">")
             }
-            "optionbutton" => {
-                write!(output, "><input type=\"radio\"")?;
+            "checkbox" | "optionbutton" => {
+                let kind = if class == "checkbox" {
+                    "checkbox"
+                } else {
+                    "radio"
+                };
+                write!(output, "><input type=\"{kind}\"")?;
                 self.input_attributes(disabled, associated_label, output)?;
                 if live.is_some() {
-                    write!(output, " data-form-input data-form-click")?;
+                    write!(output, " data-form-input")?;
                     attribute("data-vfp-name", &object.name, output)?;
                 }
-                let (group, checked) = self.radio.unwrap_or((self.index, is_true(object, "value")));
-                write!(output, " name=\"options-{group}\"")?;
+                let mut checked = is_true(object, "value");
+                if class == "optionbutton" {
+                    let (group, active) = self.radio.unwrap_or((self.index, checked));
+                    checked = active;
+                    write!(output, " name=\"options-{group}\"")?;
+                }
                 if checked {
                     write!(output, " checked")?;
+                } else if class == "checkbox" && matches!(value, ".NULL." | "2") {
+                    write!(output, " aria-checked=\"mixed\"")?;
                 }
                 write!(output, "><span>")?;
                 caption.write(output)?;
@@ -969,18 +1013,6 @@ impl<'a> Control<'a> {
                     write!(output, "</option>")?;
                 }
                 writeln!(output, "</select>")
-            }
-            "checkbox" => {
-                write!(output, "><input type=\"checkbox\"")?;
-                self.input_attributes(disabled, associated_label, output)?;
-                if is_true(object, "value") {
-                    write!(output, " checked")?;
-                } else if matches!(value, ".NULL." | "2") {
-                    write!(output, " aria-checked=\"mixed\"")?;
-                }
-                write!(output, "><span>")?;
-                caption.write(output)?;
-                writeln!(output, "</span></label>")
             }
             "label" | "commandbutton" => {
                 if class == "commandbutton" {
@@ -1293,6 +1325,64 @@ mod tests {
         assert_eq!(render_live(&form, &[&label, &tree], &Trees::new()), no_tree);
         let empty_tree = Trees::from([("Tree".into(), Vec::new())]);
         assert_eq!(render_live(&form, &[&label, &tree], &empty_tree), no_tree);
+    }
+
+    #[test]
+    fn live_controls_stay_enabled_and_use_their_native_input_elements() {
+        let form = object("form", "Demo", &[]);
+        let textbox = object("textbox", "Text1", &[]);
+        let editbox = object("editbox", "Edit1", &[("readonly", ".T.")]);
+        let checkbox = object("checkbox", "Check1", &[]);
+        let option = object("optionbutton", "Option1", &[]);
+        let spinner = object("spinner", "Spin1", &[("readonly", "1")]);
+        let combo = object("combobox", "Combo1", &[]);
+        let list = object("listbox", "List1", &[]);
+        let button = object("commandbutton", "Command1", &[]);
+        let disabled = object("commandbutton", "Disabled", &[("enabled", ".F.")]);
+        let controls = [
+            &textbox, &editbox, &checkbox, &option, &spinner, &combo, &list, &button, &disabled,
+        ];
+        let live = render_live(&form, &controls, &Trees::new());
+        for (id, tag, name) in [
+            (0, "input", "Text1"),
+            (1, "textarea", "Edit1"),
+            (2, "input", "Check1"),
+            (3, "input", "Option1"),
+            (4, "input", "Spin1"),
+            (5, "select", "Combo1"),
+            (6, "select", "List1"),
+            (7, "button", "Command1"),
+            (8, "button", "Disabled"),
+        ] {
+            let id_attr = format!(" id=\"control-{id}\"");
+            let element = live
+                .split('>')
+                .find(|part| part.contains(&id_attr))
+                .unwrap();
+            assert!(element.contains(&format!("<{tag} ")));
+            assert!(element.contains(&format!(" data-vfp-name=\"{name}\"")));
+            assert_eq!(element.contains(" disabled"), id == 8);
+            assert_eq!(element.contains(" data-form-click"), id == 7);
+            assert_eq!(element.contains(" data-form-input"), id < 5);
+            assert_eq!(element.contains(" readonly"), matches!(id, 1 | 4));
+        }
+        let static_html = render(&form, &controls);
+        assert!(!static_html.contains(" data-form-input"));
+        assert!(!static_html.contains(" data-form-close"));
+    }
+
+    #[test]
+    fn live_title_bar_exposes_close_for_closable_forms() {
+        let form = object("form", "Demo", &[]);
+        let live = render_live(&form, &[], &Trees::new());
+        let title = live.split_once("class=\"titlebar form-title\"").unwrap().1;
+        let title = title.split_once("class=\"client\"").unwrap().0;
+        assert!(title.contains("—</span><span aria-hidden=\"true\">□</span>"));
+        assert!(title.contains(
+            "<button type=\"button\" class=\"form-win-close\" data-form-close aria-label=\"Close\">×</button>"
+        ));
+        let form = object("form", "Demo", &[("closable", ".F.")]);
+        assert!(!render_live(&form, &[], &Trees::new()).contains(" data-form-close"));
     }
 
     #[test]

@@ -12,6 +12,7 @@ use crate::data_session::{
 };
 use crate::{dbf, sql};
 
+use super::browse::{BrowseEdit, browse_writable, write_browse_cell};
 use super::standard_functions::{AreaOptions, Args, array_value, character, from_array_value};
 use super::stdlib::filesys;
 use super::stdlib::xml_cursor::{
@@ -43,6 +44,7 @@ pub(super) enum Edit<'a> {
     Gather(Vec<(String, Value)>),
     AppendRows(Vec<Vec<(usize, Value)>>),
     Zap(&'a super::stdlib::commands::ZapSpec),
+    Browse(&'a str, BrowseEdit<'a>),
 }
 
 #[derive(Clone, Copy)]
@@ -696,10 +698,12 @@ impl Runtime<'_, '_, '_> {
         };
         data.insert(number, Some(alias), table, Some(display))
             .map_err(|message| Error::new(line, message))?;
-        data.areas
-            .get_mut(&number)
-            .expect("table was inserted")
-            .disk = Some(disk);
+        let database = data
+            .current_database()
+            .map(|database| database.path.clone());
+        let area = data.areas.get_mut(&number).expect("table was inserted");
+        area.disk = Some(disk);
+        area.database = database;
         Ok(())
     }
 
@@ -721,6 +725,10 @@ impl Runtime<'_, '_, '_> {
             ));
         }
         let fail = |message: String| Error::new(line, message);
+        let browse = match &edit {
+            Edit::Browse(alias, action) => Some((*alias, *action)),
+            _ => None,
+        };
         if matches!(
             edit,
             Edit::Append | Edit::Insert(..) | Edit::AppendRows(_) | Edit::Zap(_)
@@ -737,6 +745,17 @@ impl Runtime<'_, '_, '_> {
                     "table editing requires an open work area",
                 )
             })?;
+            if let Some((alias, _)) = browse {
+                if data.alias_number(alias) != Some(number) {
+                    return Err(Error::new(line, format!("unknown table alias {alias}")));
+                }
+                if !browse_writable(area, data.transaction_level()) {
+                    return Err(Error::new(
+                        line,
+                        "work area does not allow immediate editing",
+                    ));
+                }
+            }
             if area.buffering > 1 && matches!(edit, Edit::Pack | Edit::AddColumn(_) | Edit::Zap(_))
             {
                 return Err(Error::new(
@@ -781,6 +800,23 @@ impl Runtime<'_, '_, '_> {
         let packed = matches!(edit, Edit::Pack | Edit::Zap(_));
         let conditional = matches!(edit, Edit::Mark(..) | Edit::Replace(..));
         match edit {
+            Edit::Browse(_, action) => match action {
+                BrowseEdit::Cell(recno, name, raw) => {
+                    let row = browse_record(recno, count, line)?;
+                    write_browse_cell(&mut editor, row, name, raw, &snapshot, &mut memo)
+                        .map_err(fail)?;
+                }
+                BrowseEdit::Append => {
+                    next = editor.append_blank().map_err(fail)?;
+                    affected = next + 1;
+                }
+                BrowseEdit::ToggleDelete(recno) => {
+                    let row = browse_record(recno, count, line)?;
+                    let deleted = !image.table.deleted_at(row);
+                    editor.mark(row, deleted).map_err(fail)?;
+                    affected = usize::from(deleted);
+                }
+            },
             Edit::Gather(fields) => {
                 if position >= count {
                     return Err(Error::vfp(
@@ -977,6 +1013,18 @@ impl Runtime<'_, '_, '_> {
         {
             return Err(Error::new(line, "indexes changed during editing"));
         }
+        if let Some((_, action)) = browse {
+            let area = &data.areas[&number];
+            if !browse_writable(area, data.transaction_level()) {
+                return Err(Error::new(
+                    line,
+                    "work area no longer allows immediate editing",
+                ));
+            }
+            if !matches!(action, BrowseEdit::Append) {
+                next = area.position;
+            }
+        }
         if snapshot.path.as_os_str().is_empty() {
             let table = Table::parse(&bytes)
                 .map_err(|error| Error::new(line, error.to_string()))?
@@ -1015,6 +1063,7 @@ impl Runtime<'_, '_, '_> {
                 packed,
                 indexes,
                 changes,
+                immediate: browse.is_some(),
             },
         )
         .map_err(fail)?;
@@ -1246,7 +1295,7 @@ fn cell_to_value(cell: CursorCell) -> Result<Value, String> {
     })
 }
 
-fn write_value(
+pub(super) fn write_value(
     editor: &mut dbf::Editor,
     row: usize,
     name: &str,
@@ -1255,20 +1304,10 @@ fn write_value(
     memo: &mut Option<Vec<u8>>,
 ) -> Result<(), String> {
     let field = editor.field(name)?;
-    let encode = |text: &str| {
-        let mark = snapshot.bytes[29];
-        match (mark, Table::parse_code_page(mark)) {
-            (0 | 3, _) => encode_windows_1252(text).ok_or("text requires Windows-1252".to_owned()),
-            (_, Some(page)) => crate::text::CodePage::try_from(page)
-                .and_then(|page| page.encode(text))
-                .map_err(|err| err.to_string()),
-            _ => Err("unsupported DBF code page".into()),
-        }
-    };
     match (field.kind, value) {
         (_, Value::Null) => editor.set_null(row, name),
         (b'C', Value::Character(text)) => {
-            let mut bytes = encode(&text)?;
+            let mut bytes = encode_field_text(snapshot, &text)?;
             bytes.truncate(field.width);
             editor.set(row, name, &bytes, false)
         }
@@ -1310,7 +1349,7 @@ fn write_value(
             } else {
                 let prior = snapshot.memo.as_deref().ok_or("missing FPT memo file")?;
                 let memo = memo.get_or_insert_with(|| prior.to_vec());
-                let bytes = encode(&text)?;
+                let bytes = encode_field_text(snapshot, &text)?;
                 if bytes.len() > 1024 * 1024 {
                     return Err("memo text limit exceeded".into());
                 }
@@ -1320,6 +1359,24 @@ fn write_value(
         }
         _ => Err(format!("replacement has an incompatible type for {name}")),
     }
+}
+
+pub(super) fn encode_field_text(snapshot: &DiskTable, text: &str) -> Result<Vec<u8>, String> {
+    let mark = snapshot.bytes[29];
+    match (mark, Table::parse_code_page(mark)) {
+        (0 | 3, _) => encode_windows_1252(text).ok_or("text requires Windows-1252".to_owned()),
+        (_, Some(page)) => crate::text::CodePage::try_from(page)
+            .and_then(|page| page.encode(text))
+            .map_err(|err| err.to_string()),
+        _ => Err("unsupported DBF code page".into()),
+    }
+}
+
+fn browse_record(recno: usize, count: usize, line: usize) -> Result<usize, Error> {
+    recno
+        .checked_sub(1)
+        .filter(|row| *row < count)
+        .ok_or_else(|| Error::vfp(line, super::RECORD_OUT_OF_RANGE, "record is out of range"))
 }
 
 fn materialize(data: &DataSession, alias: &str, relation: sql::Relation) -> Result<(), String> {

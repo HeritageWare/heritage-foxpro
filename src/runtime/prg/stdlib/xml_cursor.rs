@@ -708,7 +708,7 @@ fn date_time_text(time: VfpDateTime) -> String {
     )
 }
 
-fn currency_text(units: i64) -> String {
+pub(in crate::runtime::prg) fn currency_text(units: i64) -> String {
     decimal_text(i128::from(units), 4)
 }
 

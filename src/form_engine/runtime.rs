@@ -1,4 +1,4 @@
-//! Read-only form sessions backed by the shared data session and PRG executor.
+//! Form sessions backed by the shared data session and PRG executor.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
@@ -181,6 +181,11 @@ pub fn run(
     }
     if let Some(writer) = trace {
         writer.write_all(&rows).map_err(|error| error.to_string())?;
+    }
+    for index in 0..session.controls.len() {
+        if session.field_bound(index) {
+            mark_bound_display(&mut session.controls[index]);
+        }
     }
     Ok(RunResult {
         form: session.form,
@@ -567,13 +572,14 @@ impl Session {
                 let index = self.index(control)?;
                 let object = &self.controls[index];
                 if self.disabled(index)
-                    || self.field_bound(index)
                     || text_property(object, "readonly").eq_ignore_ascii_case(".T.")
+                    || integer_property(object, "readonly") == Some(1)
                 {
                     return Err(format!("control {control} is disabled or read-only"));
                 }
                 let class = object.base_class.to_ascii_lowercase();
                 match (class.as_str(), value) {
+                    ("textbox" | "editbox", FormValue::Character(_)) => {}
                     ("spinner", FormValue::Number(number))
                         if number.is_finite()
                             && *number
@@ -591,8 +597,19 @@ impl Session {
                     ("checkbox" | "optionbutton", FormValue::Logical(_)) => {}
                     _ => return Err(format!("invalid input value for {control}")),
                 }
-                if class != "optionbutton" || !self.choose_group_button(index)? {
-                    self.set_property(self.receiver(Some(index)), "Value", value.clone())?;
+                let receiver = self.receiver(Some(index));
+                if class != "optionbutton"
+                    || !self.choose_group_button(index)?
+                    || self.field_bound(index)
+                {
+                    let mut value = value.clone();
+                    if !self.field_bound(index)
+                        && let FormValue::Logical(checked) = value
+                        && matches!(self.property(receiver, "Value")?, FormValue::Number(_))
+                    {
+                        value = FormValue::Number(f64::from(u8::from(checked)));
+                    }
+                    self.set_input_value(index, value)?;
                 }
                 let group = self
                     .container_parent(index)
@@ -602,14 +619,12 @@ impl Session {
                             .eq_ignore_ascii_case("optiongroup")
                     })
                     .map(|group| self.receiver(Some(group)));
-                self.dispatch(
-                    index,
-                    if class == "optionbutton" {
-                        "Click"
-                    } else {
-                        "InteractiveChange"
-                    },
-                )?;
+                self.dispatch(index, "InteractiveChange")?;
+                if matches!(class.as_str(), "checkbox" | "optionbutton")
+                    && let Some(index) = self.control_index(receiver)
+                {
+                    self.dispatch(index, "Click")?;
+                }
                 if class == "optionbutton"
                     && let Some(group) = group.and_then(|group| self.control_index(group))
                 {
@@ -823,6 +838,7 @@ impl Session {
                     .map(|snapshot| (alias, snapshot))
             })
             .collect();
+        let mut memo_reads = Vec::new();
         for (&id, binding) in &self.bindings {
             let Binding::Field { alias, field } = binding else {
                 continue;
@@ -831,12 +847,22 @@ impl Session {
                 .get(alias)
                 .and_then(|(table, position)| {
                     let field = field_named(table, field)?;
-                    field_value(
-                        &table.record(*position)?,
-                        field,
-                        self.memo(alias),
-                        MAX_CONTROL_TEXT_BYTES,
-                    )
+                    let record = table.record(*position)?;
+                    if field.kind == b'M'
+                        && let Ok(Value::Bytes(pointer)) = record.value(field)
+                    {
+                        let memo =
+                            forms::cursor_memo(self.memo(alias), pointer, MAX_CONTROL_TEXT_BYTES);
+                        if memo.is_none()
+                            && field.flags() & 4 == 0
+                            && member_name(alias)
+                            && member_name(&field.name)
+                        {
+                            memo_reads.push((id, alias, &field.name));
+                        }
+                        return Some(FormValue::Character(memo.unwrap_or_default().into()));
+                    }
+                    field_value(&record, field, self.memo(alias), MAX_CONTROL_TEXT_BYTES)
                 })
                 .unwrap_or(FormValue::Null);
             let index = self
@@ -844,14 +870,43 @@ impl Session {
                 .expect("bound control exists");
             let control = &mut self.controls[index];
             store_control_value(control, property_literal(value));
-            if control.base_class.eq_ignore_ascii_case("checkbox") {
-                control.properties.insert("enabled".into(), ".F.".into());
-            } else {
-                control.properties.insert("readonly".into(), ".T.".into());
+            if !matches!(
+                BaseControlClass::from_name(&control.base_class),
+                Some(
+                    BaseControlClass::TextBox
+                        | BaseControlClass::EditBox
+                        | BaseControlClass::CheckBox
+                        | BaseControlClass::OptionButton
+                        | BaseControlClass::Spinner
+                )
+            ) {
+                mark_bound_display(control);
             }
         }
+        // A cursor can append memo blocks after the form's original FPT was loaded.
+        let memo_reads: Vec<_> = memo_reads
+            .into_iter()
+            .filter_map(|(id, alias, field)| {
+                FormMethod::compile(format!(
+                    "THIS.{MEMORY_PROPERTY}{id} = LEFT({alias}.{field}, {MAX_CONTROL_TEXT_BYTES})"
+                ))
+                .ok()
+            })
+            .collect();
         let execution = Rc::clone(&self.execution);
         if let Ok(mut execution) = execution.try_borrow_mut() {
+            self.memory_transfer = true;
+            for read in memo_reads {
+                let _ = execution.run_method(
+                    &read,
+                    "ControlSource",
+                    None,
+                    true,
+                    FormObject::ROOT,
+                    self,
+                );
+            }
+            self.memory_transfer = false;
             self.read_memory(&mut execution)?;
         }
         self.refresh_lists();
@@ -869,6 +924,73 @@ impl Session {
             self.bindings.get(&self.control_ids[index]),
             Some(Binding::Field { .. })
         )
+    }
+
+    fn set_input_value(&mut self, index: usize, mut value: FormValue) -> Result<(), String> {
+        let id = self.control_ids[index];
+        let Some(Binding::Field { alias, field }) = self.bindings.get(&id) else {
+            return self.set_property(self.receiver(Some(index)), "Value", value);
+        };
+        let area = self
+            .data
+            .open_work_areas()
+            .into_iter()
+            .find(|area| area.alias.eq_ignore_ascii_case(alias))
+            .ok_or("ControlSource table is not open")?;
+        if !self
+            .data
+            .cursor(alias)
+            .is_some_and(|(row, _)| row.is_some())
+        {
+            return Err("ControlSource table has no active record".into());
+        }
+        let field =
+            field_named(&area.table, field).ok_or("ControlSource field is not available")?;
+        if !member_name(&field.name) {
+            return Err("ControlSource field cannot be edited".into());
+        }
+        if matches!(field.kind, b'N' | b'F' | b'B' | b'I' | b'Y') {
+            value = match value {
+                FormValue::Character(text) => FormValue::Number(
+                    text.trim()
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|number| number.is_finite())
+                        .ok_or("ControlSource field requires a number")?,
+                ),
+                FormValue::Logical(checked) => FormValue::Number(f64::from(u8::from(checked))),
+                value => value,
+            };
+        }
+        let write = FormMethod::compile(format!(
+            "LOCAL hwSourceArea, hwSourceValue
+hwSourceArea = TRANSFORM(SELECT())
+hwSourceValue = THIS.{MEMORY_PROPERTY}{id}
+TRY
+SELECT {}
+REPLACE {} WITH m.hwSourceValue
+FINALLY
+SELECT &hwSourceArea
+ENDTRY",
+            area.number, field.name
+        ))
+        .map_err(|error| runtime_diagnostic(&error))?;
+        let execution = Rc::clone(&self.execution);
+        self.pending_memory.insert(id, value.clone());
+        self.memory_transfer = true;
+        let result = execution.borrow_mut().run_method(
+            &write,
+            "ControlSource",
+            None,
+            true,
+            FormObject::ROOT,
+            self,
+        );
+        self.memory_transfer = false;
+        self.pending_memory.remove(&id);
+        result.map_err(|error| runtime_diagnostic(&error))?;
+        store_control_value(&mut self.controls[index], property_literal(value));
+        Ok(())
     }
 
     fn read_memory(&mut self, execution: &mut FormExecution) -> Result<(), String> {
@@ -1202,11 +1324,7 @@ impl Session {
             .group_members(parent, class)
             .position(|child| child == index)
             .expect("button belongs to its group");
-        self.set_property(
-            self.receiver(Some(parent)),
-            "Value",
-            FormValue::Number((choice + 1) as f64),
-        )?;
+        self.set_input_value(parent, FormValue::Number((choice + 1) as f64))?;
         Ok(true)
     }
 
@@ -2263,22 +2381,22 @@ impl Session {
         if self.disabled(index) {
             return Err(format!("control {} is disabled or hidden", object.name));
         }
-        let program = self.clicks.get(&self.control_ids[index]).cloned();
+        let receiver = self.receiver(Some(index));
+        let program = match self.clicks.get(&self.control_ids[index]) {
+            Some(program) => Some(Rc::clone(program)),
+            None => self.compile_event(receiver, "Click")?.map(Rc::new),
+        };
         let grouped = object.base_class.eq_ignore_ascii_case("commandbutton")
             && self.choose_group_button(index)?;
         if let Some(program) = program {
-            self.execute_method(self.receiver(Some(index)), "Click", &program)
-                .map(drop)
+            self.execute_method(receiver, "Click", &program).map(drop)
         } else if grouped {
             self.dispatch(
                 self.container_parent(index).expect("command group exists"),
                 "Click",
             )
         } else {
-            Err(format!(
-                "{} has no supported Click handler",
-                self.controls[index].name
-            ))
+            Ok(())
         }
     }
 }
@@ -3038,6 +3156,10 @@ fn field_value(
             b'C' | b'V' => text(bytes),
             b'D' => FormValue::Character(decode_windows_1252(bytes).trim().into()),
             b'N' | b'F' => FormValue::Number(std::str::from_utf8(bytes).ok()?.trim().parse().ok()?),
+            b'B' => {
+                let value = f64::from_le_bytes(bytes.try_into().ok()?);
+                return value.is_finite().then_some(FormValue::Number(value));
+            }
             b'M' => FormValue::Character(
                 forms::cursor_memo(memo, bytes, display_bytes)
                     .unwrap_or_default()
@@ -3121,6 +3243,14 @@ fn store_control_value(object: &mut Object, value: String) {
         object.properties.remove("displayvalue");
     }
     object.properties.insert("value".into(), value);
+}
+
+fn mark_bound_display(control: &mut Object) {
+    if control.base_class.eq_ignore_ascii_case("checkbox") {
+        control.properties.insert("enabled".into(), ".F.".into());
+    } else {
+        control.properties.insert("readonly".into(), ".T.".into());
+    }
 }
 
 fn integer_property(object: &Object, property: &str) -> Option<i32> {
@@ -4025,6 +4155,113 @@ mod tests {
             bytes: editor.finish(),
             memo: Some(memo.into()),
         }
+    }
+
+    #[test]
+    fn live_inputs_edit_the_bound_record_and_preserve_the_selected_area() {
+        let controls = [
+            ("Text1", "textbox", "customers.name"),
+            ("Edit1", "editbox", "customers.notes"),
+            ("Check1", "checkbox", "customers.ready"),
+            ("Spin1", "spinner", "customers.count"),
+            ("Total", "textbox", "customers.total"),
+        ]
+        .into_iter()
+        .map(|(name, class, source)| {
+            let events: &[(&str, &str)] = if class == "checkbox" {
+                &[
+                    ("InteractiveChange", "? customers.ready"),
+                    ("Click", "? THIS.Value"),
+                ]
+            } else {
+                &[]
+            };
+            properties(
+                object(name, class, "Demo", events),
+                &[("controlsource", source)],
+            )
+        })
+        .collect();
+        let mut session = bound_session(
+            object("Demo", "form", "", &[]),
+            controls,
+            vec![
+                customer_cursor("customers", &["Ada", "Grace"]),
+                customer_cursor("orders", &["One"]),
+            ],
+            "orders",
+        );
+        let memo = "café: \"new\"\nsecond line";
+        for (name, value) in [
+            ("Text1", FormValue::Character("O'Neil".into())),
+            ("Edit1", FormValue::Character(memo.into())),
+            ("Spin1", FormValue::Number(7.0)),
+            ("Total", FormValue::Character("9.25".into())),
+            ("Check1", FormValue::Logical(false)),
+        ] {
+            session.apply(&Action::Input(name.into(), value)).unwrap();
+            assert_eq!(session.data.snapshot().selected.as_deref(), Some("ORDERS"));
+        }
+        assert_eq!(session.output(), "\r\n.F.\r\n.F.");
+        assert_eq!(
+            session.controls[0].properties["value"],
+            quote("O'Neil      ")
+        );
+        assert_eq!(session.controls[1].properties["value"], quote(memo));
+        assert_eq!(session.controls[2].properties["value"], ".F.");
+        assert_eq!(session.controls[3].properties["value"], "7");
+        assert_eq!(session.controls[4].properties["value"], "9.25");
+
+        session
+            .data
+            .move_binding("customers", RecordMove::Next)
+            .unwrap();
+        session.refresh().unwrap();
+        assert_eq!(
+            session.controls[0].properties["value"],
+            quote("Grace       ")
+        );
+        assert_eq!(session.controls[1].properties["value"], quote("café & tea"));
+        session
+            .data
+            .move_binding("customers", RecordMove::First)
+            .unwrap();
+        session.refresh().unwrap();
+        assert_eq!(session.controls[1].properties["value"], quote(memo));
+    }
+
+    #[test]
+    fn live_input_rejects_read_only_bindings_without_changing_the_record() {
+        let data = DataSession::default();
+        let read_only = customer_cursor("customers", &["Ada"]);
+        data.bind("customers", read_only.table().unwrap()).unwrap();
+        let mut session = Session::open(
+            LoadedForm {
+                form: object("Demo", "form", "", &[]),
+                formset: None,
+                source_path: None,
+                controls: vec![properties(
+                    object("Text1", "textbox", "Demo", &[]),
+                    &[("controlsource", "customers.name")],
+                )],
+                bindings: vec![customer_cursor("orders", &["One"])],
+                initial_alias: Some("orders".into()),
+                initializers: Vec::new(),
+                classes: DynamicClasses::default(),
+            },
+            Rc::new(RefCell::new(FormExecution::with_data_session(data))),
+        )
+        .unwrap();
+        let result = session.apply(&Action::Input(
+            "Text1".into(),
+            FormValue::Character("new".into()),
+        ));
+        assert!(result.unwrap_err().contains("requires a writable DBF"));
+        assert_eq!(
+            session.controls[0].properties["value"],
+            quote("Ada         ")
+        );
+        assert_eq!(session.data.snapshot().selected.as_deref(), Some("ORDERS"));
     }
 
     fn bound_session(

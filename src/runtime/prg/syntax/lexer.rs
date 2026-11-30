@@ -345,7 +345,12 @@ fn command_path<'a>(tokens: &[Located<Token<'_>>], rest: &'a str) -> Option<&'a 
         [verb] if keyword(verb, "DO") => !["CASE", "FORM", "WHILE"]
             .iter()
             .any(|word| operand.eq_ignore_ascii_case(word)),
-        [verb, table] if keyword(verb, "CREATE") && keyword(table, "TABLE") => true,
+        [verb, target]
+            if keyword(verb, "CREATE")
+                && (keyword(target, "TABLE") || keyword(target, "DATABASE")) =>
+        {
+            true
+        }
         [verb, database]
             if (keyword(verb, "OPEN") || keyword(verb, "MODIFY"))
                 && (keyword(database, "DATABASE")

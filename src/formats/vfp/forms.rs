@@ -766,40 +766,104 @@ fn append_memo(
     Ok(())
 }
 
+fn vfp_quote(value: &str, label: &str) -> Result<String, String> {
+    if value.chars().any(char::is_control) || value.len() > 1024 {
+        return Err(format!(
+            "{label} must be single-line text up to 1024 bytes."
+        ));
+    }
+    for (start, end) in [('"', '"'), ('\'', '\''), ('[', ']')] {
+        if !value.contains(end) {
+            return Ok(format!("{start}{value}{end}"));
+        }
+    }
+    Err(format!(
+        "{label} contains every Visual FoxPro string delimiter."
+    ))
+}
+
 fn property_value(key: &str, value: &str, object: &Object) -> Result<String, String> {
-    match key {
+    let key_lower = key.to_ascii_lowercase();
+    let trimmed = value.trim();
+    match key_lower.as_str() {
         "left" | "top" | "width" | "height" => {
-            let n: i32 = value
+            let n: i32 = trimmed
                 .parse()
                 .map_err(|_| "Enter a whole number for geometry.")?;
-            let min = if matches!(key, "left" | "top") {
+            let min = if matches!(key_lower.as_str(), "left" | "top") {
                 -16384
             } else {
                 1
             };
             if !(min..=16384).contains(&n) {
-                return Err(format!("{key} must be between {min} and 16384."));
+                return Err(format!("{key_lower} must be between {min} and 16384."));
             }
             Ok(n.to_string())
         }
         "tabindex" => {
-            let index: u16 = value.parse().map_err(|_| "Enter a valid tab index.")?;
+            let index: u16 = trimmed.parse().map_err(|_| "Enter a valid tab index.")?;
             Ok(index.to_string())
         }
+        "anchor" | "alignment" | "fontsize" | "rowsourcetype" | "style" | "borderstyle"
+        | "backstyle" | "maxlength" | "scrollbars" | "columncount" | "pagecount" | "interval"
+        | "windowtype" | "scalemode" => {
+            let n: i32 = trimmed
+                .parse()
+                .map_err(|_| format!("Enter a whole number for {key_lower}."))?;
+            Ok(n.to_string())
+        }
+        "increment" | "keyboardlowvalue" | "keyboardhighvalue" => {
+            let n: f64 = trimmed
+                .parse()
+                .ok()
+                .filter(|v: &f64| v.is_finite())
+                .ok_or_else(|| format!("Enter a number for {key_lower}."))?;
+            Ok(n.to_string())
+        }
+        "enabled" | "visible" | "readonly" | "fontbold" | "fontitalic" | "fontunderline"
+        | "default" | "cancel" | "autosize" | "autocenter" | "closable" | "maxbutton"
+        | "minbutton" | "movable" | "wordwrap" | "tabstop" | "sorted" => {
+            match trimmed.to_ascii_uppercase().as_str() {
+                ".T." | "T" | "TRUE" | "1" => Ok(".T.".to_owned()),
+                ".F." | "F" | "FALSE" | "0" => Ok(".F.".to_owned()),
+                _ => Err(format!("Enter .T. or .F. for {key_lower}.")),
+            }
+        }
+        "backcolor" | "forecolor" | "bordercolor" => {
+            let parts: Vec<&str> = trimmed.split(',').map(str::trim).collect();
+            if parts.len() == 3 && parts.iter().all(|part| part.parse::<u8>().is_ok()) {
+                return Ok(parts.join(","));
+            }
+            if let Ok(rgb) = trimmed.parse::<u32>() {
+                return Ok(rgb.to_string());
+            }
+            Err(format!("Enter R,G,B (0-255) for {key_lower}."))
+        }
         "caption"
-            if ["form", "label", "commandbutton", "checkbox"]
-                .iter()
-                .any(|class| object.base_class.eq_ignore_ascii_case(class)) =>
+            if [
+                "form",
+                "label",
+                "commandbutton",
+                "checkbox",
+                "optionbutton",
+                "page",
+                "header",
+            ]
+            .iter()
+            .any(|class| object.base_class.eq_ignore_ascii_case(class)) =>
         {
-            if value.chars().any(char::is_control) || value.len() > 1024 {
-                return Err("Caption must be single-line text up to 1024 bytes.".into());
+            vfp_quote(value, "Caption")
+        }
+        "controlsource" | "fontname" | "tooltiptext" | "inputmask" | "format" | "rowsource"
+        | "picture" | "recordsource" => vfp_quote(value, key),
+        "value" => {
+            if matches!(trimmed.to_ascii_uppercase().as_str(), ".T." | ".F.") {
+                Ok(trimmed.to_ascii_uppercase())
+            } else if trimmed.parse::<f64>().is_ok_and(f64::is_finite) {
+                Ok(trimmed.to_owned())
+            } else {
+                vfp_quote(value, "Value")
             }
-            for (start, end) in [('"', '"'), ('\'', '\''), ('[', ']')] {
-                if !value.contains(end) {
-                    return Ok(format!("{start}{value}{end}"));
-                }
-            }
-            Err("Caption contains every Visual FoxPro string delimiter.".into())
         }
         _ => Err(format!("Property {key} is outside the editable profile.")),
     }

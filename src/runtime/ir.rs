@@ -496,6 +496,7 @@ opcodes!(Command {
     50 => StoreTargets(targets, expr), 51 => Dimension(scope, targets), 52 => Standard(command),
     53 => Scan(scope, body), 54 => Text(options, body), 55 => With(expr, body),
     56 => ForEach(name, collection, body),
+    57 => CreateDatabase(name),
 });
 
 #[cfg(test)]

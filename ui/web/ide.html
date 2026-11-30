@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; base-uri 'none'; object-src 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; frame-src 'self' http://127.0.0.1:*; base-uri 'none'; object-src 'none'; form-action 'none'">
   <title>Heritage FoxPro</title>
   <script src="/theme-init.js"></script>
   <link rel="stylesheet" href="/ide.css">
@@ -107,9 +107,17 @@
           <button type="button" class="tool" data-control-tool="textbox" aria-label="Text Box" title="Text Box" aria-pressed="false"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-ctl-textbox"/></svg></button>
           <button type="button" class="tool" data-control-tool="editbox" aria-label="Edit Box" title="Edit Box" aria-pressed="false"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-ctl-editbox"/></svg></button>
           <button type="button" class="tool" data-control-tool="commandbutton" aria-label="Command Button" title="Command Button" aria-pressed="false"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-ctl-command"/></svg></button>
+          <button type="button" class="tool" data-control-tool="commandgroup" aria-label="Command Group" title="Command Group" aria-pressed="false"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-ctl-commandgroup"/></svg></button>
+          <button type="button" class="tool" data-control-tool="optiongroup" aria-label="Option Group" title="Option Group" aria-pressed="false"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-ctl-optiongroup"/></svg></button>
           <button type="button" class="tool" data-control-tool="checkbox" aria-label="Check Box" title="Check Box" aria-pressed="false"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-ctl-checkbox"/></svg></button>
           <button type="button" class="tool" data-control-tool="combobox" aria-label="Combo Box" title="Combo Box" aria-pressed="false"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-ctl-combo"/></svg></button>
           <button type="button" class="tool" data-control-tool="listbox" aria-label="List Box" title="List Box" aria-pressed="false"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-ctl-list"/></svg></button>
+          <button type="button" class="tool" data-control-tool="spinner" aria-label="Spinner" title="Spinner" aria-pressed="false"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-ctl-spinner"/></svg></button>
+          <button type="button" class="tool" data-control-tool="grid" aria-label="Grid" title="Grid" aria-pressed="false"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-ctl-grid"/></svg></button>
+          <button type="button" class="tool" data-control-tool="image" aria-label="Image" title="Image" aria-pressed="false"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-ctl-image"/></svg></button>
+          <button type="button" class="tool" data-control-tool="timer" aria-label="Timer" title="Timer" aria-pressed="false"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-ctl-timer"/></svg></button>
+          <button type="button" class="tool" data-control-tool="pageframe" aria-label="Page Frame" title="Page Frame" aria-pressed="false"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-ctl-pageframe"/></svg></button>
+          <button type="button" class="tool" data-control-tool="line" aria-label="Line" title="Line" aria-pressed="false"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-ctl-line"/></svg></button>
           <button type="button" class="tool" data-control-tool="shape" aria-label="Shape" title="Shape" aria-pressed="false"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-ctl-shape"/></svg></button>
           <button type="button" class="tool" data-control-tool="container" aria-label="Container" title="Container" aria-pressed="false"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-ctl-container"/></svg></button>
         </div>
@@ -233,11 +241,11 @@
           <select id="designer-object" class="win-combo props-object"></select>
           <div class="win-tabs props-tabs" role="tablist" aria-label="Property categories">
             <button type="button" role="tab" data-property-view="all" aria-selected="true">All</button>
-            <button type="button" role="tab" disabled title="Data properties are pending">Data</button>
+            <button type="button" role="tab" data-property-view="data" aria-selected="false" tabindex="-1">Data</button>
             <button type="button" role="tab" data-property-view="methods" aria-selected="false" aria-controls="designer-methods" tabindex="-1">Methods</button>
             <button type="button" role="tab" data-property-view="layout" aria-selected="false" tabindex="-1">Layout</button>
-            <button type="button" role="tab" disabled title="Other properties are pending">Other</button>
-            <button type="button" role="tab" disabled title="Favorites are pending">Favorites</button>
+            <button type="button" role="tab" data-property-view="other" aria-selected="false" tabindex="-1">Other</button>
+            <button type="button" role="tab" data-property-view="favorites" aria-selected="false" tabindex="-1">Favorites</button>
           </div>
           <div class="props-panel">
             <input id="property-filter" class="win-input quick-filter" type="text" aria-label="Filter properties" aria-controls="designer-fields" placeholder="Filter properties…" autocomplete="off" spellcheck="false">
@@ -248,13 +256,36 @@
               <input id="property-value" class="editbar-input" aria-label="Property value" autocomplete="off" spellcheck="false" maxlength="1024">
             </div>
             <div id="designer-fields" class="props-grid">
-              <label data-property="anchor" data-layout data-help="Specifies how a control moves or resizes with its container."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>Anchor</span><input name="anchor" type="text" readonly></label>
-              <label data-property="caption" data-help="Specifies the text displayed in an object's caption."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>Caption</span><input name="caption" type="text" maxlength="1024" autocomplete="off"></label>
-              <label data-property="controlsource" data-help="Specifies the data source for a control's value."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>ControlSource</span><input name="controlsource" type="text" readonly></label>
-              <label data-property="height" data-layout data-help="Specifies the height of an object on the screen."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>Height</span><input name="height" type="number" min="1" step="1"></label>
-              <label data-property="left" data-layout data-help="Specifies the distance between the left edge of an object and the left edge of its container."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>Left</span><input name="left" type="number" step="1"></label>
-              <label data-property="top" data-layout data-help="Specifies the distance between the top edge of an object and the top edge of its container."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>Top</span><input name="top" type="number" step="1"></label>
-              <label data-property="width" data-layout data-help="Specifies the width of an object on the screen."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>Width</span><input name="width" type="number" min="1" step="1"></label>
+              <label data-property="alignment" data-layout data-help="Specifies the alignment of text associated with a control."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>Alignment</span><input name="alignment" type="number" min="0" max="3" step="1"></label>
+              <label data-property="anchor" data-layout data-help="Specifies how a control moves or resizes with its container."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>Anchor</span><input name="anchor" type="number" min="0" step="1"></label>
+              <label data-property="autocenter" data-layout data-form-only data-help="Specifies whether a form is automatically centered in the main window when initialized."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>AutoCenter</span><input name="autocenter" type="text" placeholder=".F."></label>
+              <label data-property="backcolor" data-layout data-favorite data-help="Specifies the background color (R,G,B) used to display text and graphics in an object."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>BackColor</span><input name="backcolor" type="text" placeholder="240,240,240"></label>
+              <label data-property="cancel" data-other data-help="Specifies whether a CommandButton is the Cancel button on a form (Esc key)."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>Cancel</span><input name="cancel" type="text" placeholder=".F."></label>
+              <label data-property="caption" data-other data-favorite data-help="Specifies the text displayed in an object's caption."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>Caption</span><input name="caption" type="text" maxlength="1024" autocomplete="off"></label>
+              <label data-property="closable" data-layout data-form-only data-help="Specifies whether a form can be closed by clicking the Close button."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>Closable</span><input name="closable" type="text" placeholder=".T."></label>
+              <label data-property="controlsource" data-data data-favorite data-help="Specifies the data source (table.field or variable) bound to a control's value."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>ControlSource</span><input name="controlsource" type="text" maxlength="1024" autocomplete="off"></label>
+              <label data-property="default" data-other data-help="Specifies whether a CommandButton is the default button on a form (Enter key)."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>Default</span><input name="default" type="text" placeholder=".F."></label>
+              <label data-property="enabled" data-other data-favorite data-help="Specifies whether an object can respond to user-generated events (.T. or .F.)."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>Enabled</span><input name="enabled" type="text" placeholder=".T."></label>
+              <label data-property="fontbold" data-layout data-help="Specifies whether text is displayed in bold (.T. or .F.)."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>FontBold</span><input name="fontbold" type="text" placeholder=".F."></label>
+              <label data-property="fontname" data-layout data-help="Specifies the name of the font used to display text."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>FontName</span><input name="fontname" type="text" maxlength="128" placeholder="Arial"></label>
+              <label data-property="fontsize" data-layout data-help="Specifies the font size in points used to display text."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>FontSize</span><input name="fontsize" type="number" min="4" max="127" step="1"></label>
+              <label data-property="forecolor" data-layout data-help="Specifies the foreground color (R,G,B) used to display text and graphics in an object."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>ForeColor</span><input name="forecolor" type="text" placeholder="0,0,0"></label>
+              <label data-property="format" data-data data-help="Specifies the input and output formatting behavior of a control's Value property."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>Format</span><input name="format" type="text" maxlength="128" autocomplete="off"></label>
+              <label data-property="height" data-layout data-favorite data-help="Specifies the height of an object on the screen."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>Height</span><input name="height" type="number" min="1" step="1"></label>
+              <label data-property="inputmask" data-data data-help="Specifies how data is entered and displayed in a control."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>InputMask</span><input name="inputmask" type="text" maxlength="128" autocomplete="off"></label>
+              <label data-property="left" data-layout data-favorite data-help="Specifies the distance between the left edge of an object and the left edge of its container."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>Left</span><input name="left" type="number" step="1"></label>
+              <label data-property="maxlength" data-data data-help="Specifies the maximum number of characters that can be entered in a TextBox or EditBox."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>MaxLength</span><input name="maxlength" type="number" min="0" step="1"></label>
+              <label data-property="readonly" data-data data-help="Specifies whether the user can edit a control (.T. or .F.)."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>ReadOnly</span><input name="readonly" type="text" placeholder=".F."></label>
+              <label data-property="recordsource" data-data data-help="Specifies the table or cursor bound to a Grid control."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>RecordSource</span><input name="recordsource" type="text" maxlength="256" autocomplete="off"></label>
+              <label data-property="rowsource" data-data data-help="Specifies the source of values in a ComboBox or ListBox control."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>RowSource</span><input name="rowsource" type="text" maxlength="512" autocomplete="off"></label>
+              <label data-property="rowsourcetype" data-data data-help="Specifies the type of source for values in a ComboBox or ListBox (0=None, 1=Value, 2=Alias, 3=SQL)."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>RowSourceType</span><input name="rowsourcetype" type="number" min="0" max="9" step="1"></label>
+              <label data-property="tabindex" data-other data-layout data-help="Specifies the tab order of a control relative to other controls in its container."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>TabIndex</span><input name="tabindex" type="number" min="0" step="1"></label>
+              <label data-property="tooltiptext" data-other data-help="Specifies the text displayed as a ToolTip for a control."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>ToolTipText</span><input name="tooltiptext" type="text" maxlength="512" autocomplete="off"></label>
+              <label data-property="top" data-layout data-favorite data-help="Specifies the distance between the top edge of an object and the top edge of its container."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>Top</span><input name="top" type="number" step="1"></label>
+              <label data-property="value" data-data data-favorite data-help="Specifies the current state or value of a control."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>Value</span><input name="value" type="text" maxlength="1024" autocomplete="off"></label>
+              <label data-property="visible" data-layout data-favorite data-help="Specifies whether an object is visible or hidden (.T. or .F.)."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>Visible</span><input name="visible" type="text" placeholder=".T."></label>
+              <label data-property="width" data-layout data-favorite data-help="Specifies the width of an object on the screen."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>Width</span><input name="width" type="number" min="1" step="1"></label>
+              <label data-property="windowtype" data-other data-form-only data-help="Specifies whether a form is modeless (0) or modal (1)."><span class="prop-name"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-prop-item"/></svg>WindowType</span><input name="windowtype" type="number" min="0" max="1" step="1"></label>
               <p id="property-filter-empty" class="pane-empty" role="status" hidden>No matching properties.</p>
             </div>
             <div id="designer-methods" class="props-grid props-methods" role="listbox" aria-label="Methods and events" tabindex="0" hidden></div>
@@ -326,10 +357,27 @@
         <div class="mdi-body browse-body">
           <div class="browse-records" tabindex="0"><table id="browse-table"></table></div>
           <footer class="browse-pages">
+            <button id="browse-append" type="button" class="win-button" title="Append Blank Record (Ctrl+Y)">Append</button>
             <button id="browse-previous" type="button" class="win-button">Previous</button>
             <span id="browse-status" class="sunken-field" role="status"></span>
             <button id="browse-next" type="button" class="win-button">Next</button>
           </footer>
+        </div>
+      </dialog>
+
+      <dialog id="live-form-window" class="mdi-window live-form-window" aria-labelledby="live-form-title">
+        <header class="mdi-titlebar">
+          <svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-form-scx"/></svg>
+          <h2 id="live-form-title" class="mdi-title" data-window-handle>Form</h2>
+          <div class="mdi-controls">
+            <a id="live-form-popout" class="caption-button live-form-popout" target="_blank" rel="noopener noreferrer" title="Open in new browser window" aria-label="Open in new browser window">↗</a>
+            <button type="button" class="caption-button" data-mdi-minimize aria-label="Minimize Form"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-minimize"/></svg></button>
+            <button type="button" class="caption-button" data-mdi-maximize aria-label="Maximize Form"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-maximize"/></svg></button>
+            <button type="button" id="live-form-close" class="caption-button" data-mdi-close aria-label="Close Form"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-close-x"/></svg></button>
+          </div>
+        </header>
+        <div class="mdi-body live-form-body">
+          <iframe id="live-form-frame" class="live-form-frame" title="Running Visual FoxPro form"></iframe>
         </div>
       </dialog>
 
@@ -749,9 +797,18 @@
   <dialog id="new-file" class="workspace-dialog compact-dialog" aria-labelledby="new-file-title">
     <header class="dialog-caption"><h2 id="new-file-title">New</h2><button type="button" class="caption-button" data-dialog-close aria-label="Close"><svg class="vfp-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-close-x"/></svg></button></header>
     <div class="dialog-body new-file-body">
-      <fieldset class="win-group">
+      <fieldset class="win-group new-file-types">
         <legend>File type</legend>
-        <label><input type="radio" checked name="new-file-type"> Project</label>
+        <label><input type="radio" checked name="new-file-type" value="project"> Project</label>
+        <label><input type="radio" name="new-file-type" value="d"> Database</label>
+        <label><input type="radio" name="new-file-type" value="D"> Table</label>
+        <label><input type="radio" name="new-file-type" value="Q"> Query</label>
+        <label><input type="radio" name="new-file-type" value="K"> Form</label>
+        <label><input type="radio" name="new-file-type" value="R"> Report</label>
+        <label><input type="radio" name="new-file-type" value="P"> Program</label>
+        <label><input type="radio" name="new-file-type" value="V"> Class</label>
+        <label><input type="radio" name="new-file-type" value="T"> Text file</label>
+        <label><input type="radio" name="new-file-type" value="M"> Menu</label>
       </fieldset>
       <div class="dialog-actions dialog-actions-column">
         <button id="new-project-file" type="button" class="win-button is-default">New File</button>
@@ -795,6 +852,7 @@
       <label class="dialog-row">File type <select id="project-new-kind" class="win-combo">
         <option value="P" data-extension="prg" data-kind="Programs">Program (.prg)</option>
         <option value="K" data-extension="scx" data-kind="Forms">Form (.scx)</option>
+        <option value="d" data-extension="dbc" data-kind="Databases">Database (.dbc)</option>
         <option value="D" data-extension="dbf" data-kind="Free Tables">Free Table (.dbf)</option>
         <option value="Q" data-extension="qpr" data-kind="Queries">Query (.qpr)</option>
         <option value="T" data-extension="txt" data-kind="Text Files">Text File (.txt)</option>

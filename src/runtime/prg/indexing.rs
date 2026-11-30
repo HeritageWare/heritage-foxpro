@@ -93,6 +93,7 @@ impl Runtime<'_, '_, '_> {
                     packed: false,
                     indexes: indexes.into(),
                     changes: Default::default(),
+                    immediate: false,
                 },
             )
             .map_err(|message| Error::new(line, message))?;

@@ -789,7 +789,7 @@ try {
   await expect(dataSession).toBeVisible();
   await expect(aliases).toBeFocused();
   await expect(aliases.getByRole("option", { name: /^clients$/i })).toHaveCount(1);
-  await expect(dataSession.getByRole("button", { name: "Browse", exact: true })).toBeDisabled();
+  await expect(dataSession.getByRole("button", { name: "Browse", exact: true })).toBeEnabled();
   await dataSession.getByRole("button", { name: "Close Data Session" }).click();
   await expect(dataSession).toBeHidden();
   await commandWindow.getByRole("button", { name: "Close Command Window" }).click();
@@ -1043,11 +1043,10 @@ try {
   const designerRows = (designerWindow) => designerWindow.locator("tbody tr").evaluateAll((rows) => rows.map((tableRow) =>
     Array.from(tableRow.querySelectorAll("input:not([type=checkbox]), select"), (control) => control.value.toUpperCase()).join("|")));
 
-  // Table Designer (MODIFY STRUCTURE): Modify on a free table edits its fields; OK saves the structure.
+  // Table Designer (MODIFY STRUCTURE): creating a free table opens Table Designer; OK saves the structure.
   await newProjectFile("D", "designed.dbf");
   await expect(projectActions.getByRole("button", { name: "Browse" })).toBeEnabled();
   await expect(memberModify).toBeEnabled();
-  await memberModify.click();
   const tableDesigner = page.getByRole("dialog", { name: "Table Designer - designed.dbf", exact: true });
   const tableDesignerStatus = tableDesigner.getByRole("status");
   const fieldNames = tableDesigner.getByRole("textbox", { name: /^Name, row \d+$/ });

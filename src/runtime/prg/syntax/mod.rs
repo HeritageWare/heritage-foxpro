@@ -565,6 +565,7 @@ pub(super) enum Command {
     MultiLocks(bool),
     Transaction(Transaction),
     OpenDatabase(Expr),
+    CreateDatabase(String),
     SetDatabase(Option<String>),
     CloseDatabases,
     Mutation(String, Mutation),

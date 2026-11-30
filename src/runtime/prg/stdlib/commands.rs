@@ -3344,7 +3344,7 @@ fn decode_transfer_field(
     }
 }
 
-fn parse_currency(token: &str) -> CommandResult<i64> {
+pub(in crate::runtime::prg) fn parse_currency(token: &str) -> CommandResult<i64> {
     let negative = token.starts_with('-');
     let token = token.strip_prefix(['-', '+']).unwrap_or(token);
     let (whole, fraction) = token.split_once('.').unwrap_or((token, ""));

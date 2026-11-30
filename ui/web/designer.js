@@ -28,8 +28,14 @@
   const tabOrderList = document.getElementById("tab-order-list");
   const tabOrderStatus = document.getElementById("tab-order-status");
   const geometry = ["left", "top", "width", "height"];
-  const captionClasses = new Set(["form", "label", "commandbutton", "checkbox"]);
-  const controlSourceClasses = new Set(["checkbox", "combobox", "editbox", "listbox", "textbox"]);
+  const captionClasses = new Set(["form", "label", "commandbutton", "checkbox", "optionbutton", "page", "header"]);
+  const controlSourceClasses = new Set(["checkbox", "combobox", "editbox", "listbox", "optiongroup", "spinner", "textbox"]);
+  const listClasses = new Set(["combobox", "listbox"]);
+  const numericProps = new Set([
+    "left", "top", "width", "height", "tabindex", "anchor", "alignment", "fontsize",
+    "rowsourcetype", "style", "borderstyle", "backstyle", "maxlength", "scrollbars",
+    "columncount", "pagecount", "interval", "windowtype", "scalemode",
+  ]);
   const windows = () => window.workspaceWindows;
   // VFP 9 Properties window event and method slots per base class; stored code adds custom methods.
   const inputSlots = ["Click", "DblClick", "Destroy", "Error", "GotFocus", "Init", "InteractiveChange", "KeyPress",
@@ -119,8 +125,12 @@
   function filterProperties() {
     const query = propertyFilter.value.trim().toLowerCase();
     for (const row of rows) {
-      row.hidden = row.hasAttribute("data-unavailable") ||
-        (view === "layout" && !row.hasAttribute("data-layout")) || !row.dataset.property.includes(query);
+      const hiddenByTab =
+        (view === "layout" && !row.hasAttribute("data-layout")) ||
+        (view === "data" && !row.hasAttribute("data-data")) ||
+        (view === "other" && !row.hasAttribute("data-other")) ||
+        (view === "favorites" && !row.hasAttribute("data-favorite"));
+      row.hidden = row.hasAttribute("data-unavailable") || hiddenByTab || !row.dataset.property.includes(query);
     }
     propertyFilterEmpty.hidden = rows.some((row) => !row.hidden);
     setCurrent(current);
@@ -313,35 +323,51 @@
   function valueFor(object, key) {
     const edit = state.changes.get(object.row)?.get(key);
     if (edit !== undefined) return edit;
+    if (key === "tabindex" && object.tabIndex != null) return String(object.tabIndex);
     const stored = object.properties[key];
-    if (stored === undefined) return "";
-    if (key === "caption") return literal(stored);
-    const value = stored.trim();
-    return /^-?\d+(\.0+)?$/.test(value) ? String(Number(value)) : "";
+    if (stored === undefined || stored === "") return "";
+    if (numericProps.has(key)) {
+      const value = String(stored).trim();
+      return /^-?\d+(\.0+)?$/.test(value) ? String(Number(value)) : "";
+    }
+    return literal(String(stored));
   }
 
   function showStoredProperties(object) {
     const stored = new Map(Object.entries(object.properties ?? {}).map(([name, value]) => [name.toLowerCase(), { name, value }]));
     if (object.tabIndex != null) stored.set("tabindex", { name: "TabIndex", value: object.tabIndex });
-    const visibleOn = {
-      anchor: object !== state.objects[0],
-      controlsource: controlSourceClasses.has(object.class.toLowerCase()),
+    const cls = object.class.toLowerCase();
+    const isForm = object === state.objects[0];
+    const inapplicable = (key, row) => {
+      if (row.hasAttribute("data-form-only") && !isForm) return true;
+      if (key === "anchor" || key === "tabindex") return isForm;
+      if (key === "caption") return !captionClasses.has(cls);
+      if (key === "controlsource" || key === "inputmask" || key === "format" || key === "value") {
+        return !controlSourceClasses.has(cls);
+      }
+      if (key === "maxlength" || key === "readonly") return !["textbox", "editbox", "spinner", "combobox"].includes(cls);
+      if (key === "recordsource") return cls !== "grid";
+      if (key === "rowsource" || key === "rowsourcetype") return !listClasses.has(cls);
+      if (key === "default" || key === "cancel") return cls !== "commandbutton";
+      return false;
     };
     const currentKey = current?.dataset.property;
     for (const row of rows) if (!fixedRows.includes(row)) row.remove();
     for (const row of fixedRows) {
       const key = row.dataset.property;
       const input = inputOf(row);
-      input.value = input.readOnly ? literal(String(stored.get(key)?.value ?? "")) : valueFor(object, key);
-      input.placeholder = input.readOnly && !stored.has(key) ? "Unavailable" : "";
-      row.toggleAttribute("data-unavailable", input.readOnly && !stored.has(key) && !visibleOn[key]);
+      const hiddenForClass = inapplicable(key, row);
+      input.value = hiddenForClass ? "" : valueFor(object, key);
+      row.toggleAttribute("data-unavailable", hiddenForClass);
       stored.delete(key);
     }
     rows = [...fixedRows];
     for (const [key, { name, value }] of stored) {
+      if (value === "" || value == null) continue;
       const row = document.createElement("label");
       row.dataset.property = key;
       row.toggleAttribute("data-layout", key === "tabindex");
+      row.toggleAttribute("data-other", key !== "tabindex");
       const label = document.createElement("span");
       label.className = "prop-name";
       label.append(svgIcon("prop-item"), name.charAt(0).toUpperCase() + name.slice(1));

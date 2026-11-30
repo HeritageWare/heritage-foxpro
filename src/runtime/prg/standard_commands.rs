@@ -154,7 +154,7 @@ impl Runtime<'_, '_, '_> {
                     let Value::Character(path) = self.eval(path)? else {
                         return Err(Error::new(line, "database path must be character data"));
                     };
-                    self.open_database(&path, line)?;
+                    self.use_database(&path, false, line)?;
                 }
             }
             StandardCommand::SetText(setting, value) => {

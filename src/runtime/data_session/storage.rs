@@ -93,10 +93,19 @@ impl DiskTable {
         bytes: Vec<u8>,
         memo: Option<Vec<u8>>,
     ) -> Result<Self, String> {
+        Self::create_with_memo_extension(path, bytes, memo, "fpt")
+    }
+
+    pub(super) fn create_with_memo_extension(
+        path: PathBuf,
+        bytes: Vec<u8>,
+        memo: Option<Vec<u8>>,
+        memo_extension: &str,
+    ) -> Result<Self, String> {
         let directory = existing_directory(&path)?;
         let _lock = lock_for_write(directory, ".heritage-foxpro-data.lock")
             .map_err(|error| error.to_string())?;
-        let memo_path = path.with_extension("fpt");
+        let memo_path = path.with_extension(memo_extension);
         if sibling(&path)?.is_some() || memo.is_some() && sibling(&memo_path)?.is_some() {
             return Err("a file with this table or memo name already exists".into());
         }

@@ -54,7 +54,10 @@ use crate::data_session::{DataSession, WorkAreaInfo};
 use crate::dbf::Table;
 use crate::text::{CodePage, decode_windows_1252, encode_windows_1252};
 
+mod browse;
 mod data_commands;
+#[cfg(test)]
+mod data_tests;
 pub mod debugger;
 mod report;
 mod session_commands;
@@ -1173,11 +1176,12 @@ impl<'form> Runtime<'_, '_, 'form> {
             Command::EngineBehavior(behavior) => self.data.set_engine_behavior(*behavior),
             Command::MultiLocks(on) => self.set_multilocks(*on, line)?,
             Command::Transaction(action) => self.transaction(action, line)?,
+            Command::CreateDatabase(name) => self.use_database(name, true, line)?,
             Command::OpenDatabase(path) => {
                 let Value::Character(path) = self.eval(path)? else {
                     return Err(Error::new(line, "database path must be character data"));
                 };
-                self.open_database(&path, line)?;
+                self.use_database(&path, false, line)?;
             }
             Command::SetDatabase(name) => self.set_database(name.as_deref(), line)?,
             Command::CloseDatabases => self.close_databases(line)?,

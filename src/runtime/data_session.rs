@@ -2,6 +2,7 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::prg::{BEGINNING_OF_FILE, END_OF_FILE, Error, RECORD_OUT_OF_RANGE};
@@ -55,8 +56,45 @@ impl Default for State {
 #[derive(Debug)]
 pub(super) struct OpenDatabase {
     pub(super) name: String,
-    pub(super) path: std::path::PathBuf,
+    pub(super) path: PathBuf,
     pub(super) metadata: Arc<crate::dbc::Database>,
+}
+
+/// Create an empty VFP database container and its DCT memo sidecar.
+///
+/// The caller chooses the destination directory. Existing files are preserved.
+pub fn create_database_file(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let directory = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .canonicalize()?;
+    let path = directory.join(path.file_name().ok_or("missing database file name")?);
+    create_database(&path)?;
+    Ok(())
+}
+
+pub(super) fn create_database(path: &Path) -> Result<crate::dbc::Database, String> {
+    if !path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("dbc"))
+    {
+        return Err("expected a .dbc file".into());
+    }
+    let (mut bytes, memo) = crate::dbf::create(&[
+        ("OBJECTID", b'I', 4, 0),
+        ("PARENTID", b'I', 4, 0),
+        ("OBJECTTYPE", b'C', 10, 0),
+        ("OBJECTNAME", b'M', 4, 0),
+        ("PROPERTY", b'M', 4, 0),
+        ("CODE", b'M', 4, 0),
+        ("RIINFO", b'C', 6, 0),
+        ("USER", b'M', 4, 0),
+    ])?;
+    bytes[28] |= 0x04; // The DBF file is a DBC.
+    let metadata = crate::dbc::parse(&bytes, memo.as_deref().unwrap_or_default())?;
+    DiskTable::create_with_memo_extension(path.to_owned(), bytes, memo, "dct")?;
+    Ok(metadata)
 }
 
 /// SQL semantics selected by SET ENGINEBEHAVIOR.
@@ -92,6 +130,33 @@ pub struct CursorInfo {
     pub eof: bool,
     pub deleted: bool,
     pub fields: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowsePage {
+    pub alias: String,
+    pub path: Option<PathBuf>,
+    pub writable: bool,
+    pub start: usize,
+    pub page_size: usize,
+    pub total: usize,
+    pub fields: Vec<BrowseField>,
+    pub rows: Vec<BrowseRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowseField {
+    pub name: String,
+    pub kind: char,
+    pub width: u8,
+    pub decimals: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowseRow {
+    pub recno: usize,
+    pub deleted: bool,
+    pub values: Vec<Option<String>>,
 }
 
 pub(super) fn file_alias(path: &str) -> String {
@@ -140,8 +205,13 @@ impl DataSession {
     /// Identify the active database and share its parsed metadata.
     pub fn database(&self) -> Option<(String, Arc<crate::dbc::Database>)> {
         let data = self.lock();
-        let database = data.databases.get(data.active_database.as_ref()?)?;
+        let database = data.current_database()?;
         Some((database.name.clone(), Arc::clone(&database.metadata)))
+    }
+
+    /// Return an owned path to the current database in this shared session.
+    pub fn active_database(&self) -> Option<PathBuf> {
+        self.lock().current_database().map(|db| db.path.clone())
     }
 
     pub fn open_work_areas(&self) -> Vec<WorkAreaInfo> {
@@ -196,6 +266,42 @@ impl DataSession {
         let number = data.free_number();
         data.insert(number, Some(file_alias(path)), table, Some(path.to_owned()))
             .map(drop)
+    }
+
+    /// Ensure a workspace DBF file is open as a writable disk-backed work area and return its alias.
+    pub fn ensure_writable_alias(
+        &self,
+        path: &std::path::Path,
+        relative: &str,
+    ) -> Result<String, String> {
+        let canonical = path.canonicalize().map_err(|err| err.to_string())?;
+        let mut data = self.lock();
+        if let Some((_, existing)) = data.areas.iter().find(|(_, area)| {
+            area.disk
+                .as_ref()
+                .is_some_and(|disk| disk.path == canonical && disk.writable)
+        }) && let Some(alias) = &existing.alias
+        {
+            return Ok(alias.clone());
+        }
+        let bytes = storage::read(&canonical)?;
+        let table = Table::parse(&bytes)
+            .map_err(|error| format!("invalid DBF: {error}"))?
+            .into_owned();
+        let disk = DiskTable::open(canonical.clone(), bytes, true)?;
+        let base = file_alias(relative);
+        let mut alias = base.clone();
+        let mut suffix = 2usize;
+        while data.alias_number(&alias).is_some() {
+            alias = format!("{base}_{suffix}");
+            suffix += 1;
+        }
+        let number = data.free_number();
+        let mut area = WorkArea::new(Some(alias.clone()), table, data.deleted);
+        area.path = Some(relative.to_owned());
+        area.disk = Some(disk);
+        data.areas.insert(number, area);
+        Ok(alias)
     }
 
     /// Migrate a scoped DBF schema and refresh any open writable images.
@@ -451,6 +557,12 @@ pub enum RecordMove {
 }
 
 impl State {
+    pub(super) fn current_database(&self) -> Option<&OpenDatabase> {
+        self.databases
+            .get(self.active_database.as_ref()?)
+            .map(Arc::as_ref)
+    }
+
     pub(super) fn alias_number(&self, alias: &str) -> Option<u16> {
         self.areas.iter().find_map(|(&number, area)| {
             area.alias
@@ -575,6 +687,7 @@ impl State {
             packed,
             indexes,
             changes,
+            immediate,
         } = change;
         let table = Table::parse(&bytes)
             .map_err(|error| error.to_string())?
@@ -608,7 +721,7 @@ impl State {
         };
         let original_indexes = Arc::clone(&self.areas[&number].indexes);
         let area = self.areas.get_mut(&number).expect("checked area");
-        if area.buffering > 1 {
+        if area.buffering > 1 && !immediate {
             let buffer = match &mut area.buffered {
                 Some(buffer) => buffer,
                 empty @ None => {
@@ -686,6 +799,7 @@ pub(super) struct TableUpdate {
     pub(super) packed: bool,
     pub(super) indexes: Arc<[index::Index]>,
     pub(super) changes: buffering::Changes,
+    pub(super) immediate: bool,
 }
 
 #[derive(Clone, Debug)]

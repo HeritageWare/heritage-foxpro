@@ -242,6 +242,7 @@
     "data-environment-window": (s) => ({ x: Math.max(8, s.w - 368), y: Math.max(8, Math.min(480, s.h - 268)), w: Math.min(360, s.w - 16), h: Math.min(260, s.h - 16) }),
     "code-editor": (s) => ({ x: 88, y: 32, w: Math.min(720, s.w - 112), h: Math.min(460, s.h - 48) }),
     "browse-window": (s) => ({ x: 120, y: 72, w: Math.min(620, s.w - 144), h: Math.min(320, s.h - 96) }),
+    "live-form-window": (s) => ({ x: 110, y: 56, w: Math.min(540, s.w - 140), h: Math.min(400, s.h - 96) }),
     "data-session": (s) => ({ x: Math.max(8, s.w - 372), y: Math.max(8, Math.min(190, s.h - 268)), w: 360, h: 260 }),
     "document-view": (s) => ({ x: Math.max(8, s.w - 268), y: 8, w: 260, h: Math.min(380, s.h - 16) }),
     "table-designer": (s) => ({ x: 96, y: 40, w: Math.min(600, s.w - 120), h: Math.min(360, s.h - 56) }),

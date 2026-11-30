@@ -51,8 +51,13 @@
   const browseTitle = $("browse-title");
   const browseTable = $("browse-table");
   const browseStatus = $("browse-status");
+  const browseAppend = $("browse-append");
   const browsePrevious = $("browse-previous");
   const browseNext = $("browse-next");
+  const liveFormWindow = $("live-form-window");
+  const liveFormTitle = $("live-form-title");
+  const liveFormFrame = $("live-form-frame");
+  const liveFormPopout = $("live-form-popout");
   const doWindow = $("do-window");
   const doPicker = $("do-member");
   const dataSession = $("data-session");
@@ -878,8 +883,16 @@
   }
 
   $("new-project-file").addEventListener("click", () => {
+    const selectedType = newFile.querySelector('input[name="new-file-type"]:checked')?.value ?? "project";
     newFile.close();
-    showCreateProject();
+    if (selectedType === "project") {
+      showCreateProject();
+    } else if (project !== null) {
+      showNewMember(selectedType);
+    } else {
+      setStatus("Create or open a project first to add this file type.");
+      showCreateProject();
+    }
   });
   chooseDirectory.addEventListener("click", () => folderPicker?.postMessage(projectName.value));
   createProject.addEventListener("cancel", (event) => {
@@ -951,9 +964,9 @@
   });
 
   // Project → New File / Project Manager New…: creates a starter member and selects it in the tree.
-  const NEW_KIND = { Programs: "P", Forms: "K", "Free Tables": "D", Queries: "Q", "Text Files": "T",
+  const NEW_KIND = { Programs: "P", Forms: "K", Databases: "d", "Free Tables": "D", Queries: "Q", "Text Files": "T",
     Menus: "M", Reports: "R", "Class Libraries": "V" };
-  const NEW_STEM = { P: "program", K: "form", D: "table", Q: "query", T: "text", M: "menu", R: "report", V: "classlib" };
+  const NEW_STEM = { P: "program", K: "form", d: "database", D: "table", Q: "query", T: "text", M: "menu", R: "report", V: "classlib" };
 
   function inferNewKind() {
     if (selectedKey?.startsWith("kind:")) return NEW_KIND[selectedKey.slice(5)] ?? null;
@@ -974,9 +987,9 @@
     return `${stem}${index}.${extension}`;
   }
 
-  function showNewMember() {
+  function showNewMember(explicitKind = null) {
     if (project === null || creatingMember) return;
-    const inferred = inferNewKind();
+    const inferred = explicitKind ?? inferNewKind();
     if (inferred) newMemberKind.value = inferred;
     suggestedPath = suggestMemberPath();
     newMemberPath.value = suggestedPath;
@@ -1019,6 +1032,9 @@
       renderTree();
       if (match) selectNode(`file:${match.id}`);
       setStatus(`${path} added to the project.`);
+      if (match && option.value === "D") {
+        void openTableDesigner(match, id);
+      }
     } catch (error) {
       status(newMemberStatus, error.message, true);
     } finally {
@@ -1073,6 +1089,29 @@
     formSession.hidden = outputLink.hidden && !otherForms.childElementCount && clearEvents.hidden;
   }
 
+  function closeLiveFormWindow() {
+    if (liveFormWindow?.open) liveFormWindow.close();
+    if (liveFormFrame) liveFormFrame.src = "about:blank";
+  }
+
+  function showLiveFormWindow(url, titleText = "Form") {
+    if (!liveFormWindow || !liveFormFrame) return;
+    liveFormTitle.textContent = titleText;
+    liveFormPopout.href = url;
+    if (liveFormFrame.src !== url) liveFormFrame.src = url;
+    mdi().open(liveFormWindow, true);
+  }
+
+  window.addEventListener("message", (event) => {
+    if (event.data?.type === "heritage-form-closed") {
+      closeLiveFormWindow();
+    }
+  });
+
+  liveFormWindow?.addEventListener("close", () => {
+    if (liveFormFrame) liveFormFrame.src = "about:blank";
+  });
+
   function clearFormLinks() {
     outputLink.hidden = true;
     outputLink.removeAttribute("href");
@@ -1080,6 +1119,7 @@
     activeForms.clear();
     clearEvents.hidden = true;
     clearEvents.disabled = false;
+    closeLiveFormWindow();
     syncFormSession();
   }
 
@@ -1088,13 +1128,17 @@
     return `Open form ${index}`;
   }
 
-  function openActiveForms(urls, launchForm) {
+  function openActiveForms(urls, launchForm, name = "Form") {
     outputLink.hidden = !urls.length;
     if (urls.length) {
       outputLink.href = urls[0];
       outputLink.textContent = urls.length === 1 ? "Open interactive form" : formLabel(urls[0]);
+      if (!openForm && (!activeForms.has(urls[0]) || !liveFormWindow?.open)) {
+        showLiveFormWindow(urls[0], name);
+      }
     } else {
       outputLink.removeAttribute("href");
+      closeLiveFormWindow();
     }
     otherForms.replaceChildren();
     for (const [index, address] of urls.entries()) {
@@ -1117,7 +1161,7 @@
 
   function showActiveRun(result, name, launchForm) {
     const urls = (result.forms ?? [result.output]).map(formUrl);
-    openActiveForms(urls, launchForm);
+    openActiveForms(urls, launchForm, name);
     runOutput().textContent = result.programOutput ?? "";
     clearEvents.hidden = !result.waiting;
     clearEvents.disabled = false;
@@ -1217,11 +1261,21 @@
   }
 
   // Browse window ---------------------------------------------------------------------
+  let browseMeta = { alias: null, writable: false, total: 0, pageSize: 50 };
+
   function openBrowse(entry = selectedEntry()) {
     if (!entry?.available || entry.view !== "table") return;
-    browseOwner = { project, entry };
+    browseOwner = { kind: "project", project, entry };
     const stem = baseName(entry.name).replace(/\.[^.]*$/, "");
     browseTitle.textContent = stem.charAt(0).toUpperCase() + stem.slice(1).toLowerCase();
+    browseTable.replaceChildren();
+    showBrowse(0);
+  }
+
+  function openBrowseAlias(alias) {
+    if (!alias) return;
+    browseOwner = { kind: "alias", alias };
+    browseTitle.textContent = alias.charAt(0).toUpperCase() + alias.slice(1).toLowerCase();
     browseTable.replaceChildren();
     showBrowse(0);
   }
@@ -1235,33 +1289,117 @@
     mdi().open(browseWindow, false);
     browsePrevious.disabled = true;
     browseNext.disabled = true;
+    browseAppend.disabled = true;
     status(browseStatus, "Loading records…");
     try {
-      const query = new URLSearchParams({ project: owner.project, asset: owner.entry.id });
+      const query = owner.kind === "alias"
+        ? new URLSearchParams({ alias: owner.alias })
+        : new URLSearchParams({ project: owner.project, asset: owner.entry.id });
       const data = await requestJson(`/api/browse?${query}&start=${start}`, { signal });
       if (signal.aborted || browseOwner !== owner) return;
-      const [header, ...records] = data.text.slice(0, -1).split("\n").map((line) => line.split("\t"));
+      browseMeta = {
+        alias: data.alias ?? (owner.kind === "alias" ? owner.alias : null),
+        writable: Boolean(data.writable && (data.alias || owner.kind === "alias")),
+        total: data.total ?? 0,
+        pageSize: data.pageSize ?? 50,
+      };
       const head = document.createElement("thead");
       const headings = head.insertRow();
-      for (const field of header) {
-        const cell = element("th", field);
-        cell.scope = "col";
-        headings.append(cell);
-      }
       const body = document.createElement("tbody");
-      for (const [record, deleted, ...values] of records) {
-        const row = body.insertRow();
-        row.dataset.deleted = deleted;
-        row.append(element("td", record), element("td", deleted === "true" ? "*" : ""));
-        for (const value of values) row.append(element("td", value === "N" ? ".NULL." : value.slice(1)));
+
+      if (Array.isArray(data.fields) && Array.isArray(data.rows)) {
+        const delHeader = element("th", "", "browse-del-col");
+        delHeader.scope = "col";
+        delHeader.title = "Deletion mark";
+        headings.append(delHeader);
+        for (const field of data.fields) {
+          const cell = element("th", field.name);
+          cell.scope = "col";
+          cell.title = `${field.name} (${field.kind}${field.width ? `(${field.width}${field.decimals ? `,${field.decimals}` : ""})` : ""})`;
+          if (["N", "I", "F", "B", "Y"].includes(field.kind)) cell.classList.add("is-numeric");
+          headings.append(cell);
+        }
+        for (const record of data.rows) {
+          const row = body.insertRow();
+          row.dataset.recno = String(record.recno);
+          row.dataset.deleted = String(Boolean(record.deleted));
+          const delCell = document.createElement("td");
+          delCell.className = "browse-del-col";
+          const delBtn = document.createElement("button");
+          delBtn.type = "button";
+          delBtn.className = "browse-del-toggle";
+          delBtn.disabled = !browseMeta.writable;
+          delBtn.setAttribute("aria-label", `Toggle delete on record ${record.recno}`);
+          delBtn.textContent = record.deleted ? "■" : "";
+          delBtn.title = browseMeta.writable ? "Click to mark/unmark record for deletion" : "Read-only";
+          delBtn.addEventListener("click", async () => {
+            if (!browseMeta.writable || !browseMeta.alias) return;
+            try {
+              const res = await post("/api/browse/toggle-delete", `${browseMeta.alias}\n${record.recno}`);
+              row.dataset.deleted = String(Boolean(res.deleted));
+              delBtn.textContent = res.deleted ? "■" : "";
+              refreshSession();
+            } catch (error) {
+              status(browseStatus, error.message, true);
+            }
+          });
+          delCell.append(delBtn);
+          row.append(delCell);
+
+          data.fields.forEach((field, index) => {
+            const cell = document.createElement("td");
+            const isNum = ["N", "I", "F", "B", "Y"].includes(field.kind);
+            if (isNum) cell.classList.add("is-numeric");
+            const raw = record.values[index];
+            const display = raw === null ? ".NULL." : String(raw);
+            if (browseMeta.writable) {
+              const input = document.createElement("input");
+              input.type = "text";
+              input.className = isNum ? "browse-cell is-numeric" : "browse-cell";
+              input.value = display;
+              input.dataset.original = display;
+              input.setAttribute("aria-label", `${field.name} row ${record.recno}`);
+              input.addEventListener("change", async () => {
+                if (!browseMeta.alias || input.value === input.dataset.original) return;
+                try {
+                  await post("/api/browse/edit", `${browseMeta.alias}\n${record.recno}\n${field.name}\n${input.value}`);
+                  input.dataset.original = input.value;
+                  status(browseStatus, `Record ${browseStart + 1}–${Math.min(browseStart + data.pageSize, data.total)} of ${data.total} · Saved`);
+                  refreshSession();
+                } catch (error) {
+                  input.value = input.dataset.original;
+                  status(browseStatus, error.message, true);
+                }
+              });
+              cell.append(input);
+            } else {
+              cell.textContent = display;
+            }
+            row.append(cell);
+          });
+        }
+      } else {
+        const [header, ...records] = data.text.slice(0, -1).split("\n").map((line) => line.split("\t"));
+        for (const field of header) {
+          const cell = element("th", field);
+          cell.scope = "col";
+          headings.append(cell);
+        }
+        for (const [record, deleted, ...values] of records) {
+          const row = body.insertRow();
+          row.dataset.deleted = deleted;
+          row.append(element("td", record), element("td", deleted === "true" ? "*" : ""));
+          for (const value of values) row.append(element("td", value === "N" ? ".NULL." : value.slice(1)));
+        }
       }
       browseTable.replaceChildren(head, body);
       browseStart = data.start;
       browsePrevious.disabled = browseStart === 0;
       browseNext.disabled = browseStart + data.pageSize >= data.total;
+      browseAppend.disabled = !browseMeta.writable;
       status(browseStatus, data.total
-        ? `Record ${browseStart + 1}–${Math.min(browseStart + data.pageSize, data.total)} of ${data.total} · Read-only`
-        : "No records");
+        ? `Record ${browseStart + 1}–${Math.min(browseStart + data.pageSize, data.total)} of ${data.total}${browseMeta.writable ? "" : " · Read-only"}`
+        : browseMeta.writable ? "No records · Click Append (Ctrl+Y) to add one" : "No records");
       browsePrevious.dataset.start = Math.max(0, browseStart - data.pageSize);
       browseNext.dataset.start = browseStart + data.pageSize;
     } catch (error) {
@@ -1269,6 +1407,29 @@
     }
   }
 
+  async function appendBrowseRecord() {
+    if (!browseMeta.writable || !browseMeta.alias) return;
+    browseAppend.disabled = true;
+    try {
+      const res = await post("/api/browse/append", browseMeta.alias);
+      const lastPageStart = Math.floor(Math.max(0, res.recno - 1) / browseMeta.pageSize) * browseMeta.pageSize;
+      await showBrowse(lastPageStart);
+      refreshSession();
+      const addedInput = browseTable.querySelector(`tr[data-recno="${res.recno}"] input.browse-cell`);
+      addedInput?.focus();
+    } catch (error) {
+      status(browseStatus, error.message, true);
+      browseAppend.disabled = false;
+    }
+  }
+
+  browseAppend.addEventListener("click", appendBrowseRecord);
+  browseWindow.addEventListener("keydown", (event) => {
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === "y") {
+      event.preventDefault();
+      void appendBrowseRecord();
+    }
+  });
   browseWindow.addEventListener("close", () => browseRequest?.abort());
   for (const button of [browsePrevious, browseNext]) {
     button.addEventListener("click", () => showBrowse(Number(button.dataset.start)));
@@ -1315,15 +1476,15 @@
 
   function updateSessionDetails() {
     const area = sessionArea();
+    const dbPart = session.database ? `Database: ${session.database} · ` : "";
     sessionRecord.textContent = area
-      ? `Record: ${area.recno}/${area.reccount} · BOF: ${logical(area.bof)} · EOF: ${logical(area.eof)} · Fields: ${area.fields}${area.deleted ? " · Deleted" : ""}`
-      : session.areas.length ? "" : "No tables are open.";
+      ? `${dbPart}Record: ${area.recno}/${area.reccount} · BOF: ${logical(area.bof)} · EOF: ${logical(area.eof)} · Fields: ${area.fields}${area.deleted ? " · Deleted" : ""}`
+      : session.areas.length ? "" : `${dbPart}No tables are open.`;
     sessionRecord.title = area ? `Work area ${area.area} · ${area.alias}` : "";
     sessionPath.textContent = area?.path ?? "";
     sessionPath.title = sessionPath.textContent;
-    const table = sessionTable(area);
-    sessionBrowse.disabled = sessionBusy || !table;
-    sessionBrowse.title = area && !table ? "Add the table to the open project to browse it." : "";
+    sessionBrowse.disabled = sessionBusy || !area;
+    sessionBrowse.title = area ? `Browse ${area.alias}` : "";
     sessionCloseArea.disabled = sessionBusy || !area;
     sessionOpen.disabled = sessionDeleted.disabled = sessionBusy;
     aliasList.setAttribute("aria-busy", String(sessionBusy));
@@ -1391,8 +1552,8 @@
   }
 
   function browseAlias() {
-    const table = sessionTable(sessionArea());
-    if (table && !sessionBusy) openBrowse(table);
+    const area = sessionArea();
+    if (area && !sessionBusy) openBrowseAlias(area.alias);
   }
 
   function showOpenTable() {

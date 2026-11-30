@@ -100,6 +100,7 @@ pub(crate) fn new_file(
         b'P' => "prg",
         b'K' => "scx",
         b'D' => "dbf",
+        b'd' => "dbc",
         b'Q' => "qpr",
         b'T' => "txt",
         b'M' => "mnx",
@@ -137,6 +138,16 @@ pub(crate) fn new_file(
             (table, Some(memo))
         }
         b'D' => heritage_foxpro::dbf::create(&[("ID", b'N', 10, 0)])?,
+        b'd' => heritage_foxpro::dbf::create(&[
+            ("OBJECTID", b'I', 4, 0),
+            ("PARENTID", b'I', 4, 0),
+            ("OBJECTTYPE", b'C', 10, 0),
+            ("OBJECTNAME", b'M', 4, 0),
+            ("PROPERTY", b'M', 4, 0),
+            ("CODE", b'M', 4, 0),
+            ("RIINFO", b'C', 6, 0),
+            ("USER", b'M', 4, 0),
+        ])?,
         b'M' | b'R' | b'V' => {
             let (table, memo) = match kind {
                 b'M' => heritage_foxpro::menus::starter()?,
@@ -151,6 +162,7 @@ pub(crate) fn new_file(
     if let Some(memo) = memo {
         let extension = match kind {
             b'K' => "sct",
+            b'd' => "dct",
             b'M' => "mnt",
             b'R' => "frt",
             b'V' => "vct",

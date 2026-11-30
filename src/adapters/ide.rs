@@ -261,15 +261,37 @@ impl Workspace {
                 return Reply::new("application/json", self.catalog());
             }
             (&Method::Get, "/api/browse") => {
-                let Some((asset, start)) = query.rsplit_once("&start=") else {
+                let Some((target, start)) = query.rsplit_once("&start=") else {
                     return Reply::error(400, "Missing Browse page.");
                 };
-                let (Some((project, Some(asset))), Ok(start)) =
-                    (request_ids(asset, true), start.parse())
-                else {
+                let Ok(start) = start.parse::<usize>() else {
                     return Reply::error(400, "Invalid Browse selection.");
                 };
-                self.browse(project, asset, start)
+                if let Some(alias) = target.strip_prefix("alias=") {
+                    let alias = percent_decode(alias);
+                    if alias.is_empty() {
+                        return Reply::error(400, "Invalid Browse alias.");
+                    }
+                    self.browse_alias(&alias, start)
+                } else if let Some((project, Some(asset))) = request_ids(target, true) {
+                    self.browse(project, asset, start)
+                } else {
+                    return Reply::error(400, "Invalid Browse selection.");
+                }
+            }
+            (&Method::Post, "/api/browse/edit") => match action_body(request, origin, 16384) {
+                Ok(body) => self.browse_edit(&body),
+                Err(reply) => return reply,
+            },
+            (&Method::Post, "/api/browse/append") => match action_body(request, origin, 512) {
+                Ok(body) => self.browse_append(&body),
+                Err(reply) => return reply,
+            },
+            (&Method::Post, "/api/browse/toggle-delete") => {
+                match action_body(request, origin, 512) {
+                    Ok(body) => self.browse_toggle_delete(&body),
+                    Err(reply) => return reply,
+                }
             }
             (&Method::Get, "/api/project" | "/api/asset" | "/preview") => {
                 let Some(ids) = request_ids(query, route != "/api/project") else {
@@ -429,13 +451,23 @@ impl Workspace {
     }
 
     fn data_session_reply(&self) -> Reply {
-        let snapshot = self.command.data_session().snapshot();
+        let data_session = self.command.data_session();
+        let snapshot = data_session.snapshot();
+        let database = data_session
+            .active_database()
+            .and_then(|path| {
+                path.file_stem()
+                    .map(|stem| stem.to_string_lossy().into_owned())
+            })
+            .map_or_else(String::new, |name| {
+                format!(r#","database":{}"#, json(&name))
+            });
         let selected = snapshot
             .selected
             .as_deref()
             .map_or_else(|| "null".to_owned(), json);
         let mut out = format!(
-            r#"{{"deleted":{},"selected":{selected},"areas":["#,
+            r#"{{"deleted":{}{database},"selected":{selected},"areas":["#,
             snapshot.deleted
         );
         for (index, area) in snapshot.areas.iter().enumerate() {
@@ -469,8 +501,8 @@ impl Workspace {
             ("open", relative) if has_extension(Path::new(relative), "dbf") => {
                 let path = resolve(&self.root, &self.root, relative)
                     .ok_or("Expected a .dbf file within the workspace.")?;
-                let bytes = read_input(&path, MAX_DBF_BYTES)?;
-                data.open_free(&path.strip_prefix(&self.root)?.to_string_lossy(), &bytes)?;
+                let rel = path.strip_prefix(&self.root)?.to_string_lossy();
+                let _ = data.ensure_writable_alias(&path, &rel)?;
             }
             _ => return Err("Invalid data session action.".into()),
         }
@@ -988,6 +1020,15 @@ impl Workspace {
             return Err("Select a DBF table to browse.".into());
         }
         let path = member.path(&self.root)?;
+        let rel = path
+            .strip_prefix(&self.root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .into_owned();
+        let data = self.command.data_session();
+        if let Ok(alias) = data.ensure_writable_alias(&path, &rel) {
+            return self.browse_alias(&alias, start);
+        }
         let input = read_input(&path, MAX_DBF_BYTES)?;
         let table = dbf::Table::parse(&input)?;
         let total = table.record_count;
@@ -999,9 +1040,55 @@ impl Workspace {
         Ok(Reply::new(
             "application/json",
             format!(
-                r#"{{"start":{start},"total":{total},"pageSize":{PAGE_SIZE},"text":{}}}"#,
+                r#"{{"start":{start},"total":{total},"pageSize":{PAGE_SIZE},"writable":false,"text":{}}}"#,
                 json(&output.string()?)
             ),
+        ))
+    }
+
+    fn browse_alias(&self, alias: &str, start: usize) -> Result<Reply, Box<dyn Error>> {
+        const PAGE_SIZE: usize = 50;
+        let data = self.command.data_session();
+        let page = data.browse_page(alias, start, PAGE_SIZE)?;
+        Ok(Reply::new("application/json", describe_browse_page(&page)))
+    }
+
+    fn browse_edit(&mut self, body: &str) -> Result<Reply, Box<dyn Error>> {
+        let mut parts = body.splitn(4, '\n');
+        let [Some(alias), Some(recno), Some(field), Some(value)] =
+            [parts.next(), parts.next(), parts.next(), parts.next()]
+        else {
+            return Err("Expected alias, record number, field name, and value.".into());
+        };
+        let recno: usize = recno.parse()?;
+        let mut data = self.command.data_session();
+        data.edit_cell(alias, recno, field, value)?;
+        Ok(Reply::new("application/json", r#"{"ok":true}"#))
+    }
+
+    fn browse_append(&mut self, body: &str) -> Result<Reply, Box<dyn Error>> {
+        let alias = body.trim();
+        if alias.is_empty() {
+            return Err("Expected a table alias.".into());
+        }
+        let mut data = self.command.data_session();
+        let recno = data.append_blank_in(alias)?;
+        Ok(Reply::new(
+            "application/json",
+            format!(r#"{{"recno":{recno}}}"#),
+        ))
+    }
+
+    fn browse_toggle_delete(&mut self, body: &str) -> Result<Reply, Box<dyn Error>> {
+        let (alias, recno) = body
+            .split_once('\n')
+            .ok_or("Expected alias and record number.")?;
+        let recno: usize = recno.parse()?;
+        let mut data = self.command.data_session();
+        let deleted = data.toggle_delete_in(alias, recno)?;
+        Ok(Reply::new(
+            "application/json",
+            format!(r#"{{"deleted":{deleted}}}"#),
         ))
     }
 
@@ -1120,6 +1207,99 @@ fn describe_methods(object: &forms::Object) -> Result<String, String> {
     Ok(format!("[{names}]"))
 }
 
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn describe_browse_page(page: &heritage_foxpro::data_session::BrowsePage) -> String {
+    let mut tsv = String::from("recno\tdeleted");
+    for field in &page.fields {
+        tsv.push('\t');
+        tsv.push_str(&field.name);
+    }
+    tsv.push('\n');
+    for row in &page.rows {
+        let _ = write!(tsv, "{}\t{}", row.recno, row.deleted);
+        for val in &row.values {
+            tsv.push('\t');
+            match val {
+                None => tsv.push('N'),
+                Some(text) => {
+                    tsv.push('V');
+                    for ch in text.chars() {
+                        tsv.push(if matches!(ch, '\t' | '\r' | '\n') {
+                            ' '
+                        } else {
+                            ch
+                        });
+                    }
+                }
+            }
+        }
+        tsv.push('\n');
+    }
+    let mut out = format!(
+        r#"{{"alias":{},"writable":{},"start":{},"total":{},"pageSize":{},"fields":["#,
+        json(&page.alias),
+        page.writable,
+        page.start,
+        page.total,
+        page.page_size,
+    );
+    for (i, field) in page.fields.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(
+            out,
+            r#"{{"name":{},"kind":{},"width":{},"decimals":{}}}"#,
+            json(&field.name),
+            json(&field.kind.to_string()),
+            field.width,
+            field.decimals
+        );
+    }
+    out.push_str(r#"],"rows":["#);
+    for (i, row) in page.rows.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(
+            out,
+            r#"{{"recno":{},"deleted":{},"values":["#,
+            row.recno, row.deleted
+        );
+        for (j, value) in row.values.iter().enumerate() {
+            if j > 0 {
+                out.push(',');
+            }
+            match value {
+                None => out.push_str("null"),
+                Some(text) => out.push_str(&json(text)),
+            }
+        }
+        out.push_str("]}");
+    }
+    let _ = write!(out, r#"],"text":{}}}"#, json(&tsv));
+    out
+}
+
 fn describe_designer(designer: &Designer) -> Result<String, Box<dyn Error>> {
     let objects = designer.objects()?;
     let mut out = format!(
@@ -1143,15 +1323,23 @@ fn describe_designer(designer: &Designer) -> Result<String, Box<dyn Error>> {
             json(&object.base_class),
             describe_methods(object)?
         )?;
-        for (i, key) in ["left", "top", "width", "height", "caption"]
-            .into_iter()
-            .enumerate()
-        {
-            if i > 0 {
+        let mut emitted = std::collections::BTreeSet::new();
+        let mut first = true;
+        for key in ["left", "top", "width", "height", "caption"] {
+            if !first {
                 out.push(',');
             }
+            first = false;
+            emitted.insert(key.to_owned());
             let value = object.properties.get(key).map_or("", String::as_str);
             write!(out, r#""{key}":{}"#, json(value))?;
+        }
+        for (key, value) in &object.properties {
+            let lower = key.to_ascii_lowercase();
+            if emitted.insert(lower.clone()) {
+                out.push(',');
+                write!(out, r#"{}:{}"#, json(&lower), json(value))?;
+            }
         }
         out.push_str("}}");
     }
@@ -1813,7 +2001,7 @@ impl Reply {
             ("Referrer-Policy", "no-referrer"),
             (
                 "Content-Security-Policy",
-                "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self'; frame-src 'self'; frame-ancestors 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'",
+                "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self'; frame-src 'self' http://127.0.0.1:*; frame-ancestors 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'",
             ),
         ] {
             response

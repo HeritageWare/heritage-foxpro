@@ -1769,7 +1769,7 @@ impl<'a> Cursor<'a> {
             Some("DELETE") if matches!(self.tokens.get(1).map(|token| &token.value), Some(Token::Word(word)) if word == "FROM") => {
                 self.mutation()?
             }
-            Some("CREATE") if !self.starts_assignment() => self.create_table()?,
+            Some("CREATE") if !self.starts_assignment() => self.create_data()?,
             Some("APPEND") if !self.starts_assignment() => {
                 self.next += 1;
                 if !self.take_word("BLANK") {
@@ -2052,9 +2052,12 @@ impl<'a> Cursor<'a> {
         Ok(Command::Mutation(table, mutation))
     }
 
-    fn create_table(&mut self) -> Result<Command, Error> {
+    fn create_data(&mut self) -> Result<Command, Error> {
         let line = self.line();
         self.next += 1;
+        if self.take_word("DATABASE") {
+            return Ok(Command::CreateDatabase(self.filename()?));
+        }
         self.require("TABLE")?;
         let name = self.filename()?;
         let path = Expr {
