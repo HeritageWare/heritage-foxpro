@@ -86,7 +86,8 @@ OPEN DATABASE firstdb SHARED NOUPDATE VALIDATE
     let bytes = fs::read(&first).unwrap();
     let memo = fs::read(first.with_extension("dct")).unwrap();
     let table = dbf::Table::parse(&bytes).unwrap();
-    assert_eq!(table.table_flags, 0x06);
+    assert_eq!(table.table_flags, 0x07);
+    assert_eq!(table.record_count, 5);
     assert_eq!(
         table
             .fields
@@ -97,7 +98,7 @@ OPEN DATABASE firstdb SHARED NOUPDATE VALIDATE
             ("OBJECTID", 'I', 4),
             ("PARENTID", 'I', 4),
             ("OBJECTTYPE", 'C', 10),
-            ("OBJECTNAME", 'M', 4),
+            ("OBJECTNAME", 'C', 128),
             ("PROPERTY", 'M', 4),
             ("CODE", 'M', 4),
             ("RIINFO", 'C', 6),
@@ -105,6 +106,7 @@ OPEN DATABASE firstdb SHARED NOUPDATE VALIDATE
         ]
     );
     assert_eq!(table.validate_memo(&memo), Ok(()));
+    assert!(first.with_extension("dcx").is_file());
     assert!(dbc::parse(&bytes, &memo).unwrap().tables.is_empty());
     assert!(workspace.0.join("customers.dbf").is_file());
     workspace.run(&mut session, "CLOSE DATABASES ALL").unwrap();
@@ -152,8 +154,16 @@ fn database_creation_respects_scope_and_preserves_existing_files() {
     fs::write(&sidecar, b"unrelated memo").unwrap();
     assert!(create_database_file(&path).is_err());
     assert!(!path.exists());
+    assert!(!path.with_extension("dcx").exists());
     assert_eq!(fs::read(&sidecar).unwrap(), b"unrelated memo");
     fs::remove_file(&sidecar).unwrap();
+    let index = path.with_extension("DCX");
+    fs::write(&index, b"unrelated index").unwrap();
+    assert!(create_database_file(&path).is_err());
+    assert!(!path.exists());
+    assert!(!sidecar.exists());
+    assert_eq!(fs::read(&index).unwrap(), b"unrelated index");
+    fs::remove_file(index).unwrap();
     create_database_file(&path).unwrap();
     let original = fs::read(&path).unwrap();
     assert!(run("CREATE DATABASE existing").is_err());

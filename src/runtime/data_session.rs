@@ -2,11 +2,13 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::prg::{BEGINNING_OF_FILE, END_OF_FILE, Error, RECORD_OUT_OF_RANGE};
 use crate::dbf::Table;
+use crate::publication::{StagedFile, lock_for_write};
 
 pub(super) mod index;
 pub(super) mod storage;
@@ -60,7 +62,7 @@ pub(super) struct OpenDatabase {
     pub(super) metadata: Arc<crate::dbc::Database>,
 }
 
-/// Create an empty VFP database container and its DCT memo sidecar.
+/// Create an empty VFP database container with its DCT and DCX sidecars.
 ///
 /// The caller chooses the destination directory. Existing files are preserved.
 pub fn create_database_file(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -81,19 +83,48 @@ pub(super) fn create_database(path: &Path) -> Result<crate::dbc::Database, Strin
     {
         return Err("expected a .dbc file".into());
     }
-    let (mut bytes, memo) = crate::dbf::create(&[
-        ("OBJECTID", b'I', 4, 0),
-        ("PARENTID", b'I', 4, 0),
-        ("OBJECTTYPE", b'C', 10, 0),
-        ("OBJECTNAME", b'M', 4, 0),
-        ("PROPERTY", b'M', 4, 0),
-        ("CODE", b'M', 4, 0),
-        ("RIINFO", b'C', 6, 0),
-        ("USER", b'M', 4, 0),
-    ])?;
-    bytes[28] |= 0x04; // The DBF file is a DBC.
-    let metadata = crate::dbc::parse(&bytes, memo.as_deref().unwrap_or_default())?;
-    DiskTable::create_with_memo_extension(path.to_owned(), bytes, memo, "dct")?;
+    let (dbc, dct, dcx) = crate::dbc::starter()?;
+    let metadata = crate::dbc::parse(&dbc, &dct)?;
+    let directory = path.parent().ok_or("missing data directory")?;
+    if directory
+        .canonicalize()
+        .map_err(|error| error.to_string())?
+        != directory
+    {
+        return Err("data directory changed; reopen it".into());
+    }
+    let _lock = lock_for_write(directory, ".heritage-foxpro-data.lock")
+        .map_err(|error| error.to_string())?;
+    // Expose the container only after both sidecars are in place.
+    let files = [
+        (path.with_extension("dct"), dct),
+        (path.with_extension("dcx"), dcx),
+        (path.to_owned(), dbc),
+    ];
+    for (target, _) in &files {
+        if storage::sibling(target)?.is_some() {
+            return Err("a file with this database or sidecar name already exists".into());
+        }
+    }
+    let staged = files
+        .iter()
+        .map(|(_, bytes)| StagedFile::write(directory, bytes, None))
+        .collect::<std::io::Result<Vec<_>>>()
+        .map_err(|error| error.to_string())?;
+    for (index, (staged, (target, _))) in staged.iter().zip(&files).enumerate() {
+        if let Err(error) = fs::hard_link(&staged.0, target) {
+            let mut message = error.to_string();
+            for (published, _) in files[..index].iter().rev() {
+                if let Err(cleanup) = fs::remove_file(published) {
+                    message.push_str(&format!(
+                        "; could not remove {}: {cleanup}",
+                        published.display()
+                    ));
+                }
+            }
+            return Err(message);
+        }
+    }
     Ok(metadata)
 }
 

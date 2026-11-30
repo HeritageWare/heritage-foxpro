@@ -138,16 +138,21 @@ pub(crate) fn new_file(
             (table, Some(memo))
         }
         b'D' => heritage_foxpro::dbf::create(&[("ID", b'N', 10, 0)])?,
-        b'd' => heritage_foxpro::dbf::create(&[
-            ("OBJECTID", b'I', 4, 0),
-            ("PARENTID", b'I', 4, 0),
-            ("OBJECTTYPE", b'C', 10, 0),
-            ("OBJECTNAME", b'M', 4, 0),
-            ("PROPERTY", b'M', 4, 0),
-            ("CODE", b'M', 4, 0),
-            ("RIINFO", b'C', 6, 0),
-            ("USER", b'M', 4, 0),
-        ])?,
+        b'd' => {
+            let (dbc, dct, dcx) = heritage_foxpro::dbc::starter()?;
+            let _lock = lock_for_write(&parent, ".heritage-foxpro-data.lock")?;
+            return publish_edit(
+                root,
+                project,
+                project::Edit::Add { name: &name, kind },
+                None,
+                &[
+                    (target.with_extension("dct"), dct),
+                    (target.with_extension("dcx"), dcx),
+                    (target, dbc),
+                ],
+            );
+        }
         b'M' | b'R' | b'V' => {
             let (table, memo) = match kind {
                 b'M' => heritage_foxpro::menus::starter()?,
@@ -162,7 +167,6 @@ pub(crate) fn new_file(
     if let Some(memo) = memo {
         let extension = match kind {
             b'K' => "sct",
-            b'd' => "dct",
             b'M' => "mnt",
             b'R' => "frt",
             b'V' => "vct",
@@ -342,6 +346,33 @@ mod tests {
             fs::read(path).unwrap(),
             fs::read(path.with_extension("pjt")).unwrap(),
         )
+    }
+
+    #[test]
+    fn publishes_a_database_starter_and_preserves_conflicting_sidecars() {
+        let workspace = Workspace::new();
+        let root = &workspace.0;
+        let path = create(root, "test").unwrap();
+        let before = pair(&path);
+        let index = root.join("Sales.DCX");
+        fs::write(&index, b"existing index").unwrap();
+        assert!(new_file(root, &path, b'd', "sales.dbc").is_err());
+        assert_eq!(pair(&path), before);
+        assert_eq!(fs::read(&index).unwrap(), b"existing index");
+        assert!(!root.join("sales.dbc").exists());
+        assert!(!root.join("sales.dct").exists());
+
+        fs::remove_file(index).unwrap();
+        new_file(root, &path, b'd', "sales.dbc").unwrap();
+        let (dbc, dct, dcx) = heritage_foxpro::dbc::starter().unwrap();
+        assert_eq!(fs::read(root.join("sales.dbc")).unwrap(), dbc);
+        assert_eq!(fs::read(root.join("sales.dct")).unwrap(), dct);
+        assert_eq!(fs::read(root.join("sales.dcx")).unwrap(), dcx);
+        let (table, memo) = pair(&path);
+        let project = project::parse(&table, &memo).unwrap();
+        assert_eq!(project.entries.len(), 1);
+        assert_eq!(project.entries[0].kind, b'd');
+        assert_eq!(project.entries[0].name, "sales.dbc");
     }
 
     #[test]
