@@ -91,6 +91,77 @@ impl DataSession {
         })
     }
 
+    /// Ensure a workspace DBF file is open as a writable disk-backed work area
+    /// (loading its structural CDX if present) and return its alias.
+    pub fn ensure_writable_alias(
+        &self,
+        path: &std::path::Path,
+        relative: &str,
+    ) -> Result<String, String> {
+        let canonical = path.canonicalize().map_err(|err| err.to_string())?;
+        let (number, alias, area_snapshot, needs_cdx) = {
+            let mut data = self.lock();
+            if let Some((&num, existing)) = data.areas.iter().find(|(_, area)| {
+                area.disk
+                    .as_ref()
+                    .is_some_and(|disk| disk.path == canonical && disk.writable)
+            }) && let Some(alias) = &existing.alias
+            {
+                let needs = existing.table.table_flags & 1 != 0
+                    && !existing.indexes.iter().any(|idx| idx.compound);
+                if !needs {
+                    return Ok(alias.clone());
+                }
+                (num, alias.clone(), existing.clone(), true)
+            } else {
+                let bytes = crate::data_session::storage::read(&canonical)?;
+                let table = dbf::Table::parse(&bytes)
+                    .map_err(|error| format!("invalid DBF: {error}"))?
+                    .into_owned();
+                let disk = DiskTable::open(canonical.clone(), bytes, true)?;
+                let base = std::path::Path::new(relative)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("TABLE")
+                    .to_ascii_uppercase();
+                let mut alias = base.clone();
+                let mut suffix = 2usize;
+                while data.alias_number(&alias).is_some() {
+                    alias = format!("{base}_{suffix}");
+                    suffix += 1;
+                }
+                let number = data.free_number();
+                let mut area = WorkArea::new(Some(alias.clone()), table, data.deleted);
+                area.path = Some(relative.to_owned());
+                area.disk = Some(disk);
+                let needs = area.table.table_flags & 1 != 0;
+                let snapshot = area.clone();
+                data.areas.insert(number, area);
+                (number, alias, snapshot, needs)
+            }
+        };
+        if needs_cdx {
+            let program = syntax::parse("").map_err(|error| error.to_string())?;
+            let indexes = CommandSession::with_data_session(self.clone())
+                .with_runtime(
+                    "",
+                    &program,
+                    None,
+                    None,
+                    &mut std::io::sink(),
+                    None,
+                    |runtime| runtime.open_indexes(number, Arc::new(area_snapshot), 1),
+                )
+                .map_err(|error| error.message().to_owned())?;
+            let mut data = self.lock();
+            if let Some(area) = data.areas.get_mut(&number) {
+                area.indexes = indexes;
+            }
+        }
+        Ok(alias)
+    }
+
     /// Update a field in a one-based physical record and publish the change.
     /// Use `.NULL.` to clear a nullable field to NULL.
     pub fn edit_cell(

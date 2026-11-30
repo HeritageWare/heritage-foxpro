@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use heritage_foxpro::forms::{self, PropertyEdits};
 
-use super::paths::{read_input, scoped_path, sidecar};
+use super::paths::{has_extension, read_input, resolve, scoped_path, sidecar};
 
 use super::publication::{StagedFile, lock_for_write};
 
@@ -171,6 +171,50 @@ impl Designer {
         }
         let table = forms::delete_object(self.scx.clone(), row)?;
         self.publish(root, table, self.sct.clone())
+    }
+
+    pub(crate) fn add_cursor(
+        &mut self,
+        root: &Path,
+        table_path: &str,
+        alias: &str,
+    ) -> Result<(), Box<dyn Error>> {
+        if self.class_library {
+            return Err("DataEnvironment cursors belong to forms.".into());
+        }
+        if !forms::method_identifier(alias) || alias.contains('.') {
+            return Err("Enter a Visual FoxPro identifier for the cursor alias.".into());
+        }
+        if table_path.len() > 1024 || table_path.chars().any(char::is_control) {
+            return Err("Enter a single-line workspace table path up to 1024 bytes.".into());
+        }
+        let table = resolve(root, root, table_path)
+            .filter(|path| path.is_file() && has_extension(path, "dbf"))
+            .ok_or("Expected a .dbf file within the workspace.")?;
+        super::designer_assets::structure(&table)?;
+
+        let directory = self.path.parent().ok_or("Missing form folder.")?;
+        let common = directory
+            .ancestors()
+            .find(|path| table.starts_with(path))
+            .ok_or("The table and form must share the workspace.")?;
+        let levels = directory.strip_prefix(common)?.components().count();
+        let relative = table
+            .strip_prefix(common)?
+            .to_str()
+            .ok_or("Expected a UTF-8 table path.")?;
+        let mut source = "..\\".repeat(levels);
+        source.push_str(&relative.replace('/', "\\"));
+        let (scx, sct) = forms::add_data_environment_cursor(&self.scx, &self.sct, &source, alias)?;
+        self.publish(root, scx, sct)
+    }
+
+    pub(crate) fn remove_cursor(&mut self, root: &Path, alias: &str) -> Result<(), Box<dyn Error>> {
+        if self.class_library {
+            return Err("DataEnvironment cursors belong to forms.".into());
+        }
+        let (scx, sct) = forms::remove_data_environment_cursor(&self.scx, &self.sct, alias)?;
+        self.publish(root, scx, sct)
     }
 
     pub(crate) fn set_tab_order(

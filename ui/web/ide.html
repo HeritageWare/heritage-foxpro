@@ -303,6 +303,11 @@
           </div>
         </header>
         <div class="mdi-body data-environment-body">
+          <form id="data-environment-add-form" class="de-add-form">
+            <input id="data-environment-table-path" class="win-input" type="text" placeholder="customers.dbf" aria-label="Table path" autocomplete="off" spellcheck="false" required>
+            <input id="data-environment-alias" class="win-input" type="text" placeholder="Alias (optional)" aria-label="Cursor alias" autocomplete="off" spellcheck="false">
+            <button type="submit" class="win-button">Add Table</button>
+          </form>
           <p id="data-environment-empty" class="pane-empty" hidden>No bound cursors in the available form metadata.</p>
           <ul id="data-environment-cursors" role="list" aria-label="Bound cursors" hidden></ul>
         </div>
@@ -437,16 +442,25 @@
         </header>
         <div class="mdi-body dsg-body">
           <div class="win-tabs dsg-tabs" role="tablist" aria-label="Table Designer pages">
-            <button type="button" role="tab" aria-selected="true">Fields</button>
-            <button type="button" role="tab" aria-selected="false" disabled title="Index editing is pending">Indexes</button>
-            <button type="button" role="tab" aria-selected="false" disabled title="Table properties are pending">Table</button>
+            <button type="button" role="tab" data-td-tab="fields" aria-selected="true">Fields</button>
+            <button type="button" role="tab" data-td-tab="indexes" aria-selected="false" tabindex="-1">Indexes</button>
+            <button type="button" role="tab" data-td-tab="table" aria-selected="false" tabindex="-1">Table</button>
           </div>
           <div class="dsg-main">
-            <div class="dsg-grid-scroll">
+            <div class="dsg-grid-scroll" id="table-designer-fields-panel">
               <table id="table-designer-grid" class="dsg-grid" aria-label="Fields">
                 <thead><tr><th scope="col" class="dsg-pointer"><span class="sr-only">Current</span></th><th scope="col">Name</th><th scope="col">Type</th><th scope="col">Width</th><th scope="col">Decimal</th><th scope="col">NULL</th></tr></thead>
                 <tbody></tbody>
               </table>
+            </div>
+            <div class="dsg-grid-scroll" id="table-designer-indexes-panel" hidden>
+              <table id="table-designer-indexes" class="dsg-grid" aria-label="Indexes">
+                <thead><tr><th scope="col" class="dsg-pointer"><span class="sr-only">Current</span></th><th scope="col">Name</th><th scope="col">Type</th><th scope="col">Expression</th><th scope="col">Filter</th><th scope="col">Desc</th></tr></thead>
+                <tbody></tbody>
+              </table>
+            </div>
+            <div class="dsg-grid-scroll" id="table-designer-table-panel" hidden>
+              <dl id="table-designer-meta" class="dsg-table-info"></dl>
             </div>
             <div class="dsg-actions" role="group" aria-label="Field actions">
               <button type="button" id="table-designer-ok" class="win-button is-default">OK</button>
@@ -775,6 +789,7 @@
       <span id="designer-status" role="status"></span>
       <span id="code-status" role="status"></span>
     </span>
+    <span id="workspace-data-status" class="status-panel"></span>
     <span id="code-position" class="status-panel"></span>
     <span id="workspace-location" class="status-panel"></span>
     <span id="workspace-mode" class="status-panel status-mode">Ready</span>

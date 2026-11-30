@@ -1437,7 +1437,11 @@ fn post_local(origin: &str, endpoint: &str, body: &str) -> String {
 }
 
 fn form_caption(scx: &[u8], sct: &[u8]) -> String {
-    heritage_foxpro::forms::indexed_objects(scx, sct, false).unwrap()[0]
+    heritage_foxpro::forms::indexed_objects(scx, sct, false)
+        .unwrap()
+        .into_iter()
+        .find(|(_, object)| object.base_class.eq_ignore_ascii_case("form"))
+        .unwrap()
         .1
         .properties["caption"]
         .clone()
@@ -2411,20 +2415,33 @@ fn ide_creates_starter_files_and_edits_control_records_over_http() {
     assert!(new('T', "../escape.txt").starts_with("HTTP/1.1 422"));
     assert_eq!(fs::read(root.join("demo.pjx")).unwrap(), project_table);
 
-    let open = |action, body| designer_request(&origin, action, body);
+    let open = |action: &str, body: &str| designer_request(&origin, action, body);
     let opened = open("open", "0:1");
     assert!(opened.starts_with("HTTP/1.1 200"), "{opened}");
     assert!(opened.contains(r#""name":"Form1","objects":"#), "{opened}");
+    let find_row = |name: &str| {
+        forms::indexed_objects(&fs::read(&fresh).unwrap(), &fs::read(&memo).unwrap(), false)
+            .unwrap()
+            .into_iter()
+            .find(|(_, obj)| obj.name.eq_ignore_ascii_case(name))
+            .map(|(row, _)| row)
+            .unwrap()
+    };
+    let form_row = find_row("Form1");
     let label = open("control/add", "1\nlabel\n16\n20");
     assert!(label.starts_with("HTTP/1.1 200"), "{label}");
+    let label1_row = find_row("Label1");
     assert!(
-        label.contains(r#""selectedRow":2"#) && label.contains(r#""tabIndex":1"#),
+        label.contains(&format!(r#""selectedRow":{label1_row}"#))
+            && label.contains(r#""tabIndex":1"#),
         "{label}"
     );
     let text = open("control/add", "1\ntextbox\n22\n45");
     assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+    let text1_row = find_row("Text1");
     assert!(
-        text.contains(r#""selectedRow":3"#) && text.contains(r#""name":"Text1""#),
+        text.contains(&format!(r#""selectedRow":{text1_row}"#))
+            && text.contains(r#""name":"Text1""#),
         "{text}"
     );
     let second_label = open("control/add", "1\nlabel\n20\n80");
@@ -2432,17 +2449,30 @@ fn ide_creates_starter_files_and_edits_control_records_over_http() {
         second_label.contains(r#""name":"Label2""#),
         "{second_label}"
     );
-    let reordered = open("tab-order", "1\n3,4,2");
+    let label2_row = find_row("Label2");
+    let reordered = open(
+        "tab-order",
+        &format!("1\n{text1_row},{label2_row},{label1_row}"),
+    );
     assert!(reordered.starts_with("HTTP/1.1 200"), "{reordered}");
     let objects =
         forms::indexed_objects(&fs::read(&fresh).unwrap(), &fs::read(&memo).unwrap(), false)
             .unwrap();
-    assert_eq!(objects[1].1.properties["tabindex"], "3");
-    assert_eq!(objects[2].1.properties["tabindex"], "1");
-    assert_eq!(objects[3].1.properties["tabindex"], "2");
-    assert!(open("tab-order", "1\n3,3").starts_with("HTTP/1.1 422"));
-    assert!(open("control/delete", "1\n1").starts_with("HTTP/1.1 422"));
-    let deleted = open("control/delete", "1\n2");
+    let prop_of = |name: &str| {
+        objects
+            .iter()
+            .find(|(_, obj)| obj.name.eq_ignore_ascii_case(name))
+            .unwrap()
+            .1
+            .properties["tabindex"]
+            .clone()
+    };
+    assert_eq!(prop_of("Label1"), "3");
+    assert_eq!(prop_of("Text1"), "1");
+    assert_eq!(prop_of("Label2"), "2");
+    assert!(open("tab-order", &format!("1\n{text1_row},{text1_row}")).starts_with("HTTP/1.1 422"));
+    assert!(open("control/delete", &format!("1\n{form_row}")).starts_with("HTTP/1.1 422"));
+    let deleted = open("control/delete", &format!("1\n{label1_row}"));
     assert!(
         deleted.starts_with("HTTP/1.1 200") && !deleted.contains("\"Label1\""),
         "{deleted}"
@@ -2451,7 +2481,7 @@ fn ide_creates_starter_files_and_edits_control_records_over_http() {
     assert!(
         dbf::Table::parse(&bytes)
             .unwrap()
-            .record(2)
+            .record(label1_row)
             .unwrap()
             .deleted
     );

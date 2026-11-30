@@ -6,6 +6,16 @@
   let pointerReleased = Promise.resolve();
   let releasePointer;
 
+  function notifyParentMeta() {
+    if (window.self === window.top) return;
+    document.body.classList.add("is-embedded");
+    const client = document.querySelector("main.window > .client");
+    if (!client) return;
+    const title = document.getElementById("form-title")?.textContent || document.title;
+    const { width, height } = client.getBoundingClientRect();
+    window.parent.postMessage({ type: "heritage-form-meta", title, width, height }, "*");
+  }
+
   // Blurring an editor can send its change before the same pointer gesture clicks a button.
   document.addEventListener("pointerdown", (event) => {
     if (event.isPrimary && !releasePointer) {
@@ -60,13 +70,14 @@
       const preserveDraft = focused?.matches(textEditor) && focused.value !== focused.defaultValue
         && (focused !== matchingControl(current, source) || focused.value !== submittedValue);
       current.replaceWith(updated);
+      notifyParentMeta();
       if (updated.hasAttribute("data-form-closed")) {
         window.webkit?.messageHandlers?.formClosed?.postMessage("closed");
         window.parent?.postMessage({ type: "heritage-form-closed" }, "*");
         return;
       }
-      const editing = source.hasAttribute("data-form-input") || source.hasAttribute("data-form-select");
-      const replacement = matchingControl(updated, editing || preserveDraft ? focused ?? source : source);
+      const restoreFocus = source.matches("main, [data-form-input], [data-form-select]") || preserveDraft;
+      const replacement = matchingControl(updated, restoreFocus ? focused ?? source : source);
       if (replacement && !replacement.disabled) {
         replacement.focus();
         if (preserveDraft && replacement.matches(textEditor) && !replacement.readOnly) {
@@ -93,6 +104,13 @@
       current.removeAttribute("aria-busy");
     }
   }
+
+  window.addEventListener("message", (event) => {
+    if (window.self === window.top || event.source !== window.parent
+        || event.data?.type !== "heritage-form-request-close") return;
+    const main = document.querySelector("main.window");
+    if (main) dispatch(main, "close");
+  });
 
   document.addEventListener("change", (event) => {
     const select = event.target.closest("select[data-form-select]");
@@ -124,4 +142,5 @@
     else if (button.dataset.move) dispatch(button, `move:${button.dataset.move}`);
     else dispatch(button, `click:${button.dataset.vfpName}`);
   });
+  notifyParentMeta();
 })();

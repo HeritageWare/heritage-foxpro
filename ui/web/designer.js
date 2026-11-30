@@ -15,6 +15,7 @@
   const dataEnvironmentWindow = document.getElementById("data-environment-window");
   const dataEnvironmentTitle = document.getElementById("data-environment-title");
   const dataEnvironmentEmpty = document.getElementById("data-environment-empty");
+  const cursorAddForm = document.getElementById("data-environment-add-form");
   const cursorList = document.getElementById("data-environment-cursors");
   const closeButton = document.getElementById("designer-close");
   const editValue = document.getElementById("property-value");
@@ -28,6 +29,10 @@
   const tabOrderList = document.getElementById("tab-order-list");
   const tabOrderStatus = document.getElementById("tab-order-status");
   const geometry = ["left", "top", "width", "height"];
+  const resizeCursors = {
+    nw: "nwse-resize", n: "ns-resize", ne: "nesw-resize", e: "ew-resize",
+    se: "nwse-resize", s: "ns-resize", sw: "nesw-resize", w: "ew-resize",
+  };
   const captionClasses = new Set(["form", "label", "commandbutton", "checkbox", "optionbutton", "page", "header"]);
   const controlSourceClasses = new Set(["checkbox", "combobox", "editbox", "listbox", "optiongroup", "spinner", "textbox"]);
   const listClasses = new Set(["combobox", "listbox"]);
@@ -311,6 +316,8 @@
     syncEditBar();
     markSet();
     for (const button of controlTools) button.disabled = !state || busy;
+    for (const element of cursorAddForm?.elements ?? []) element.disabled = busy;
+    for (const button of cursorList.querySelectorAll("button")) button.disabled = busy;
     state?.notify();
     announce();
   }
@@ -390,24 +397,47 @@
     );
   }
 
+  function previewColor(value) {
+    if (!/^\s*\d+\s*,\s*\d+\s*,\s*\d+\s*$/.test(value)) return "";
+    const rgb = value.split(",").map(Number);
+    return rgb.every((component) => component <= 255) ? `rgb(${rgb.join(", ")})` : "";
+  }
+
   function repaint() {
     if (!state.page) return;
+    const client = state.page.querySelector(".client");
     for (const object of state.objects) {
+      const isForm = object === state.objects[0];
       for (const node of nodes(object)) {
+        const style = (isForm ? client : node).style;
         for (const [key, value] of state.changes.get(object.row) ?? []) {
           if (geometry.includes(key) && /^-?\d+$/.test(value)) {
-            if (object !== state.objects[0]) node.style[key] = `${value}px`;
-            else if (key === "width" || key === "height") {
-              node.parentElement.querySelector(".client").style[key] = `${value}px`;
-              if (key === "width") node.parentElement.style.width = `${value}px`;
+            if (!isForm || key === "width" || key === "height") {
+              style[key] = `${value}px`;
             }
+            if (isForm && key === "width") node.parentElement.style.width = `${value}px`;
           } else if (key === "caption") {
             const caption = value.replaceAll("\\<", "");
             if (node.classList.contains("checkbox")) {
               node.querySelector("span")?.replaceChildren(document.createTextNode(caption));
             } else {
-              node.textContent = caption;
+              (node.querySelector(".form-title-caption") ?? node).textContent = caption;
             }
+          } else if (key === "backcolor" || key === "forecolor") {
+            const color = previewColor(value);
+            if (color) style[key === "backcolor" ? "backgroundColor" : "color"] = color;
+          } else if (key === "fontbold") {
+            if (/^(\.T\.|T|TRUE|1)$/i.test(value.trim())) style.fontWeight = "bold";
+            else if (/^(\.F\.|F|FALSE|0)$/i.test(value.trim())) style.fontWeight = "normal";
+          } else if (key === "fontname" && value.trim()) {
+            style.fontFamily = `${JSON.stringify(value.trim())}, "MS Sans Serif", Tahoma, Arial, sans-serif`;
+          } else if (key === "fontsize" && /^\d+$/.test(value.trim())) {
+            const size = Number(value);
+            if (size > 0 && size <= 512) style.fontSize = `${size}pt`;
+          } else if (key === "visible") {
+            const visibility = isForm ? node.parentElement.style : style;
+            if (/^(\.F\.|F|FALSE|0)$/i.test(value.trim())) visibility.opacity = "0.55";
+            else if (/^(\.T\.|T|TRUE|1)$/i.test(value.trim())) visibility.opacity = "";
           }
         }
         const marked = state.selection.has(object);
@@ -415,13 +445,21 @@
         node.style.outlineOffset = "-1px";
       }
     }
-    if (!state.handle) return;
+    if (!state.handles) return;
     const [node] = nodes(state.selected);
-    const canResize = node && state.selected !== state.objects[0] && state.selection.size === 1;
-    state.handle.hidden = !canResize;
-    if (canResize) {
-      state.handle.style.left = `${node.offsetLeft + node.offsetWidth - 3}px`;
-      state.handle.style.top = `${node.offsetTop + node.offsetHeight - 3}px`;
+    const canResize = node && state.selected !== state.objects[0] && state.selection.size === 1
+      && node.offsetWidth > 0 && node.offsetHeight > 0
+      && node.offsetLeft < client.clientWidth && node.offsetLeft + node.offsetWidth > 0
+      && node.offsetTop < client.clientHeight && node.offsetTop + node.offsetHeight > 0;
+    for (const [direction, handle] of state.handles) {
+      handle.hidden = !canResize;
+      if (!canResize) continue;
+      const horizontal = direction.includes("w") ? 0 : direction.includes("e") ? 1 : 0.5;
+      const vertical = direction.includes("n") ? 0 : direction.includes("s") ? 1 : 0.5;
+      const left = node.offsetLeft + Math.round(horizontal * node.offsetWidth) - 3;
+      const top = node.offsetTop + Math.round(vertical * node.offsetHeight) - 3;
+      handle.style.left = `${Math.max(0, Math.min(client.clientWidth - 6, left))}px`;
+      handle.style.top = `${Math.max(0, Math.min(client.clientHeight - 6, top))}px`;
     }
   }
 
@@ -494,6 +532,31 @@
     state.changes.set(object.row, changes);
   }
 
+  function addCaptionButtons(page) {
+    const bar = page.querySelector("main > .titlebar");
+    if (!bar) return;
+    const caption = page.createElement("span");
+    caption.className = "form-title-caption";
+    caption.replaceChildren(...bar.childNodes);
+    Object.assign(caption.style, { flex: "1", minWidth: "0", overflow: "hidden", textOverflow: "ellipsis" });
+    const buttons = page.createElement("span");
+    buttons.className = "form-win-buttons";
+    buttons.setAttribute("aria-hidden", "true");
+    Object.assign(buttons.style, { display: "flex", flex: "none", gap: "2px", pointerEvents: "none" });
+    for (const glyph of ["—", "□", "×"]) {
+      const button = page.createElement("span");
+      button.textContent = glyph;
+      Object.assign(button.style, {
+        boxSizing: "border-box", display: "grid", placeItems: "center", width: "18px", height: "16px",
+        border: "1px solid", borderColor: "#fff #454545 #454545 #fff",
+        background: "#d4d0c8", color: "#161616", font: "bold 12px/1 Arial, sans-serif",
+      });
+      buttons.append(button);
+    }
+    Object.assign(bar.style, { display: "flex", alignItems: "center", gap: "6px", padding: "2px 3px 2px 6px" });
+    bar.append(caption, buttons);
+  }
+
   function preview() {
     state.page = null;
     const owner = state;
@@ -502,6 +565,12 @@
     hitArea.className = "designer-hit-area";
     hitArea.setAttribute("aria-hidden", "true");
     hitArea.addEventListener("pointerdown", (event) => startDrag(event, frame, hitArea));
+    hitArea.addEventListener("pointermove", (event) => {
+      if (hitArea.hasPointerCapture(event.pointerId)) return;
+      const rect = frame.getBoundingClientRect();
+      const target = state?.page?.elementFromPoint(event.clientX - rect.left, event.clientY - rect.top);
+      hitArea.style.cursor = !state?.tool && resizeCursors[target?.dataset.resizeHandle] || "";
+    });
     // Double-clicking an object opens its Code window, like the VFP 9 Form Designer.
     hitArea.addEventListener("dblclick", (event) => {
       if (event.button === 0) codeWindow();
@@ -521,17 +590,29 @@
         note(page.body?.textContent.trim() || "Form canvas unavailable.", true);
         return;
       }
+      const client = page.querySelector(".client");
+      if (!client) {
+        note("Form canvas unavailable.", true);
+        return;
+      }
       state.page = page;
       page.body.style.userSelect = "none";
-      state.handle = page.createElement("div");
-      Object.assign(state.handle.style, {
-        position: "absolute", width: "6px", height: "6px", background: "#000",
-        border: "0", cursor: "nwse-resize", zIndex: "100", touchAction: "none",
-      });
-      const client = page.querySelector(".client");
+      addCaptionButtons(page);
+      state.handles = new Map(Object.entries(resizeCursors).map(([direction, cursor]) => {
+        const handle = page.createElement("div");
+        handle.className = "designer-resize-handle";
+        handle.dataset.resizeHandle = direction;
+        handle.setAttribute("aria-hidden", "true");
+        Object.assign(handle.style, {
+          position: "absolute", width: "6px", height: "6px", background: "#000",
+          border: "0", cursor, zIndex: "100", touchAction: "none",
+        });
+        return [direction, handle];
+      }));
+      state.handle = state.handles.get("se");
       client.style.backgroundImage = "radial-gradient(circle, #000000 0.5px, transparent 0.75px)";
       client.style.backgroundSize = "8px 8px";
-      client.append(state.handle);
+      client.append(...state.handles.values());
       repaint();
     });
     frame.src = `/preview?${state.query}`;
@@ -551,7 +632,7 @@
       return;
     }
     const target = state.page.elementFromPoint(event.clientX - rect.left, event.clientY - rect.top);
-    const resizing = target === state.handle;
+    const resizing = target === state.handle ? "se" : target?.dataset.resizeHandle;
     const node = resizing ? nodes(state.selected)[0] : target?.closest("[data-vfp-name]");
     const object = resizing ? state.selected
       : node ? state.objects.find((item) => nodes(item).includes(node)) : state.objects[0];
@@ -583,8 +664,19 @@
       moved = true;
       const limit = (value, min) => Math.max(min, Math.min(16384, value));
       if (resizing) {
-        change(object, "width", String(limit(width + dx, 1)));
-        change(object, "height", String(limit(height + dy, 1)));
+        const resize = (edge, position, size, delta, positionKey, sizeKey) => {
+          if (resizing.includes(edge)) {
+            const end = position + size;
+            const minimum = Math.max(-16384, end - 16384);
+            const next = Math.max(minimum, Math.min(end - 1, limit(position + delta, -16384)));
+            change(object, positionKey, String(next));
+            change(object, sizeKey, String(end - next));
+          } else {
+            change(object, sizeKey, String(limit(size + delta, 1)));
+          }
+        };
+        if (/[ew]/.test(resizing)) resize("w", left, width, dx, "left", "width");
+        if (/[ns]/.test(resizing)) resize("n", top, height, dy, "top", "height");
       } else {
         change(object, "left", String(limit(left + dx, -16384)));
         change(object, "top", String(limit(top + dy, -16384)));
@@ -618,21 +710,36 @@
 
     for (const cursor of state.cursors ?? []) {
       const item = addCursor(cursor.alias, cursor.source);
+      if (!item) continue;
+      item.editable = true;
       for (const field of cursor.fields ?? []) addField(item, typeof field === "string" ? field : field.name);
     }
     for (const object of state.objects) {
       const binding = /^([a-z_]\w*)\s*(?:\.|->)\s*([a-z_]\w*)$/i.exec(propertyText(object, "controlsource"));
-      if (binding) addField(addCursor(binding[1]), binding[2]);
+      if (binding) {
+        const cursor = state.cursors == null ? addCursor(binding[1]) : cursors.get(binding[1].toLowerCase());
+        addField(cursor, binding[2]);
+      }
     }
     return [...cursors.values()];
   }
 
   function renderDataEnvironment() {
     const cursors = boundCursors();
-    cursorList.replaceChildren(...cursors.map(({ alias, source, fields }) => {
+    cursorList.replaceChildren(...cursors.map(({ alias, source, fields, editable }) => {
       const item = document.createElement("li");
       const heading = document.createElement("strong");
       heading.append(svgIcon("table-dbf"), alias);
+      if (editable) {
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.className = "win-button de-remove-cursor";
+        remove.textContent = "Remove";
+        remove.setAttribute("aria-label", `Remove ${alias}`);
+        remove.disabled = state.busy;
+        remove.addEventListener("click", () => editDataEnvironment("remove", alias, `${alias} removed.`));
+        heading.append(remove);
+      }
       item.append(heading);
       if (source && source.toLowerCase() !== alias.toLowerCase()) {
         const filename = document.createElement("span");
@@ -661,6 +768,32 @@
     dataEnvironmentEmpty.hidden = cursors.length > 0;
     cursorList.hidden = cursors.length === 0;
   }
+
+  async function editDataEnvironment(action, body, message) {
+    if (!state || state.busy) return false;
+    const selected = state.selected;
+    if (ownsMethod(window.codeEditor.method)) {
+      window.codeEditor.close();
+      if (window.codeEditor.active) return false;
+    }
+    const done = await edit(`/api/designer/data-environment/${action}`, body);
+    if (!done) return false;
+    state.selected = done.kept.find((object) => object.name === selected.name && object.class === selected.class)
+      ?? state.objects[0];
+    state.selection = new Set(done.kept.length ? done.kept : [state.selected]);
+    refreshSelection();
+    note(message);
+    return true;
+  }
+
+  cursorAddForm?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const tablePath = cursorAddForm.querySelector("#data-environment-table-path, [name='tablePath']")?.value.trim();
+    const alias = cursorAddForm.querySelector("#data-environment-alias, [name='alias']")?.value.trim()
+      || tablePath?.split(/[\\/]/).at(-1).replace(/\.dbf$/i, "");
+    if (!tablePath || !alias) return;
+    if (await editDataEnvironment("add", `${tablePath}\n${alias}`, `${alias} added.`)) cursorAddForm.reset();
+  });
 
   function openDataEnvironment() {
     if (!dialog.open || !state) return;

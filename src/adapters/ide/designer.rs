@@ -4,11 +4,12 @@ use std::collections::BTreeSet;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 
+use heritage_foxpro::prg::CommandSession;
 use heritage_foxpro::prg::debugger::{Action, Debugger, Snapshot};
 use heritage_foxpro::{dbf, forms, menus, reports as report_format};
 
 use super::{Designer, Reply, Workspace, describe_methods, json};
-use crate::application::designer_assets;
+use crate::application::designer_assets::{self, IndexKind, IndexTag, TableStructure};
 use crate::application::paths::{has_extension, read_input, resolve};
 use crate::application::program::{MAX_PRG_BYTES, debugger_host};
 use crate::application::source_editor::decode_source;
@@ -74,7 +75,30 @@ impl Workspace {
     }
 
     fn table_designer_open(&mut self, body: &str) -> Result<Reply, Box<dyn Error>> {
-        let path = if let Some(relative) = body
+        let path = if let Some(alias) = body
+            .strip_prefix("alias\n")
+            .or_else(|| body.strip_prefix("alias\r\n"))
+        {
+            let alias = alias.trim_end_matches(['\r', '\n']);
+            let data = self.command.data_session();
+            let area = data
+                .snapshot()
+                .areas
+                .into_iter()
+                .find(|area| area.alias.eq_ignore_ascii_case(alias))
+                .ok_or("Unknown table alias.")?;
+            // DBF() reports the physical path even when USE named a DBC member.
+            let mut path = Vec::new();
+            CommandSession::with_data_session(data)
+                .execute(&format!("?? DBF({})", area.area), &mut path)?;
+            let path = String::from_utf8(path)?;
+            let relative = if Path::new(&path).is_absolute() {
+                self.relative(Path::new(&path))?
+            } else {
+                &path
+            };
+            self.table_path(relative)?
+        } else if let Some(relative) = body
             .strip_prefix("path\n")
             .or_else(|| body.strip_prefix("path\r\n"))
         {
@@ -84,41 +108,60 @@ impl Workspace {
         };
         Ok(table_reply(
             self.relative(&path)?,
-            &designer_assets::structure(&path)?,
+            &designer_assets::open_structure(&self.root, &path)?,
         ))
     }
 
     fn table_designer_save(&self, body: &str) -> Result<Reply, Box<dyn Error>> {
         let mut lines = body.lines();
         let path = self.table_path(lines.next().ok_or("Missing table path.")?)?;
-        let columns = lines
-            .map(|line| {
+        let mut fields = Vec::new();
+        let mut indexes = Vec::new();
+        let mut sync_indexes = false;
+        for line in lines {
+            if line == "INDEX_SYNC" {
+                sync_indexes = true;
+            } else if line.starts_with("INDEX|") && line.split('|').count() != 5 {
+                let [_, name, kind, expression, filter, descending] = columns::<6>(line)?;
+                let kind = match kind.to_ascii_lowercase().as_str() {
+                    "regular" => IndexKind::Regular,
+                    "unique" => IndexKind::Unique,
+                    "candidate" => IndexKind::Candidate,
+                    "binary" => IndexKind::Binary,
+                    _ => return Err("Expected a Regular, Unique, Candidate or Binary tag.".into()),
+                };
+                indexes.push(IndexTag {
+                    name: name.to_owned(),
+                    kind,
+                    expression: expression.to_owned(),
+                    filter: filter.to_owned(),
+                    descending: table_flag(descending, "descending")?,
+                });
+                sync_indexes = true;
+            } else {
                 let [name, kind, width, decimals, nullable] = columns::<5>(line)?;
                 let &[kind] = kind.as_bytes() else {
                     return Err("Expected a field type.".into());
                 };
-                let nullable = match nullable {
-                    "true" | "1" => true,
-                    "false" | "0" => false,
-                    _ => return Err("Expected a boolean nullable flag.".into()),
-                };
-                Ok(dbf::ColumnSpec {
+                fields.push(dbf::ColumnSpec {
                     name: name.into(),
                     kind,
                     width: width.parse()?,
                     decimals: decimals.parse()?,
-                    nullable,
-                })
-            })
-            .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+                    nullable: table_flag(nullable, "nullable")?,
+                });
+            }
+        }
         let relative = self.relative(&path)?;
-        let fields = designer_assets::save_structure(
+        let table = designer_assets::save_structure(
+            &self.root,
             &path,
             relative,
-            &columns,
+            &fields,
+            sync_indexes.then_some(indexes.as_slice()),
             &self.command.data_session(),
         )?;
-        Ok(table_reply(relative, &fields))
+        Ok(table_reply(relative, &table))
     }
 
     fn menu_designer_open(&mut self, body: &str) -> Result<Reply, Box<dyn Error>> {
@@ -657,20 +700,45 @@ fn cursor_table<'a>(
         .find_map(|directory| resolve(root, directory, &filename).filter(|path| path.is_file()))
 }
 
-fn table_reply(path: &str, fields: &[dbf::ColumnSpec]) -> Reply {
-    let fields = array(fields.iter().map(|field| {
+fn table_flag(value: &str, name: &str) -> Result<bool, Box<dyn Error>> {
+    match value {
+        "true" | "1" => Ok(true),
+        "false" | "0" => Ok(false),
+        _ => Err(format!("Expected a boolean {name} flag.").into()),
+    }
+}
+
+fn table_reply(path: &str, table: &TableStructure) -> Reply {
+    let fields = array(table.fields.iter().map(|field| {
         format!(
-            r#"{{"name":{},"kind":"{}","width":{},"decimals":{},"nullable":{}}}"#,
+            r#"{{"name":{},"kind":{},"width":{},"decimals":{},"nullable":{}}}"#,
             json(&field.name),
-            char::from(field.kind),
+            json(&char::from(field.kind).to_string()),
             field.width,
             field.decimals,
             field.nullable,
         )
     }));
+    let indexes = array(table.indexes.iter().map(|tag| {
+        format!(
+            r#"{{"name":{},"type":{},"expression":{},"filter":{},"descending":{}}}"#,
+            json(&tag.name),
+            json(tag.kind.name()),
+            json(&tag.expression),
+            json(&tag.filter),
+            tag.descending,
+        )
+    }));
     Reply::new(
         "application/json",
-        format!(r#"{{"path":{},"fields":{fields}}}"#, json(path)),
+        format!(
+            r#"{{"path":{},"fields":{fields},"recordCount":{},"codePage":{},"hasMemo":{},"hasCdx":{},"indexes":{indexes}}}"#,
+            json(path),
+            table.record_count,
+            table.code_page,
+            table.has_memo,
+            table.has_cdx,
+        ),
     )
 }
 
@@ -784,5 +852,200 @@ impl ReferenceSearch {
                 ));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::application::program::CommandTables;
+
+    struct TestTable(PathBuf);
+
+    impl TestTable {
+        fn new(name: &str) -> Self {
+            let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
+                "heritage-foxpro-table-designer-{name}-{}",
+                std::process::id()
+            ));
+            fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+
+        fn workspace(&self) -> Workspace {
+            Workspace::open(super::super::Args {
+                root: Some(self.0.clone()),
+                open: None,
+                port: 0,
+            })
+            .unwrap()
+        }
+
+        fn write(&self, companies: &[&[u8]]) {
+            let (bytes, _) = dbf::create(&[("COMPANY", b'C', 24, 0)]).unwrap();
+            let mut editor = dbf::Editor::new(bytes).unwrap();
+            for company in companies {
+                let row = editor.append_blank().unwrap();
+                editor.set(row, "COMPANY", company, false).unwrap();
+            }
+            fs::write(self.0.join("people.dbf"), editor.finish()).unwrap();
+        }
+    }
+
+    impl Drop for TestTable {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn table_designer_opens_disk_table_by_alias_and_reports_metadata() {
+        let table = TestTable::new("alias");
+        table.write(&[b"Alpha", b"Bravo"]);
+        let mut workspace = table.workspace();
+        let mut host = CommandTables::new(&table.0, &table.0);
+        workspace
+            .command
+            .execute_with_host(
+                "USE people ALIAS customers",
+                &mut host,
+                &mut std::io::sink(),
+            )
+            .unwrap();
+        let reply = workspace
+            .table_designer_open("alias\r\nCuStOmErS\r\n")
+            .unwrap();
+        assert_eq!(
+            reply.body,
+            r#"{"path":"people.dbf","fields":[{"name":"COMPANY","kind":"C","width":24,"decimals":0,"nullable":false}],"recordCount":2,"codePage":1252,"hasMemo":false,"hasCdx":false,"indexes":[]}"#
+        );
+        assert!(workspace.table_designer_open("alias\nmissing").is_err());
+
+        let (container, _) = dbf::create(&[
+            ("OBJECTID", b'I', 4, 0),
+            ("PARENTID", b'I', 4, 0),
+            ("OBJECTTYPE", b'C', 10, 0),
+            ("OBJECTNAME", b'C', 20, 0),
+            ("PATH", b'C', 20, 0),
+        ])
+        .unwrap();
+        let mut editor = dbf::Editor::new(container).unwrap();
+        let row = editor.append_blank().unwrap();
+        editor
+            .set(row, "OBJECTID", &1_i32.to_le_bytes(), false)
+            .unwrap();
+        editor.set(row, "OBJECTTYPE", b"Table", false).unwrap();
+        editor.set(row, "OBJECTNAME", b"directory", false).unwrap();
+        editor.set(row, "PATH", b"people.dbf", false).unwrap();
+        fs::write(table.0.join("catalog.dbc"), editor.finish()).unwrap();
+        workspace
+            .command
+            .execute_with_host(
+                "USE\nOPEN DATABASE catalog\nUSE catalog!directory ALIAS members",
+                &mut host,
+                &mut std::io::sink(),
+            )
+            .unwrap();
+        assert_eq!(
+            workspace
+                .table_designer_open("alias\nmembers")
+                .unwrap()
+                .body,
+            reply.body
+        );
+    }
+
+    #[test]
+    fn table_designer_saves_extended_fields_and_syncs_structural_cdx() {
+        let table = TestTable::new("extended");
+        table.write(&[b"Bravo", b"Alpha"]);
+        let mut workspace = table.workspace();
+        let fields = "people.dbf\nCOMPANY|C|24|0|false\nSTAMP|T|8|0|true\nRATIO|B|8|18|false\nSCORE|F|20|18|false\nNOTES|V|30|0|true";
+        let reply = workspace
+            .table_designer_save(&format!(
+                "{fields}\nINDEX_SYNC\nINDEX|COMPANY|Regular|UPPER(COMPANY)||false"
+            ))
+            .unwrap();
+        let expected_tag = r#""indexes":[{"name":"COMPANY","type":"Regular","expression":"UPPER(COMPANY)","filter":"","descending":false}]"#;
+        assert!(reply.body.contains(expected_tag));
+        let bytes = fs::read(table.0.join("people.dbf")).unwrap();
+        let parsed = dbf::Table::parse(&bytes).unwrap();
+        assert_eq!(parsed.marker, 0x32);
+        assert_eq!(parsed.table_flags & 1, 1);
+        assert_eq!(
+            parsed
+                .fields
+                .iter()
+                .map(|field| (field.kind, field.width, field.decimals))
+                .collect::<Vec<_>>(),
+            [
+                (b'C', 24, 0),
+                (b'T', 8, 0),
+                (b'B', 8, 18),
+                (b'F', 20, 18),
+                (b'V', 30, 0)
+            ]
+        );
+        assert_eq!(
+            reply.body,
+            workspace
+                .table_designer_open("path\npeople.dbf")
+                .unwrap()
+                .body
+        );
+        let mut file_host = CommandTables::new(&table.0, &table.0);
+        let mut session = heritage_foxpro::prg::CommandSession::default();
+        let mut output = Vec::new();
+        session
+            .execute_with_host(
+                "USE people\nSET ORDER TO COMPANY\nSEEK 'ALPHA'\n? RECNO(), FOUND()",
+                &mut file_host,
+                &mut output,
+            )
+            .unwrap();
+        assert_eq!(output, b"\r\n2 .T.");
+        assert_eq!(
+            reply.body,
+            workspace.table_designer_save(fields).unwrap().body
+        );
+        let reply = workspace
+            .table_designer_save(&format!("{fields}\nINDEX_SYNC"))
+            .unwrap();
+        assert!(reply.body.contains(r#""hasCdx":false,"indexes":[]"#));
+        assert!(!table.0.join("people.cdx").exists());
+        let bytes = fs::read(table.0.join("people.dbf")).unwrap();
+        assert_eq!(bytes[28] & 1, 0);
+    }
+
+    #[test]
+    fn table_designer_rejects_duplicate_candidate_keys_without_publishing() {
+        let table = TestTable::new("duplicate");
+        table.write(&[b"Alpha", b"ALPHA"]);
+        let workspace = table.workspace();
+        let path = table.0.join("people.dbf");
+        let before = fs::read(&path).unwrap();
+        let fields = "people.dbf\nCOMPANY|C|24|0|false\nRATIO|B|8|5|false";
+        let result = workspace.table_designer_save(&format!(
+            "{fields}\nINDEX|COMPANY|Candidate|UPPER(COMPANY)||false"
+        ));
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("Uniqueness of index COMPANY")
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(!path.with_extension("cdx").exists());
+        let reply = workspace
+            .table_designer_save(&format!(
+                "{fields}\nINDEX|COMPANY|Unique|UPPER(COMPANY)|COMPANY <> 'Bravo'|true"
+            ))
+            .unwrap();
+        assert!(reply.body.contains(
+            r#"{"name":"COMPANY","type":"Unique","expression":"UPPER(COMPANY)","filter":"COMPANY <> 'Bravo'","descending":true}"#
+        ));
     }
 }

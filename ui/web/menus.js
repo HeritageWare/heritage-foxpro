@@ -103,6 +103,7 @@
       if (action === "copy") return selection;
       if (action === "select-all") return Boolean(editable(target) || target?.matches?.("pre, [role=log]"));
       if (action === "cut" || action === "clear") return Boolean(editable(target) && selection);
+      if (action === "undo" || action === "redo") return Boolean(editable(target) && target.value.length > 0);
       return Boolean(editable(target));
     }
     if (action.startsWith("window:") || action.startsWith("theme:")) return true;

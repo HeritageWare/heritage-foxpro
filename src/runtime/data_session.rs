@@ -268,42 +268,6 @@ impl DataSession {
             .map(drop)
     }
 
-    /// Ensure a workspace DBF file is open as a writable disk-backed work area and return its alias.
-    pub fn ensure_writable_alias(
-        &self,
-        path: &std::path::Path,
-        relative: &str,
-    ) -> Result<String, String> {
-        let canonical = path.canonicalize().map_err(|err| err.to_string())?;
-        let mut data = self.lock();
-        if let Some((_, existing)) = data.areas.iter().find(|(_, area)| {
-            area.disk
-                .as_ref()
-                .is_some_and(|disk| disk.path == canonical && disk.writable)
-        }) && let Some(alias) = &existing.alias
-        {
-            return Ok(alias.clone());
-        }
-        let bytes = storage::read(&canonical)?;
-        let table = Table::parse(&bytes)
-            .map_err(|error| format!("invalid DBF: {error}"))?
-            .into_owned();
-        let disk = DiskTable::open(canonical.clone(), bytes, true)?;
-        let base = file_alias(relative);
-        let mut alias = base.clone();
-        let mut suffix = 2usize;
-        while data.alias_number(&alias).is_some() {
-            alias = format!("{base}_{suffix}");
-            suffix += 1;
-        }
-        let number = data.free_number();
-        let mut area = WorkArea::new(Some(alias.clone()), table, data.deleted);
-        area.path = Some(relative.to_owned());
-        area.disk = Some(disk);
-        data.areas.insert(number, area);
-        Ok(alias)
-    }
-
     /// Migrate a scoped DBF schema and refresh any open writable images.
     #[doc(hidden)]
     pub fn rewrite_structure(

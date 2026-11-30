@@ -30,6 +30,9 @@ const LIVE_STYLE: &str = r#"
 .form-win-close:active { border-color: #454545 #fff #fff #454545; }
 .textbox:enabled, .editbox:enabled { background-color: #fff; color: #161616; }
 .commandbutton:enabled { color: #161616; }
+body.is-embedded { margin: 0; padding: 0; background: #f0f0f0; overflow: hidden; }
+body.is-embedded .window { border: 0; border-radius: 0; box-shadow: none; margin: 0; }
+body.is-embedded .form-title { display: none; }
 </style>
 "#;
 const STYLE: &str = r#"

@@ -4,11 +4,12 @@
 //! topics “Table File Structure”, “Visual FoxPro System Capacities” and “Code
 //! Pages Supported by Visual FoxPro”. Row order and raw field bytes are
 //! preserved. Index, database, and memo sidecars are never opened.
-//! Variable-length fields and Blob storage are outside this profile.
+//! Varchar fields use the VFP variable-length bitmap in otherwise packed records.
 
 mod edit;
+pub use super::cdx_keys as cdx;
 pub(crate) use edit::create_with_nullable;
-pub use edit::{ColumnSpec, Editor, FieldSpec, append_memo, create, migrate};
+pub use edit::{ColumnSpec, Editor, FieldSpec, append_memo};
 
 use std::borrow::Cow;
 use std::fmt;
@@ -22,12 +23,288 @@ const MAX_DESCRIPTORS: usize = 255;
 const MAX_RECORDS: u32 = 1_000_000_000;
 const MAX_FILE_SIZE: u64 = 2 * 1024 * 1024 * 1024;
 const NULLABLE: u8 = 0x02;
+const MAX_EDIT_BYTES: usize = 128 * 1024 * 1024;
 
 pub(crate) fn read_memo(bytes: &[u8], pointer: &[u8]) -> Result<String, &'static str> {
     if pointer == [0; 4] {
         super::memo::Blocks::optional(bytes)?;
     }
     edit::read_memo(bytes, pointer)
+}
+
+/// Create an empty VFP free table and its memo sidecar when required.
+pub fn create(fields: &[FieldSpec<'_>]) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
+    validate_extended(fields)?;
+    if fields.iter().any(|field| field.1 == b'V') {
+        create_varchar(fields, &[])
+    } else {
+        edit::create(fields)
+    }
+}
+
+fn validate_extended(fields: &[FieldSpec<'_>]) -> Result<(), String> {
+    for &(name, kind, width, decimals) in fields {
+        let valid = match kind {
+            b'T' => width == 8 && decimals == 0,
+            b'B' => width == 8 && decimals <= 18,
+            b'F' => (1..=20).contains(&width) && decimals <= 18,
+            b'V' => (1..=254).contains(&width) && decimals == 0,
+            _ => true,
+        };
+        if !valid {
+            return Err(format!("invalid width or precision for {name}"));
+        }
+    }
+    Ok(())
+}
+
+fn create_varchar(
+    fields: &[FieldSpec<'_>],
+    nullable: &[bool],
+) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
+    let mut storage = fields.to_vec();
+    let mut bitmap_bits = 0;
+    for (index, (_, kind, _, _)) in storage.iter_mut().enumerate() {
+        bitmap_bits += usize::from(nullable.get(index) == Some(&true));
+        if *kind == b'V' {
+            *kind = b'C';
+            bitmap_bits += 1;
+        }
+    }
+    let (mut bytes, memo) = edit::create_with_nullable(&storage, &[])?;
+    if fields.len() >= MAX_DESCRIPTORS {
+        return Err("invalid number of fields".into());
+    }
+    bytes[0] = 0x32;
+    let bitmap_at = HEADER_SIZE + fields.len() * DESCRIPTOR_SIZE;
+    let old_width = u16::from_le_bytes([bytes[10], bytes[11]]);
+    let old_header = u16::from_le_bytes([bytes[8], bytes[9]]);
+    let bitmap_width = bitmap_bits.div_ceil(8) as u16;
+    let width = old_width
+        .checked_add(bitmap_width)
+        .ok_or("record width exceeded")?;
+    bytes[8..10].copy_from_slice(&(old_header + DESCRIPTOR_SIZE as u16).to_le_bytes());
+    bytes[10..12].copy_from_slice(&width.to_le_bytes());
+    for (index, field) in fields.iter().enumerate() {
+        let at = HEADER_SIZE + index * DESCRIPTOR_SIZE;
+        bytes[at + 11] = field.1;
+        if nullable.get(index) == Some(&true) {
+            bytes[at + 18] = NULLABLE;
+        }
+    }
+    let mut bitmap = [0; DESCRIPTOR_SIZE];
+    bitmap[..10].copy_from_slice(b"_NullFlags");
+    bitmap[11] = b'0';
+    bitmap[12..16].copy_from_slice(&u32::from(old_width).to_le_bytes());
+    bitmap[16] = bitmap_width as u8;
+    bitmap[18] = 5;
+    bytes.splice(bitmap_at..bitmap_at, bitmap);
+    Table::parse(&bytes).map_err(|err| err.to_string())?;
+    Ok((bytes, memo))
+}
+
+/// Rewrite a packed table and migrate fields matched by case-insensitive name.
+pub fn migrate(bytes: &[u8], columns: &[ColumnSpec]) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
+    let specs: Vec<_> = columns
+        .iter()
+        .map(|field| (field.name.as_str(), field.kind, field.width, field.decimals))
+        .collect();
+    validate_extended(&specs)?;
+    let old = Table::parse(bytes).map_err(|err| err.to_string())?;
+    if old.marker == 0x32
+        || specs.iter().any(|field| field.1 == b'V')
+        || old
+            .fields
+            .iter()
+            .any(|field| fixed_binary(field.kind) && field.flags & 4 != 0)
+    {
+        return migrate_extended(&old, bytes, columns, &specs);
+    }
+    let storage: Vec<_> = columns
+        .iter()
+        .cloned()
+        .map(|mut field| {
+            if uses_descriptor_precision(&field) {
+                field.decimals = 0;
+            }
+            field
+        })
+        .collect();
+    let (mut replacement, memo) = edit::migrate(bytes, &storage)?;
+    for (index, field) in columns
+        .iter()
+        .enumerate()
+        .filter(|(_, field)| uses_descriptor_precision(field))
+    {
+        replacement[HEADER_SIZE + index * DESCRIPTOR_SIZE + 17] = field.decimals;
+    }
+    Ok((replacement, memo))
+}
+
+fn uses_descriptor_precision(field: &ColumnSpec) -> bool {
+    field.kind == b'B' || field.kind == b'Y' && field.decimals == 4
+}
+
+fn fixed_binary(kind: u8) -> bool {
+    matches!(kind, b'I' | b'Y' | b'B' | b'T')
+}
+
+fn migrate_extended(
+    old: &Table<'_>,
+    bytes: &[u8],
+    columns: &[ColumnSpec],
+    specs: &[FieldSpec<'_>],
+) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
+    if old.marker == 0x31
+        || old.fields.iter().any(|field| {
+            field.autoincrement.is_some() || field.flags & 4 != 0 && !fixed_binary(field.kind)
+        })
+    {
+        return Err("unsupported DBF schema for structure editing".into());
+    }
+    for &(name, kind, width, decimals) in specs {
+        let valid = match kind {
+            b'C' => (1..=254).contains(&width) && decimals == 0,
+            b'N' => (1..=20).contains(&width),
+            b'L' => width == 1 && decimals == 0,
+            b'D' => width == 8 && decimals == 0,
+            b'Y' => width == 8 && matches!(decimals, 0 | 4),
+            b'M' | b'I' | b'G' | b'P' => width == 4 && decimals == 0,
+            b'B' | b'F' | b'T' | b'V' => true,
+            _ => false,
+        };
+        if !valid {
+            return Err(format!("invalid width or precision for {name}"));
+        }
+    }
+    let nullable: Vec<_> = columns.iter().map(|field| field.nullable).collect();
+    let (mut replacement, memo) = if specs.iter().any(|field| field.1 == b'V') {
+        create_varchar(specs, &nullable)?
+    } else {
+        edit::create_with_nullable(specs, &nullable)?
+    };
+    let header = usize::from(u16::from_le_bytes([replacement[8], replacement[9]]));
+    replacement[1..4].copy_from_slice(&bytes[1..4]);
+    replacement[header - BACKLINK_SIZE..header].copy_from_slice(old.backlink());
+    replacement[28] |= old.table_flags & 5;
+    replacement[29] = old.code_page_mark;
+    for (index, column) in columns.iter().enumerate() {
+        if let Some(field) = old.fields.iter().find(|field| {
+            field.kind == column.kind && field.name.eq_ignore_ascii_case(&column.name)
+        }) {
+            replacement[HEADER_SIZE + index * DESCRIPTOR_SIZE + 18] |= field.flags & 4;
+        }
+    }
+    // Read the new descriptors before adding the migrated records.
+    let layout = Table::parse(&replacement).map_err(|err| err.to_string())?;
+    let width = layout.record_width;
+    let bitmap = layout.bitmap_offset;
+    let fields = layout.fields;
+    let size = width
+        .checked_mul(old.record_count)
+        .and_then(|size| size.checked_add(header + 1))
+        .filter(|&size| size <= MAX_EDIT_BYTES)
+        .ok_or("table size limit exceeded")?;
+    replacement.resize(size, 0);
+    replacement[4..8].copy_from_slice(&bytes[4..8]);
+    replacement[size - 1] = 0x1a;
+    let pairs: Vec<_> = fields
+        .iter()
+        .map(|target| {
+            let source = old
+                .fields
+                .iter()
+                .find(|field| field.name.eq_ignore_ascii_case(&target.name));
+            (source, target)
+        })
+        .collect();
+    for (row, record) in replacement[header..size - 1]
+        .chunks_exact_mut(width)
+        .zip(old.records())
+    {
+        row[0] = record.bytes[0];
+        for &(source, target) in &pairs {
+            migrate_field(row, bitmap, &record, source, target)?;
+        }
+    }
+    Ok((replacement, memo))
+}
+
+fn migrate_field(
+    row: &mut [u8],
+    bitmap: Option<usize>,
+    record: &Record<'_>,
+    source: Option<&Field>,
+    target: &Field,
+) -> Result<(), String> {
+    let span = target.offset..target.offset + target.width;
+    match target.kind {
+        b'L' => row[target.offset] = b'F',
+        b'C' | b'D' | b'N' | b'F' => row[span.clone()].fill(b' '),
+        b'V' => set_bit(row, bitmap, target.length_bit)?,
+        _ => {}
+    }
+    let Some(source) = source else { return Ok(()) };
+    let value = record.value(source).map_err(|err| err.to_string())?;
+    if value == Value::Null {
+        return set_bit(row, bitmap, target.null_bit);
+    }
+    match (source.kind, target.kind, value) {
+        (b'C' | b'V', b'C' | b'V', Value::Bytes(raw)) => {
+            let raw = if source.kind == b'C' && target.kind == b'V' {
+                raw.trim_ascii_end()
+            } else {
+                raw
+            };
+            let len = raw.len().min(target.width);
+            row[span.start..span.start + len].copy_from_slice(&raw[..len]);
+            if let Some(bit) = target.length_bit {
+                if len == target.width {
+                    let at = bitmap.ok_or("missing Varchar bitmap")?;
+                    row[at + bit / 8] &= !(1 << (bit % 8));
+                } else {
+                    row[span.end - 1] = len as u8;
+                }
+            }
+        }
+        (b'N' | b'F', b'N' | b'F', Value::Bytes(raw)) => {
+            let raw = std::str::from_utf8(raw)
+                .map_err(|err| err.to_string())?
+                .trim();
+            if !raw.is_empty() {
+                let formatted;
+                let value = if source.decimals == target.decimals {
+                    raw
+                } else {
+                    let value = raw.parse::<f64>().map_err(|err| err.to_string())?;
+                    formatted = format!(
+                        "{value:.precision$}",
+                        precision = usize::from(target.decimals)
+                    );
+                    &formatted
+                };
+                let start = span
+                    .end
+                    .checked_sub(value.len())
+                    .filter(|&start| start >= span.start)
+                    .ok_or_else(|| format!("value exceeds the width of {}", target.name))?;
+                row[start..span.end].copy_from_slice(value.as_bytes());
+            }
+        }
+        (old, new, _) if old == new => {
+            row[span].copy_from_slice(&record.bytes[source.offset..source.offset + source.width]);
+        }
+        _ => return Err(format!("incompatible type change for {}", target.name)),
+    }
+    Ok(())
+}
+
+fn set_bit(row: &mut [u8], bitmap: Option<usize>, bit: Option<usize>) -> Result<(), String> {
+    let (Some(bitmap), Some(bit)) = (bitmap, bit) else {
+        return Err("field is not nullable".into());
+    };
+    row[bitmap + bit / 8] |= 1 << (bit % 8);
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +361,7 @@ pub struct Field {
     index: usize,
     offset: usize,
     null_bit: Option<usize>,
+    length_bit: Option<usize>,
     autoincrement: Option<Autoincrement>,
 }
 
@@ -144,7 +422,7 @@ impl<'a> Table<'a> {
             .get(..HEADER_SIZE)
             .ok_or(Error::InvalidHeader("truncated file header"))?;
         let marker = header[0];
-        if !matches!(marker, 0x30 | 0x31) {
+        if !matches!(marker, 0x30..=0x32) {
             return Err(Error::UnsupportedVersion(marker));
         }
         let table_flags = header[28];
@@ -196,7 +474,8 @@ impl<'a> Table<'a> {
 
         let mut fields = Vec::with_capacity(descriptors.len());
         let mut next_offset = 1;
-        let mut nullable_count = 0usize;
+        let mut bitmap_bits = 0usize;
+        let mut has_varchar = false;
         let mut bitmap_offset = None;
         let descriptor_count = descriptors.len();
         for (index, descriptor) in descriptors.iter().enumerate() {
@@ -236,8 +515,8 @@ impl<'a> Table<'a> {
                 }
                 if !name.eq_ignore_ascii_case(b"_NullFlags")
                     || index + 1 != descriptor_count
-                    || nullable_count == 0
-                    || width != nullable_count.div_ceil(8)
+                    || bitmap_bits == 0
+                    || width != bitmap_bits.div_ceil(8)
                 {
                     return Err(invalid("invalid hidden null bitmap"));
                 }
@@ -264,6 +543,7 @@ impl<'a> Table<'a> {
             };
             let expected_width = match kind {
                 b'C' | b'N' | b'F' => width,
+                b'V' if marker == 0x32 && width <= 254 && decimals == 0 => width,
                 b'L' => 1,
                 b'I' | b'M' | b'G' | b'P' => 4,
                 b'Y' | b'B' | b'D' | b'T' => 8,
@@ -272,9 +552,15 @@ impl<'a> Table<'a> {
             if width != expected_width {
                 return Err(invalid("incorrect width for the field type"));
             }
+            let length_bit = (kind == b'V').then(|| {
+                has_varchar = true;
+                let bit = bitmap_bits;
+                bitmap_bits += 1;
+                bit
+            });
             let null_bit = (flags & NULLABLE != 0).then(|| {
-                let bit = nullable_count;
-                nullable_count += 1;
+                let bit = bitmap_bits;
+                bitmap_bits += 1;
                 bit
             });
             fields.push(Field {
@@ -288,10 +574,14 @@ impl<'a> Table<'a> {
                 index,
                 offset,
                 null_bit,
+                length_bit,
                 autoincrement,
             });
         }
-        if nullable_count != 0 && bitmap_offset.is_none() {
+        if marker == 0x32 && !has_varchar {
+            return Err(Error::UnsupportedVersion(marker));
+        }
+        if bitmap_bits != 0 && bitmap_offset.is_none() {
             return Err(Error::InvalidHeader("missing hidden null bitmap"));
         }
         if next_offset != record_width {
@@ -497,6 +787,20 @@ impl<'a> Record<'a> {
                     _ => return Err(Error::InvalidLogical(byte)),
                 })
             }
+            b'V' => {
+                let bit = field.length_bit.ok_or(Error::InvalidField)?;
+                let bitmap = self.bitmap_offset.ok_or(Error::InvalidField)?;
+                let len = if self.bytes[bitmap + bit / 8] & (1 << (bit % 8)) == 0 {
+                    raw.len()
+                } else {
+                    let length = usize::from(raw[raw.len() - 1]);
+                    if length >= raw.len() {
+                        return Err(Error::InvalidField);
+                    }
+                    length
+                };
+                Value::Bytes(&raw[..len])
+            }
             _ => Value::Bytes(raw),
         })
     }
@@ -505,6 +809,76 @@ impl<'a> Record<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dbf_varchar_migration_preserves_value_lengths_and_null_bits() {
+        let (mut bytes, _) = create_varchar(
+            &[("NAME", b'V', 4, 0), ("CODE", b'V', 2, 0)],
+            &[true, false],
+        )
+        .unwrap();
+        let header = usize::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+        bytes.truncate(header);
+        bytes[4..8].copy_from_slice(&2_u32.to_le_bytes());
+        // NAME's length bit precedes its NULL bit. CODE uses the next length bit.
+        bytes.extend_from_slice(b" AB \x03XY\x01*    Z\x01\x06\x1a");
+        let table = Table::parse(&bytes).unwrap();
+        assert_eq!(
+            table.record(0).unwrap().value(&table.fields[0]),
+            Ok(Value::Bytes(b"AB "))
+        );
+        assert_eq!(
+            table.record(0).unwrap().value(&table.fields[1]),
+            Ok(Value::Bytes(b"XY"))
+        );
+        assert_eq!(
+            table.record(1).unwrap().value(&table.fields[0]),
+            Ok(Value::Null)
+        );
+        assert_eq!(
+            table.record(1).unwrap().value(&table.fields[1]),
+            Ok(Value::Bytes(b"Z"))
+        );
+        let mut columns: Vec<_> = table.fields.iter().map(ColumnSpec::from).rev().collect();
+        columns[0].width = 1;
+        let (migrated, _) = migrate(&bytes, &columns).unwrap();
+        let table = Table::parse(&migrated).unwrap();
+        assert_eq!(table.marker, 0x32);
+        assert_eq!(
+            table.record(0).unwrap().value(&table.fields[0]),
+            Ok(Value::Bytes(b"X"))
+        );
+        assert_eq!(
+            table.record(0).unwrap().value(&table.fields[1]),
+            Ok(Value::Bytes(b"AB "))
+        );
+        let deleted = table.record(1).unwrap();
+        assert!(deleted.deleted);
+        assert_eq!(deleted.value(&table.fields[1]), Ok(Value::Null));
+    }
+
+    #[test]
+    fn dbf_create_validates_extended_field_width_and_precision() {
+        let (bytes, _) = create(&[
+            ("T", b'T', 8, 0),
+            ("B", b'B', 8, 18),
+            ("F", b'F', 1, 0),
+            ("V", b'V', 254, 0),
+        ])
+        .unwrap();
+        assert_eq!(Table::parse(&bytes).unwrap().marker, 0x32);
+        for (kind, width, decimals) in [
+            (b'T', 7, 0),
+            (b'T', 8, 1),
+            (b'B', 8, 19),
+            (b'F', 21, 0),
+            (b'F', 4, 3),
+            (b'V', 255, 0),
+            (b'V', 10, 1),
+        ] {
+            assert!(create(&[("BAD", kind, width, decimals)]).is_err());
+        }
+    }
 
     #[test]
     fn memo_validation_distinguishes_empty_sidecars_from_truncated_headers() {

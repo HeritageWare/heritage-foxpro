@@ -601,6 +601,9 @@ pub fn starter() -> Result<(Vec<u8>, Vec<u8>), String> {
     starter_for(false)
 }
 
+const DATA_ENVIRONMENT: &str = "Dataenvironment";
+const DATA_ENVIRONMENT_PROPERTIES: &str = "Top = 220\r\nLeft = 1\r\nWidth = 520\r\nHeight = 200\r\nDataSource = .NULL.\r\nName = \"Dataenvironment\"\r\n";
+
 pub fn starter_class() -> Result<(Vec<u8>, Vec<u8>), String> {
     starter_for(true)
 }
@@ -636,7 +639,18 @@ fn starter_for(class: bool) -> Result<(Vec<u8>, Vec<u8>), String> {
         ]
         .map(|name| (name, b'M', 4, 0)),
     );
-    let (table, memo) = dbf::create(&fields)?;
+    let (mut table, memo) = dbf::create(&fields)?;
+    let mut memo = memo.expect("memo fields");
+    if !class {
+        let objcode = fields
+            .iter()
+            .position(|field| field.0 == "OBJCODE")
+            .unwrap();
+        table[32 + objcode * 32 + 18] = 4;
+        // Native SCX text memos use byte-sized blocks.
+        memo[..4].copy_from_slice(&512_u32.to_be_bytes());
+        memo[6..8].copy_from_slice(&1_u16.to_be_bytes());
+    }
     let mut editor = dbf::Editor::new(table)?;
     editor.append_blank()?;
     editor.set(0, "PLATFORM", b"COMMENT", false)?;
@@ -646,46 +660,108 @@ fn starter_for(class: bool) -> Result<(Vec<u8>, Vec<u8>), String> {
         if class { b"Class" } else { b"Screen" },
         false,
     )?;
+    if !class {
+        write_form_memo(&mut editor, &mut memo, 0, "RESERVED1", "VERSION =   3.00")?;
+        let (table, updated, row) = append_object(
+            editor.finish(),
+            memo,
+            "dataenvironment",
+            DATA_ENVIRONMENT,
+            "",
+            DATA_ENVIRONMENT_PROPERTIES,
+        )?;
+        memo = updated;
+        editor = dbf::Editor::new(table)?;
+        write_form_memo(&mut editor, &mut memo, row, "RESERVED2", "1")?;
+        write_form_memo(&mut editor, &mut memo, row, "RESERVED4", "2")?;
+    }
     let name = if class { "Class1" } else { "Form1" };
     let (table, mut memo, row) = append_object(
         editor.finish(),
-        memo.expect("memo fields"),
+        memo,
         "form",
         name,
         "",
-        &format!("Width = 375\r\nHeight = 250\r\nCaption = \"{name}\"\r\n"),
+        if class {
+            "Width = 375\r\nHeight = 250\r\nCaption = \"Class1\"\r\n"
+        } else {
+            "Height = 250\r\nWidth = 375\r\nDoCreate = .T.\r\nCaption = \"Form1\"\r\nName = \"Form1\"\r\n"
+        },
     )?;
-    if !class {
-        return Ok((table, memo));
-    }
     let mut editor = dbf::Editor::new(table)?;
-    for (field, value) in [
-        ("RESERVED1", b"Class".as_slice()),
-        ("RESERVED2", b"1".as_slice()),
-    ] {
-        editor.set(row, field, &dbf::append_memo(&mut memo, value)?, false)?;
+    if !class {
+        let footer = editor.append_blank()?;
+        editor.set(footer, "PLATFORM", b"COMMENT", false)?;
+        editor.set(footer, "UNIQUEID", b"RESERVED", false)?;
+        write_form_memo(
+            &mut editor,
+            &mut memo,
+            footer,
+            "PROPERTIES",
+            "Arial, 0, 9, 5, 15, 12, 32, 3, 0\n",
+        )?;
+    } else {
+        write_form_memo(&mut editor, &mut memo, row, "RESERVED1", "Class")?;
+        write_form_memo(&mut editor, &mut memo, row, "RESERVED2", "1")?;
     }
     Ok((editor.finish(), memo))
 }
 
-/// Append a native form control, retaining all existing physical record numbers.
+/// Append a native form control, retaining existing object record numbers.
 pub fn append_object(
     table: Vec<u8>,
-    mut memo: Vec<u8>,
+    memo: Vec<u8>,
     class: &str,
     name: &str,
     parent: &str,
     properties: &str,
 ) -> Result<(Vec<u8>, Vec<u8>, usize), String> {
-    editable_layout(&table)?;
+    let layout = editable_layout(&table)?;
+    let mut row = layout.record_count;
+    if let Some(last) = row.checked_sub(1)
+        && comment_record(&layout, last, b"RESERVED")?
+    {
+        row = last;
+    }
+    insert_object(table, memo, row, class, name, parent, properties)
+        .map(|(table, memo)| (table, memo, row))
+}
+
+fn insert_object(
+    table: Vec<u8>,
+    mut memo: Vec<u8>,
+    before: usize,
+    class: &str,
+    name: &str,
+    parent: &str,
+    properties: &str,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let layout = editable_layout(&table)?;
+    let count = layout.record_count;
+    let width = layout.record_width;
+    let start = usize::from(u16::from_le_bytes([table[8], table[9]]));
+    let unique_id = if let Some(field) = optional_field(&layout, "UNIQUEID", b'C')
+        .map_err(|error| error.to_string())?
+        .filter(|field| field.width >= 10)
+    {
+        let used: BTreeSet<_> = layout
+            .records()
+            .filter_map(|record| match record.value(field) {
+                Ok(Value::Bytes(value)) => Some(value.trim_ascii().to_ascii_uppercase()),
+                _ => None,
+            })
+            .collect();
+        (count..)
+            .map(|number| format!("_HW{number:07X}"))
+            .find(|id| !used.contains(id.as_bytes()))
+    } else {
+        None
+    };
     let mut editor = dbf::Editor::new(table)?;
     let row = editor.append_blank()?;
     editor.set(row, "PLATFORM", b"WINDOWS", false)?;
-    if let Ok(field) = editor.field("UNIQUEID") {
-        let id = format!("HW{row:08X}");
-        if id.len() <= field.width {
-            editor.set(row, "UNIQUEID", id.as_bytes(), false)?;
-        }
+    if let Some(id) = unique_id {
+        editor.set(row, "UNIQUEID", id.as_bytes(), false)?;
     }
     for (field, value) in [
         ("CLASS", class),
@@ -695,12 +771,225 @@ pub fn append_object(
         ("PROPERTIES", properties),
     ] {
         if !value.is_empty() {
-            let bytes = encode_windows_1252(value).ok_or("Form text requires Windows-1252.")?;
-            let block = super::memo::append(&mut memo, &bytes, 32 * 1024 * 1024)?;
-            editor.set(row, field, &block.to_le_bytes(), false)?;
+            write_form_memo(&mut editor, &mut memo, row, field, value)?;
         }
     }
-    Ok((editor.finish(), memo, row))
+    let mut table = editor.finish();
+    table[start + before * width..start + (row + 1) * width].rotate_right(width);
+    Ok((table, memo))
+}
+
+fn write_form_memo(
+    editor: &mut dbf::Editor,
+    memo: &mut Vec<u8>,
+    row: usize,
+    field: &str,
+    value: &str,
+) -> Result<(), String> {
+    let bytes = encode_windows_1252(value).ok_or("Form text requires Windows-1252.")?;
+    let block = super::memo::append(memo, &bytes, 32 * 1024 * 1024)?;
+    editor.set(row, field, &block.to_le_bytes(), false)
+}
+
+fn comment_record(layout: &Table<'_>, row: usize, id: &[u8]) -> Result<bool, String> {
+    let Some(unique_id) =
+        optional_field(layout, "UNIQUEID", b'C').map_err(|error| error.to_string())?
+    else {
+        return Ok(false);
+    };
+    let platform = field(layout, "PLATFORM", b'C').map_err(|error| error.to_string())?;
+    let Some(record) = layout.record(row) else {
+        return Ok(false);
+    };
+    Ok(!record.deleted
+        && matches!(record.value(platform), Ok(Value::Bytes(value)) if value.trim_ascii().eq_ignore_ascii_case(b"COMMENT"))
+        && matches!(record.value(unique_id), Ok(Value::Bytes(value)) if value.trim_ascii().eq_ignore_ascii_case(id)))
+}
+
+/// Insert a free-table cursor into the SCX DataEnvironment group.
+pub fn add_data_environment_cursor(
+    table: &[u8],
+    memo: &[u8],
+    cursor_source: &str,
+    alias: &str,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    validate_cursor_alias(alias)?;
+    if cursor_source.trim().is_empty() {
+        return Err("Enter a cursor source.".into());
+    }
+    let source = vfp_quote(cursor_source, "Cursor source")?;
+    let objects = indexed_objects(table, memo, false).map_err(|error| error.to_string())?;
+    if objects
+        .iter()
+        .any(|(_, object)| is_cursor_alias(object, alias))
+    {
+        return Err(format!("Duplicate form data cursor alias {alias}."));
+    }
+    let environment = objects.iter().find(|(_, object)| {
+        object.parent.is_empty() && object.base_class.eq_ignore_ascii_case("dataenvironment")
+    });
+    let (scx, sct, row, parent, insertion, count) = if let Some((row, object)) = environment {
+        let last_child = objects
+            .iter()
+            .filter(|(_, child)| in_data_environment(child, &object.name))
+            .map(|(row, _)| *row)
+            .max()
+            .unwrap_or(*row);
+        let count = objects
+            .iter()
+            .filter(|(_, child)| in_data_environment(child, &object.name))
+            .count();
+        (
+            table.to_vec(),
+            memo.to_vec(),
+            *row,
+            object.name.as_str(),
+            last_child + 1,
+            count + 2,
+        )
+    } else {
+        let layout = editable_layout(table)?;
+        let row = if comment_record(&layout, 0, b"Screen")? {
+            1
+        } else {
+            objects.first().map_or(0, |(row, _)| *row)
+        };
+        let (scx, sct) = insert_object(
+            table.to_vec(),
+            memo.to_vec(),
+            row,
+            "dataenvironment",
+            DATA_ENVIRONMENT,
+            "",
+            DATA_ENVIRONMENT_PROPERTIES,
+        )?;
+        (scx, sct, row, DATA_ENVIRONMENT, row + 1, 2)
+    };
+    let names: BTreeSet<_> = objects
+        .iter()
+        .filter(|(_, object)| object.parent.eq_ignore_ascii_case(parent))
+        .map(|(_, object)| object.name.to_ascii_lowercase())
+        .collect();
+    let number = (1..)
+        .find(|number| !names.contains(&format!("cursor{number}")))
+        .expect("the object count is bounded");
+    let name = format!("Cursor{number}");
+    let left = 20 + (number - 1) * 100;
+    let properties = format!(
+        "Top = 20\r\nLeft = {left}\r\nHeight = 90\r\nWidth = 90\r\nAlias = \"{alias}\"\r\nCursorSource = {source}\r\nName = \"{name}\"\r\n"
+    );
+    let (scx, sct) = insert_object(scx, sct, insertion, "cursor", &name, parent, &properties)?;
+    finish_cursor_edit(scx, sct, Some((row, count)), environment.is_none())
+}
+
+/// Remove the named cursor and correct the native DataEnvironment group count.
+pub fn remove_data_environment_cursor(
+    table: &[u8],
+    memo: &[u8],
+    alias: &str,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    validate_cursor_alias(alias)?;
+    let layout = editable_layout(table)?;
+    let objects = indexed_objects(table, memo, false).map_err(|error| error.to_string())?;
+    let mut matching = objects
+        .iter()
+        .filter(|(_, object)| is_cursor_alias(object, alias));
+    let (row, cursor) = matching.next().ok_or("Unknown form data cursor alias.")?;
+    if matching.next().is_some() {
+        return Err(format!("Ambiguous form data cursor alias {alias}."));
+    }
+    let environment = objects.iter().find(|(_, object)| {
+        object.parent.is_empty()
+            && object.base_class.eq_ignore_ascii_case("dataenvironment")
+            && in_data_environment(cursor, &object.name)
+    });
+    let group = environment.map(|(environment_row, object)| {
+        let count = objects
+            .iter()
+            .filter(|(_, child)| in_data_environment(child, &object.name))
+            .count();
+        (environment_row - usize::from(row < environment_row), count)
+    });
+    let mut scx = table.to_vec();
+    let offset = usize::from(u16::from_le_bytes([table[8], table[9]])) + row * layout.record_width;
+    scx.drain(offset..offset + layout.record_width);
+    scx[4..8].copy_from_slice(&((layout.record_count - 1) as u32).to_le_bytes());
+    finish_cursor_edit(scx, memo.to_vec(), group, false)
+}
+
+fn validate_cursor_alias(alias: &str) -> Result<(), String> {
+    if !method_identifier(alias) || alias.contains('.') {
+        return Err("Enter a Visual FoxPro identifier for the cursor alias.".into());
+    }
+    Ok(())
+}
+
+fn is_cursor_alias(object: &Object, alias: &str) -> bool {
+    if !object.base_class.eq_ignore_ascii_case("cursor") {
+        return false;
+    }
+    let property = |key| {
+        let value = object.properties.get(key).map_or("", |value| value.trim());
+        for (open, close) in [('"', '"'), ('\'', '\''), ('[', ']')] {
+            if let Some(text) = value
+                .strip_prefix(open)
+                .and_then(|text| text.strip_suffix(close))
+            {
+                return text;
+            }
+        }
+        value
+    };
+    let saved = property("alias");
+    if !saved.is_empty() {
+        return saved.eq_ignore_ascii_case(alias);
+    }
+    let source = property("cursorsource")
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or_default();
+    if source.is_empty() {
+        return object.name.eq_ignore_ascii_case(alias);
+    }
+    source.eq_ignore_ascii_case(alias)
+        || source.rsplit_once('.').is_some_and(|(stem, ext)| {
+            ext.eq_ignore_ascii_case("dbf") && stem.eq_ignore_ascii_case(alias)
+        })
+}
+
+fn in_data_environment(object: &Object, name: &str) -> bool {
+    object
+        .parent
+        .split('.')
+        .next()
+        .is_some_and(|parent| parent.eq_ignore_ascii_case(name))
+}
+
+fn finish_cursor_edit(
+    table: Vec<u8>,
+    mut memo: Vec<u8>,
+    group: Option<(usize, usize)>,
+    new_environment: bool,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let mut editor = dbf::Editor::new(table)?;
+    if let Some((row, count)) = group {
+        if editor
+            .field("RESERVED2")
+            .is_ok_and(|field| field.kind == b'M')
+        {
+            write_form_memo(&mut editor, &mut memo, row, "RESERVED2", &count.to_string())?;
+        }
+        if new_environment
+            && editor
+                .field("RESERVED4")
+                .is_ok_and(|field| field.kind == b'M')
+        {
+            write_form_memo(&mut editor, &mut memo, row, "RESERVED4", "2")?;
+        }
+    }
+    let table = editor.finish();
+    parse(&table, &memo).map_err(|error| error.to_string())?;
+    Ok((table, memo))
 }
 
 /// Mark an SCX record deleted while keeping other row numbers stable.
@@ -983,6 +1272,129 @@ mod tests {
     use super::*;
 
     #[test]
+    fn starter_has_native_screen_and_font_records() {
+        let (table, memo) = starter().unwrap();
+        let layout = Table::parse(&table).unwrap();
+        assert_eq!(layout.record_count, 4);
+        assert!(comment_record(&layout, 0, b"Screen").unwrap());
+        assert!(comment_record(&layout, 3, b"RESERVED").unwrap());
+        assert_eq!(field(&layout, "OBJCODE", b'M').unwrap().flags(), 4);
+        let mut memos = Memos::new(&memo).unwrap();
+        assert_eq!(memos.blocks.block_size, 1);
+        assert_eq!(
+            memos
+                .read(
+                    &layout.record(0).unwrap(),
+                    field(&layout, "RESERVED1", b'M').unwrap()
+                )
+                .unwrap(),
+            "VERSION =   3.00"
+        );
+        assert!(
+            !memos
+                .read(
+                    &layout.record(3).unwrap(),
+                    field(&layout, "PROPERTIES", b'M').unwrap()
+                )
+                .unwrap()
+                .is_empty()
+        );
+        let objects = indexed_objects(&table, &memo, false).unwrap();
+        assert_eq!(
+            objects
+                .iter()
+                .map(|(row, object)| (*row, object.name.as_str()))
+                .collect::<Vec<_>>(),
+            [(1, "Dataenvironment"), (2, "Form1")]
+        );
+    }
+
+    #[test]
+    fn cursors_round_trip_in_the_native_data_environment_group() {
+        let (table, memo) = starter().unwrap();
+        let (table, memo) =
+            add_data_environment_cursor(&table, &memo, r"..\data\Clients.dbf", "Clients").unwrap();
+        let (table, memo) =
+            add_data_environment_cursor(&table, &memo, "orders.dbf", "Orders").unwrap();
+        assert!(add_data_environment_cursor(&table, &memo, "other.dbf", "CLIENTS").is_err());
+        assert!(
+            add_data_environment_cursor(&table, &memo, "invalid\r\nName = x", "Other").is_err()
+        );
+        assert!(add_data_environment_cursor(&table, &memo, "other.dbf", "bad\talias").is_err());
+        let layout = Table::parse(&table).unwrap();
+        assert!(comment_record(&layout, 5, b"RESERVED").unwrap());
+        let reserved2 = field(&layout, "RESERVED2", b'M').unwrap();
+        assert_eq!(
+            Memos::new(&memo)
+                .unwrap()
+                .read(&layout.record(1).unwrap(), reserved2)
+                .unwrap(),
+            "3"
+        );
+        let id = field(&layout, "UNIQUEID", b'C').unwrap();
+        let ids: BTreeSet<_> = layout
+            .records()
+            .map(|record| {
+                let Value::Bytes(id) = record.value(id).unwrap() else {
+                    panic!("missing unique ID")
+                };
+                assert!(!id.trim_ascii().is_empty());
+                id
+            })
+            .collect();
+        assert_eq!(ids.len(), layout.record_count);
+        let objects = parse(&table, &memo).unwrap();
+        assert_eq!(objects[1].class, "cursor");
+        assert_eq!(objects[1].base_class, "cursor");
+        assert_eq!(objects[1].name, "Cursor1");
+        assert_eq!(objects[1].parent, "Dataenvironment");
+        assert_eq!(objects[1].properties["alias"], r#""Clients""#);
+        assert_eq!(
+            objects[1].properties["cursorsource"],
+            r#""..\data\Clients.dbf""#
+        );
+        assert_eq!(objects[2].name, "Cursor2");
+        assert!(objects[1].properties["left"] != objects[2].properties["left"]);
+        assert_eq!(objects[3].name, "Form1");
+
+        let (removed, updated) = remove_data_environment_cursor(&table, &memo, "CLIENTS").unwrap();
+        assert_eq!(parse(&table, &updated).unwrap(), objects);
+        let kept = parse(&removed, &updated).unwrap();
+        assert_eq!(kept, [&objects[..1], &objects[2..]].concat());
+        let layout = Table::parse(&removed).unwrap();
+        assert!(comment_record(&layout, 4, b"RESERVED").unwrap());
+        assert_eq!(
+            Memos::new(&updated)
+                .unwrap()
+                .read(
+                    &layout.record(1).unwrap(),
+                    field(&layout, "RESERVED2", b'M').unwrap()
+                )
+                .unwrap(),
+            "2"
+        );
+        assert!(remove_data_environment_cursor(&removed, &updated, "Clients").is_err());
+        let (added, updated) =
+            add_data_environment_cursor(&removed, &updated, "other.dbf", "Other").unwrap();
+        let objects = parse(&added, &updated).unwrap();
+        assert_eq!(objects[2].name, "Cursor1");
+        assert_ne!(objects[1].properties["left"], objects[2].properties["left"]);
+    }
+
+    #[test]
+    fn creates_a_data_environment_for_legacy_forms() {
+        let (table, memo, _) = append_object(table(&[]), memo(), "form", "Legacy", "", "").unwrap();
+        let (table, memo) =
+            add_data_environment_cursor(&table, &memo, "items.dbf", "Items").unwrap();
+        let objects = parse(&table, &memo).unwrap();
+        assert_eq!(objects[0].name, "Dataenvironment");
+        assert_eq!(objects[0].base_class, "dataenvironment");
+        assert_eq!(objects[0].properties["datasource"], ".NULL.");
+        assert_eq!(objects[1].parent, "Dataenvironment");
+        assert_eq!(objects[2].name, "Legacy");
+    }
+
+    #[test]
     fn scx_header_include_is_a_default_for_forms_and_formsets_only() {
         let (table, mut memo) = starter().unwrap();
         let mut editor = dbf::Editor::new(table).unwrap();
@@ -994,16 +1406,17 @@ mod tests {
             editor.set(0, field, &pointer, false).unwrap();
         }
         let table = editor.finish();
-        assert_eq!(
-            parse(&table, &memo).unwrap()[0].include_file,
-            r"..\include\sample.h"
-        );
-        assert_eq!(
-            parse_class_library(&table, &memo, false).unwrap()[0].include_file,
-            ""
+        let objects = indexed_objects(&table, &memo, false).unwrap();
+        let (form_row, form) = &objects[1];
+        assert_eq!(form.include_file, r"..\include\sample.h");
+        assert!(
+            parse_class_library(&table, &memo, false)
+                .unwrap()
+                .iter()
+                .all(|object| object.include_file.is_empty())
         );
 
-        let table = delete_object(table, 1).unwrap();
+        let table = delete_object(table, *form_row).unwrap();
         let (table, memo, _) = append_object(table, memo, "formset", "Suite", "", "").unwrap();
         let (table, memo, _) = append_object(table, memo, "form", "Primary", "suite", "").unwrap();
         let (table, memo, sibling) =
@@ -1021,6 +1434,7 @@ mod tests {
                 .map(|object| (object.name.as_str(), object.include_file.as_str()))
                 .collect::<Vec<_>>(),
             [
+                ("Dataenvironment", ""),
                 ("Suite", r"..\include\sample.h"),
                 ("Primary", r"..\include\sample.h"),
                 ("Sibling", "own.h"),
@@ -1033,7 +1447,11 @@ mod tests {
     fn parses_trimmed_reserved8_for_forms_and_class_libraries() {
         for (starter, read) in [(starter(), false), (starter_class(), true)] {
             let (dbf, mut memo) = starter.unwrap();
-            let row = indexed_objects(&dbf, &memo, false).unwrap()[0].0;
+            let (row, _) = indexed_objects(&dbf, &memo, false)
+                .unwrap()
+                .into_iter()
+                .find(|(_, object)| object.base_class == "form")
+                .unwrap();
             let pointer = dbf::append_memo(&mut memo, b"  ..\\include\\shared.h\r\n").unwrap();
             let mut editor = dbf::Editor::new(dbf).unwrap();
             editor.set(row, "RESERVED8", &pointer, false).unwrap();
@@ -1048,7 +1466,11 @@ mod tests {
                         .map(|(_, object)| object)
                         .collect()
                 };
-                assert_eq!(objects[0].include_file, "..\\include\\shared.h");
+                let form = objects
+                    .iter()
+                    .find(|object| object.base_class == "form")
+                    .unwrap();
+                assert_eq!(form.include_file, "..\\include\\shared.h");
             }
         }
     }
@@ -1056,7 +1478,11 @@ mod tests {
     #[test]
     fn parses_reserved3_scalars_and_arrays_with_or_without_methods() {
         let (dbf, mut memo) = starter().unwrap();
-        let row = indexed_objects(&dbf, &memo, false).unwrap()[0].0;
+        let (row, _) = indexed_objects(&dbf, &memo, false)
+            .unwrap()
+            .into_iter()
+            .find(|(_, object)| object.base_class == "form")
+            .unwrap();
         let reserved = dbf::append_memo(
             &mut memo,
             b" cSaveSetPath Saved path\r\n*lHelper Custom method\r^aItems[1,2]\nlSetFfcPath Note\r\nCSAVESETPATH Duplicate\r\ninvalid.name Ignore",
@@ -1070,7 +1496,7 @@ mod tests {
 
         for include_methods in [false, true] {
             let objects = indexed_objects(&dbf, &memo, include_methods).unwrap();
-            let object = &objects[0].1;
+            let object = &objects.iter().find(|(index, _)| *index == row).unwrap().1;
             assert_eq!(
                 object.custom_properties().collect::<Vec<_>>(),
                 ["aitems", "csavesetpath", "lsetffcpath"]
@@ -1275,10 +1701,13 @@ mod tests {
         let method = dbf::append_memo(&mut memo, b"PROCEDURE Init\nRETURN\nENDPROC").unwrap();
         editor.set(row, "METHODS", &method, false).unwrap();
         let objects = parse_with_methods(&editor.finish(), &memo).unwrap();
-        assert_eq!(objects[1].name, "Editor");
-        assert_eq!(objects[1].base_class, "olecontrol");
-        assert_eq!(objects[1].properties["top"], "10");
-        assert_eq!(objects[1].methods, "PROCEDURE Init\nRETURN\nENDPROC");
+        let object = objects
+            .iter()
+            .find(|object| object.name == "Editor")
+            .unwrap();
+        assert_eq!(object.base_class, "olecontrol");
+        assert_eq!(object.properties["top"], "10");
+        assert_eq!(object.methods, "PROCEDURE Init\nRETURN\nENDPROC");
     }
 
     #[test]

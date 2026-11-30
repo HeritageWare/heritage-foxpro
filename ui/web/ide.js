@@ -54,6 +54,8 @@
   const browseAppend = $("browse-append");
   const browsePrevious = $("browse-previous");
   const browseNext = $("browse-next");
+  const databaseCombo = $("database-combo");
+  const workspaceDataStatus = $("workspace-data-status");
   const liveFormWindow = $("live-form-window");
   const liveFormTitle = $("live-form-title");
   const liveFormFrame = $("live-form-frame");
@@ -276,6 +278,30 @@
     resetCommandHistory();
     if (/^\s*CLEA(?:R)?\s*$/i.test(text)) {
       clearScreen();
+      return;
+    }
+    if (/^\s*SET\s*$/i.test(text)) {
+      showDataSession();
+      return;
+    }
+    if (/^\s*BROW(?:SE)?(?:\s+NOWAIT)?\s*$/i.test(text)) {
+      const snap = await requestJson("/api/data-session").catch(() => null);
+      if (snap?.selected) {
+        renderSession(snap);
+        openBrowseAlias(snap.selected);
+      } else {
+        writeScreen("No table is open in the current work area.", "error");
+      }
+      return;
+    }
+    if (/^\s*MODI(?:FY)?\s+STRU(?:CTURE)?\s*$/i.test(text)) {
+      const snap = await requestJson("/api/data-session").catch(() => null);
+      if (snap?.selected) {
+        renderSession(snap);
+        void openTableDesignerAlias(snap.selected);
+      } else {
+        writeScreen("No table is open in the current work area.", "error");
+      }
       return;
     }
     commandPending = true;
@@ -1105,6 +1131,31 @@
   window.addEventListener("message", (event) => {
     if (event.data?.type === "heritage-form-closed") {
       closeLiveFormWindow();
+    } else if (event.data?.type === "heritage-form-meta" && liveFormWindow?.open) {
+      if (typeof event.data.title === "string" && event.data.title.trim()) {
+        liveFormTitle.textContent = event.data.title.trim();
+      }
+      const w = Number(event.data.width);
+      const h = Number(event.data.height);
+      if (Number.isFinite(w) && Number.isFinite(h) && w > 40 && h > 40 && !liveFormWindow.classList.contains("is-maximized")) {
+        const titleBar = liveFormWindow.querySelector(".mdi-titlebar");
+        const chromeH = (titleBar?.offsetHeight || 28) + 4;
+        const stage = liveFormWindow.offsetParent ?? document.documentElement;
+        const maxW = Math.max(240, stage.clientWidth - 24);
+        const maxH = Math.max(180, stage.clientHeight - 24);
+        liveFormWindow.style.width = `${Math.min(maxW, Math.ceil(w) + 4)}px`;
+        liveFormWindow.style.height = `${Math.min(maxH, Math.ceil(h) + chromeH)}px`;
+      }
+    }
+  });
+
+  liveFormWindow?.addEventListener("mdi-close", (event) => {
+    if (liveFormFrame?.src && liveFormFrame.src !== "about:blank") {
+      event.preventDefault();
+      liveFormFrame.contentWindow?.postMessage({ type: "heritage-form-request-close" }, "*");
+      window.setTimeout(() => {
+        if (liveFormWindow?.open && !activeForms.size) closeLiveFormWindow();
+      }, 400);
     }
   });
 
@@ -1490,8 +1541,33 @@
     aliasList.setAttribute("aria-busy", String(sessionBusy));
   }
 
+  function syncSessionChrome(data) {
+    if (databaseCombo) {
+      if (data.database) {
+        databaseCombo.replaceChildren(new Option(data.database, data.database));
+        databaseCombo.value = data.database;
+        databaseCombo.disabled = false;
+      } else {
+        databaseCombo.replaceChildren(new Option("", ""));
+        databaseCombo.disabled = true;
+      }
+    }
+    if (workspaceDataStatus) {
+      const selected = data.areas.find((a) => a.alias === data.selected) ?? data.areas[0] ?? null;
+      if (selected) {
+        const qual = data.database ? `${selected.alias} (${data.database}!${selected.alias})` : selected.alias;
+        workspaceDataStatus.textContent = `${qual}  Record: ${selected.recno}/${selected.reccount}  Exclusive`;
+      } else if (data.database) {
+        workspaceDataStatus.textContent = `Database: ${data.database}`;
+      } else {
+        workspaceDataStatus.textContent = "";
+      }
+    }
+  }
+
   function renderSession(data) {
     session = data;
+    syncSessionChrome(data);
     aliasList.replaceChildren(...data.areas.map((area) => {
       const option = new Option(area.alias, area.alias);
       option.title = area.path || area.alias;
@@ -1504,13 +1580,18 @@
   }
 
   async function refreshSession() {
-    if (!dataSession.open) return;
     const token = ++sessionToken;
     try {
       const data = await requestJson("/api/data-session");
-      if (token === sessionToken && dataSession.open) renderSession(data);
+      if (token === sessionToken) {
+        if (dataSession.open) renderSession(data);
+        else {
+          session = data;
+          syncSessionChrome(data);
+        }
+      }
     } catch (error) {
-      if (token === sessionToken) status(sessionStatus, error.message, true);
+      if (token === sessionToken && dataSession.open) status(sessionStatus, error.message, true);
     }
   }
 
@@ -1930,11 +2011,36 @@
   // Table Designer (MODIFY STRUCTURE) ---------------------------------------------------------
   const tableWindow = $("table-designer");
   const tableStatus = $("table-designer-status");
-  const FIELD_TYPES = [["C", "Character"], ["N", "Numeric"], ["L", "Logical"], ["D", "Date"], ["M", "Memo"],
-    ["I", "Integer"], ["Y", "Currency"]];
-  const FIXED_WIDTH = { L: 1, D: 8, M: 4, I: 4, Y: 8 };
+  const tableTabs = [...tableWindow.querySelectorAll("[data-td-tab]")];
+  const tableFieldsPanel = $("table-designer-fields-panel");
+  const tableIndexesPanel = $("table-designer-indexes-panel");
+  const tableMetaPanel = $("table-designer-table-panel");
+  const tableMetaList = $("table-designer-meta");
+  const FIELD_TYPES = [["C", "Character"], ["N", "Numeric"], ["L", "Logical"], ["D", "Date"], ["T", "DateTime"],
+    ["M", "Memo"], ["I", "Integer"], ["Y", "Currency"], ["B", "Double"], ["F", "Float"], ["V", "Varchar"]];
+  const INDEX_TYPES = [["Regular", "Regular"], ["Candidate", "Candidate"], ["Unique", "Unique"]];
+  const FIXED_WIDTH = { L: 1, D: 8, T: 8, M: 4, I: 4, Y: 8, B: 8 };
   const FIELD_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,9}$/;
   let tableState = null;
+  let tableTab = "fields";
+
+  function showTableTab(next) {
+    tableTab = next;
+    for (const tab of tableTabs) {
+      const active = tab.dataset.tdTab === next;
+      tab.setAttribute("aria-selected", String(active));
+      tab.tabIndex = active ? 0 : -1;
+    }
+    tableFieldsPanel.hidden = next !== "fields";
+    tableIndexesPanel.hidden = next !== "indexes";
+    tableMetaPanel.hidden = next !== "table";
+    const editableTab = next === "fields" || next === "indexes";
+    $("table-designer-insert").disabled = !editableTab || Boolean(tableState?.busy);
+    $("table-designer-delete").disabled = !editableTab || Boolean(tableState?.busy);
+  }
+  for (const tab of tableTabs) {
+    tab.addEventListener("click", () => showTableTab(tab.dataset.tdTab));
+  }
 
   function fieldKind(kind) {
     const text = String(kind ?? "").trim();
@@ -1946,7 +2052,7 @@
     { key: "name", label: "Name", type: "text", maxLength: 10 },
     { key: "kind", label: "Type", type: "select", options: FIELD_TYPES },
     { key: "width", label: "Width", type: "number", min: 1, max: 254, disabled: (row) => row.kind in FIXED_WIDTH },
-    { key: "decimals", label: "Decimal", type: "number", min: 0, max: 18, disabled: (row) => row.kind !== "N" },
+    { key: "decimals", label: "Decimal", type: "number", min: 0, max: 18, disabled: (row) => !["N", "F", "B"].includes(row.kind) },
     { key: "nullable", label: "NULL", type: "check" },
   ], {
     blank: () => ({ name: "", kind: "C", width: "10", decimals: "0", nullable: false }),
@@ -1954,11 +2060,11 @@
       if (key !== "kind") return false;
       if (row.kind in FIXED_WIDTH) {
         row.width = String(FIXED_WIDTH[row.kind]);
-        row.decimals = row.kind === "Y" ? "4" : "0";
+        row.decimals = row.kind === "Y" ? "4" : row.kind === "B" ? "2" : "0";
       } else {
-        const limit = row.kind === "N" ? 20 : 254;
+        const limit = row.kind === "N" || row.kind === "F" ? 20 : 254;
         if (!(Number(row.width) >= 1 && Number(row.width) <= limit)) row.width = "10";
-        if (row.kind !== "N") row.decimals = "0";
+        if (row.kind !== "N" && row.kind !== "F") row.decimals = "0";
       }
       return true;
     },
@@ -1970,6 +2076,36 @@
     },
   });
 
+  const tableIndexGrid = gridEditor($("table-designer-indexes"), [
+    { key: "name", label: "Name", type: "text", maxLength: 10 },
+    { key: "type", label: "Type", type: "select", options: INDEX_TYPES },
+    { key: "expression", label: "Expression", type: "text", maxLength: 240 },
+    { key: "filter", label: "Filter", type: "text", maxLength: 240 },
+    { key: "descending", label: "Desc", type: "check" },
+  ], {
+    blank: () => ({ name: "", type: "Regular", expression: "", filter: "", descending: false }),
+    onChange() {
+      if (!tableState) return;
+      tableState.dirty = true;
+      tableState.indexesDirty = true;
+      describeTable();
+      updateUI();
+    },
+  });
+
+  function renderTableMeta(data) {
+    if (!tableMetaList) return;
+    const pairs = [
+      ["Table file", data.path ?? ""],
+      ["Records", String(data.recordCount ?? 0)],
+      ["Code page", String(data.codePage ?? 1252)],
+      ["Memo sidecar (.fpt)", data.hasMemo ? "Yes" : "No"],
+      ["Structural index (.cdx)", data.hasCdx ? "Yes" : "No"],
+      ["Index tags", String((data.indexes ?? []).length)],
+    ];
+    tableMetaList.replaceChildren(...pairs.flatMap(([k, v]) => [element("dt", k), element("dd", v)]));
+  }
+
   function describeTable() {
     const rows = tableGrid.rows;
     const nullable = rows.filter((row) => row.nullable).length;
@@ -1977,29 +2113,38 @@
     status(tableStatus, `Fields: ${rows.length} · Record length: ${length}${tableState?.dirty ? " · Unsaved changes" : ""}`);
   }
 
-  async function openTableDesigner(entry, id = project) {
+  async function openTableDesignerWith(payload, label, key) {
     if (tableState?.busy) return;
     if (tableState && tableWindow.open) {
-      if (tableState.entry.id === entry.id && tableState.project === id) {
+      if (tableState.key === key) {
         mdi().activate(tableWindow);
         return;
       }
       if (!closeTableDesigner()) return;
     }
-    const owner = tableState = { project: id, entry, path: "", dirty: false, busy: true };
-    $("table-designer-title").textContent = `Table Designer - ${baseName(entry.name)}`;
+    const owner = tableState = { key, name: label, path: "", dirty: false, indexesDirty: false, busy: true };
+    $("table-designer-title").textContent = `Table Designer - ${label}`;
+    showTableTab("fields");
     tableGrid.load([]);
+    tableIndexGrid.load([]);
+    renderTableMeta({});
     mdi().open(tableWindow, false);
     setBusy(tableWindow, true);
     status(tableStatus, "Reading the table structure…");
     try {
-      const data = await post("/api/table-designer/open", `${id}\n${entry.id}`);
+      const data = await post("/api/table-designer/open", payload);
       if (tableState !== owner) return;
       owner.path = data.path;
       tableGrid.load((data.fields ?? []).map((field) => ({
         name: String(field.name ?? ""), kind: fieldKind(field.kind), width: String(field.width ?? ""),
         decimals: String(field.decimals ?? 0), nullable: Boolean(field.nullable),
       })));
+      tableIndexGrid.load((data.indexes ?? []).map((idx) => ({
+        name: String(idx.name ?? ""), type: String(idx.type ?? "Regular"),
+        expression: String(idx.expression ?? ""), filter: String(idx.filter ?? ""),
+        descending: Boolean(idx.descending),
+      })));
+      renderTableMeta(data);
       describeTable();
     } catch (error) {
       if (tableState === owner) status(tableStatus, error.message, true);
@@ -2007,10 +2152,19 @@
       if (tableState === owner) {
         owner.busy = false;
         setBusy(tableWindow, false);
+        showTableTab(tableTab);
         if (owner.path) tableGrid.focus();
       }
       updateUI();
     }
+  }
+
+  async function openTableDesigner(entry, id = project) {
+    return openTableDesignerWith(`${id}\n${entry.id}`, baseName(entry.name), `proj:${id}:${entry.id}`);
+  }
+
+  async function openTableDesignerAlias(alias) {
+    return openTableDesignerWith(`alias\n${alias}`, `${alias}.dbf`, `alias:${alias.toUpperCase()}`);
   }
 
   function tableProblem(rows) {
@@ -2023,12 +2177,12 @@
       if (seen.has(name.toUpperCase())) return { index, key: "name", message: `${where}: the field name ${name} is already used.` };
       seen.add(name.toUpperCase());
       const width = Number(row.width);
-      const limit = row.kind === "N" ? 20 : 254;
+      const limit = row.kind === "N" || row.kind === "F" ? 20 : 254;
       if (!(row.kind in FIXED_WIDTH) && !(Number.isInteger(width) && width >= 1 && width <= limit)) {
         return { index, key: "width", message: `${where}: the width must be from 1 to ${limit}.` };
       }
       const decimals = Number(row.decimals);
-      if (row.kind === "N" && !(Number.isInteger(decimals) && decimals >= 0 && (decimals === 0 || decimals <= width - 2))) {
+      if ((row.kind === "N" || row.kind === "F") && !(Number.isInteger(decimals) && decimals >= 0 && (decimals === 0 || decimals <= width - 2))) {
         return { index, key: "decimals", message: `${where}: decimals must be smaller than the width minus one.` };
       }
     }
@@ -2037,8 +2191,12 @@
 
   function fieldLine(row) {
     const width = FIXED_WIDTH[row.kind] ?? Number(row.width);
-    const decimals = row.kind === "N" || row.kind === "Y" ? Number(row.decimals) || 0 : 0;
+    const decimals = ["N", "F", "B", "Y"].includes(row.kind) ? Number(row.decimals) || 0 : 0;
     return [row.name.trim(), row.kind, width, decimals, row.nullable ? "true" : "false"].join("|");
+  }
+
+  function indexLine(row) {
+    return ["INDEX", row.name.trim(), row.type || "Regular", row.expression.trim(), row.filter.trim(), row.descending ? "true" : "false"].join("|");
   }
 
   async function saveTableDesigner() {
@@ -2046,17 +2204,26 @@
     if (!owner || owner.busy || !owner.path) return;
     const problem = tableProblem(tableGrid.rows);
     if (problem) {
+      showTableTab("fields");
       status(tableStatus, problem.message, true);
       if (problem.key) tableGrid.focusCell(problem.index, problem.key);
       return;
+    }
+    const payload = [owner.path, ...tableGrid.rows.map(fieldLine)];
+    if (owner.indexesDirty) {
+      payload.push("INDEX_SYNC");
+      for (const idx of tableIndexGrid.rows) {
+        if (idx.name.trim() || idx.expression.trim()) payload.push(indexLine(idx));
+      }
     }
     owner.busy = true;
     setBusy(tableWindow, true);
     status(tableStatus, "Saving the table structure…");
     try {
-      const data = await post("/api/table-designer/save", [owner.path, ...tableGrid.rows.map(fieldLine)].join("\n"));
+      const data = await post("/api/table-designer/save", payload.join("\n"));
       if (tableState !== owner) return;
       owner.dirty = false;
+      owner.indexesDirty = false;
       owner.busy = false;
       setBusy(tableWindow, false);
       closeTableDesigner();
@@ -2077,7 +2244,7 @@
       tableWindow.close();
       return true;
     }
-    if (tableState.busy || !confirmDiscard(tableState, `Discard changes to the structure of ${baseName(tableState.entry.name)}?`)) return false;
+    if (tableState.busy || !confirmDiscard(tableState, `Discard changes to the structure of ${tableState.name}?`)) return false;
     tableState = null;
     tableWindow.close();
     updateUI();
@@ -2086,8 +2253,16 @@
 
   $("table-designer-ok").addEventListener("click", saveTableDesigner);
   $("table-designer-cancel").addEventListener("click", closeTableDesigner);
-  $("table-designer-insert").addEventListener("click", () => tableState && !tableState.busy && tableGrid.insert());
-  $("table-designer-delete").addEventListener("click", () => tableState && !tableState.busy && tableGrid.remove());
+  $("table-designer-insert").addEventListener("click", () => {
+    if (!tableState || tableState.busy) return;
+    if (tableTab === "indexes") tableIndexGrid.insert();
+    else if (tableTab === "fields") tableGrid.insert();
+  });
+  $("table-designer-delete").addEventListener("click", () => {
+    if (!tableState || tableState.busy) return;
+    if (tableTab === "indexes") tableIndexGrid.remove();
+    else if (tableTab === "fields") tableGrid.remove();
+  });
   tableWindow.addEventListener("mdi-close", (event) => {
     event.preventDefault();
     closeTableDesigner();

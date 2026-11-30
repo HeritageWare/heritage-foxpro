@@ -108,6 +108,8 @@ struct Workspace {
     designer: Option<Designer>,
     next_designer: u64,
     class_designer: Option<Designer>,
+    designer_path: Option<PathBuf>,
+    designer_dir: Option<PathBuf>,
     debugger: Option<designer::DebugSession>,
     next_debugger: u64,
     source_editor: Option<SourceEditor>,
@@ -173,6 +175,8 @@ impl Workspace {
             designer: None,
             next_designer: 0,
             class_designer: None,
+            designer_path: None,
+            designer_dir: None,
             debugger: None,
             next_debugger: 0,
             source_editor: None,
@@ -336,7 +340,9 @@ impl Workspace {
                 &Method::Post,
                 "/api/designer/control/add"
                 | "/api/designer/control/delete"
-                | "/api/designer/tab-order",
+                | "/api/designer/tab-order"
+                | "/api/designer/data-environment/add"
+                | "/api/designer/data-environment/remove",
             ) => {
                 let route = route.to_owned();
                 match action_body(request, origin, 4096) {
@@ -606,6 +612,8 @@ impl Workspace {
         let cursors = designer::describe_cursors(&self.root, &loaded.directory, &path)?;
         body.pop();
         write!(body, r#","cursors":{cursors}}}"#)?;
+        self.designer_dir = Some(loaded.directory.clone());
+        self.designer_path = Some(path);
         self.designer = Some(designer);
         Ok(Reply::new("application/json", body))
     }
@@ -674,9 +682,22 @@ impl Workspace {
                 designer.set_tab_order(&self.root, &rows)?;
                 None
             }
+            ("/api/designer/data-environment/add", [table_path, alias]) => {
+                designer.add_cursor(&self.root, table_path, alias)?;
+                None
+            }
+            ("/api/designer/data-environment/remove", [alias]) => {
+                designer.remove_cursor(&self.root, alias)?;
+                None
+            }
             _ => return Err("Invalid designer layout request.".into()),
         };
         let mut snapshot = describe_designer(designer)?;
+        if let (Some(dir), Some(path)) = (&self.designer_dir, &self.designer_path) {
+            let cursors = designer::describe_cursors(&self.root, dir, path)?;
+            snapshot.pop();
+            write!(snapshot, r#","cursors":{cursors}}}"#)?;
+        }
         if let Some(row) = selected {
             snapshot.pop();
             write!(snapshot, r#","selectedRow":{row}}}"#)?;
@@ -2125,7 +2146,12 @@ menu = CREATEOBJECT('MenuClass')
     fn project_read_events_publishes_zero_forms_and_resumes_on_clear() {
         let temp = TempDir::new("read-events-zero-forms");
         let (scx, sct) = forms::starter().unwrap();
-        let row = forms::indexed_objects(&scx, &sct, false).unwrap()[0].0;
+        let row = forms::indexed_objects(&scx, &sct, false)
+            .unwrap()
+            .into_iter()
+            .find(|(_, object)| object.base_class.eq_ignore_ascii_case("form"))
+            .unwrap()
+            .0;
         let (scx, sct) = forms::update_methods(&scx, &sct, row, "Init", "RETURN .F.").unwrap();
         fs::write(temp.0.join("cancelled.scx"), scx).unwrap();
         fs::write(temp.0.join("cancelled.sct"), sct).unwrap();
